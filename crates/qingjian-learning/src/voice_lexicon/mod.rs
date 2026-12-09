@@ -18,7 +18,7 @@ pub const VOICE_LEXICON_FILE: &str = "voice-lexicon.txt";
 pub const VOICE_LEARNED_FILE: &str = "voice-learned.tsv";
 
 /// 同一个改错记录达到多少次后自动生效。
-pub const VOICE_LEARNED_THRESHOLD: u32 = 2;
+pub const VOICE_LEARNED_THRESHOLD: u32 = 1;
 
 /// 最多保留多少条自学习纠错记录。
 pub const MAX_VOICE_LEARNED_ENTRIES: usize = 2000;

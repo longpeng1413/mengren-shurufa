@@ -36,7 +36,10 @@ fn correction_store_threshold_promote_and_clear() {
     {
         let mut store = VoiceCorrectionStore::open(&dir);
         assert_eq!(store.record_correction("梦人", "猛人"), 1);
-        assert!(store.active_rules().is_empty());
+        assert_eq!(
+            store.active_rules(),
+            vec![("梦人".to_owned(), "猛人".to_owned())]
+        );
         assert_eq!(store.record_correction("梦人", "猛人"), 2);
         assert_eq!(
             store.active_rules(),

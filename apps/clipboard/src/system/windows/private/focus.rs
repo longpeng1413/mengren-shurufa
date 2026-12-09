@@ -32,9 +32,6 @@ impl Focus {
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
         let element = unsafe { automation.GetFocusedElement() }.ok()?;
         let kind = unsafe { element.CurrentControlType() }.ok()?;
-        if kind != UIA_EditControlTypeId && kind != UIA_DocumentControlTypeId {
-            return None;
-        }
         if !unsafe { element.CurrentIsKeyboardFocusable() }
             .ok()?
             .as_bool()
@@ -163,13 +160,13 @@ fn is_editable_uia_control(
     if value_read_only == Some(true) {
         return false;
     }
+    if has_value_pattern && value_read_only == Some(false) {
+        return true;
+    }
     if control_type == UIA_EditControlTypeId.0 {
         return true;
     }
-    if control_type == UIA_DocumentControlTypeId.0 {
-        return (has_value_pattern && value_read_only != Some(true)) || has_text_edit_pattern;
-    }
-    false
+    has_text_edit_pattern
 }
 
 pub(super) fn is_desktop_or_shell_window(window: HWND) -> bool {
@@ -297,5 +294,9 @@ mod tests {
             None,
             true
         ));
+        // 聊天软件 / Electron 富文本输入框常暴露为 ComboBox(50003) + 可写 ValuePattern
+        assert!(is_editable_uia_control(50003, true, Some(false), false));
+        assert!(!is_editable_uia_control(50003, true, Some(true), false));
+        assert!(!is_editable_uia_control(50003, false, None, false));
     }
 }

@@ -95,6 +95,33 @@ impl CharPinyinMap {
         })
     }
 
+    /// 汉字的声母是否与 ASCII 字母发音相近（支持唇音 `b/p` 互认，用于 `B安`/`p安` 等混排错词匹配 `币安`）。
+    pub fn first_initial_matches_ascii(&self, ch: char, ascii_letter: char) -> bool {
+        if !ascii_letter.is_ascii_alphabetic() {
+            return false;
+        }
+        let letter = ascii_letter.to_ascii_lowercase();
+        let readings = self.exact_readings(ch);
+        if readings.is_empty() {
+            return false;
+        }
+        readings.iter().any(|syllable| {
+            let init = initial_of(syllable);
+            let first = init
+                .as_bytes()
+                .first()
+                .copied()
+                .or_else(|| syllable.as_bytes().first().copied());
+            match first {
+                Some(b) => {
+                    let b = b as char;
+                    b == letter || matches!((b, letter), ('b', 'p') | ('p', 'b'))
+                }
+                None => false,
+            }
+        })
+    }
+
     /// 宽松近音匹配：除精确/模糊同音外，允许 `>=2` 字词在其余字相同且仅 1 字不同时，该字共享声母（如 `某人` vs `猛人`）。
     pub fn is_near_homophone(&self, a: &[char], b: &[char]) -> bool {
         if self.is_homophone(a, b, true) {

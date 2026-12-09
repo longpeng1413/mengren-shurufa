@@ -201,31 +201,21 @@ fn apply_explicit_replacements(
         if wlen == 0 || wlen > n {
             continue;
         }
-        let ascii_word = wrong.is_ascii();
         let mut i = 0;
-        while i + wlen <= n {
-            if locked[i..i + wlen].iter().any(|&b| b) {
+        while i < n {
+            let Some(consume) = match_rule_at(&chars, i, &wrong_chars) else {
+                i += 1;
+                continue;
+            };
+            if locked[i..i + consume].iter().any(|&b| b) {
                 i += 1;
                 continue;
             }
-            let matched = if ascii_word {
-                chars[i..i + wlen]
-                    .iter()
-                    .zip(wrong_chars.iter())
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
-                    && ascii_boundary(&chars, i, i + wlen)
-            } else {
-                chars[i..i + wlen] == wrong_chars[..]
-            };
-            if matched {
-                replacements[i] = Some((wlen, right.as_str()));
-                for flag in &mut locked[i..i + wlen] {
-                    *flag = true;
-                }
-                i += wlen;
-            } else {
-                i += 1;
+            replacements[i] = Some((consume, right.as_str()));
+            for flag in &mut locked[i..i + consume] {
+                *flag = true;
             }
+            i += consume;
         }
     }
 
@@ -246,10 +236,66 @@ fn apply_explicit_replacements(
     (out, locked_bytes)
 }
 
-fn ascii_boundary(chars: &[char], start: usize, end: usize) -> bool {
-    let left_ok = start == 0 || !chars[start - 1].is_ascii_alphanumeric();
-    let right_ok = end == chars.len() || !chars[end].is_ascii_alphanumeric();
-    left_ok && right_ok
+/// 在 `chars[start..]` 处匹配 `wrong_chars`：
+/// ASCII 字符忽略大小写，且允许中英文交界处多出或缺少一个空格；
+/// 返回在 `chars` 中实际消耗的字符长度。
+fn match_rule_at(chars: &[char], start: usize, wrong_chars: &[char]) -> Option<usize> {
+    if wrong_chars.is_empty() || start >= chars.len() {
+        return None;
+    }
+    if wrong_chars
+        .first()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && start > 0
+        && chars[start - 1].is_ascii_alphanumeric()
+    {
+        return None;
+    }
+    let mut ti = start;
+    let mut wi = 0;
+    while wi < wrong_chars.len() {
+        let wc = wrong_chars[wi];
+        if wc == ' ' && wi > 0 && wi + 1 < wrong_chars.len() {
+            if ti < chars.len() && chars[ti] == ' ' {
+                ti += 1;
+            }
+            wi += 1;
+            continue;
+        }
+        if ti >= chars.len() {
+            return None;
+        }
+        if chars[ti] == ' '
+            && wc != ' '
+            && wi > 0
+            && (wrong_chars[wi - 1].is_ascii() != wc.is_ascii())
+        {
+            ti += 1;
+            if ti >= chars.len() {
+                return None;
+            }
+        }
+        let tc = chars[ti];
+        let eq = if wc.is_ascii() && tc.is_ascii() {
+            wc.eq_ignore_ascii_case(&tc)
+        } else {
+            wc == tc
+        };
+        if !eq {
+            return None;
+        }
+        ti += 1;
+        wi += 1;
+    }
+    if wrong_chars
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && ti < chars.len()
+        && chars[ti].is_ascii_alphanumeric()
+    {
+        return None;
+    }
+    Some(ti - start)
 }
 
 fn collect_hotwords(

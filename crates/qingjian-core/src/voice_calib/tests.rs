@@ -83,6 +83,8 @@ fn test_dict() -> Dictionary {
          长\tzhang\t500\n\
          常\tchang\t700\n\
          安\tan\t600\n\
+         币\tbi\t600\n\
+         啊\ta\t500\n\
          暗\tan\t300\n\
          打\tda\t800\n\
          开\tkai\t800\n\
@@ -548,5 +550,86 @@ fn explicit_long_hotword_calibrates_single_char_near_homophone() {
             &lm,
         ),
         "某人说话很好听。"
+    );
+}
+
+#[test]
+fn mixed_ascii_han_corrections_auto_learn_with_and_without_backspace() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    let cand_bian = crate::Candidate {
+        text: "币安".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["bi".to_owned(), "an".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+
+    // 1. 不按退格直接选中 B安 覆盖改打 币安；句中同时存在 BTC / OKX 不应误匹配
+    engine.commit_voice("B安和OKX的BTC合约现货。");
+    engine.commit(&cand_bian);
+
+    // 2. 不按退格直接选中 be安 覆盖改打 币安
+    engine.commit_voice("be安的BTC合约。");
+    engine.commit(&cand_bian);
+
+    // 3. 退格删掉句尾 BM 后改打 币安
+    engine.commit_voice("看看BM");
+    engine.note_backspace();
+    engine.note_backspace();
+    engine.commit(&cand_bian);
+
+    let learned = rules_ref.lock().unwrap();
+    assert!(
+        learned.iter().any(|(w, r, _)| w == "B安" && r == "币安"),
+        "expected B安 => 币安, got {learned:?}"
+    );
+    assert!(
+        learned.iter().any(|(w, r, _)| w == "be安" && r == "币安"),
+        "expected be安 => 币安, got {learned:?}"
+    );
+    assert!(
+        learned.iter().any(|(w, r, _)| w == "BM" && r == "币安"),
+        "expected BM => 币安, got {learned:?}"
+    );
+    assert!(
+        !learned.iter().any(|(w, _, _)| w == "BTC" || w == "OKX"),
+        "must not mislearn BTC/OKX: {learned:?}"
+    );
+}
+
+#[test]
+fn explicit_mixed_rules_match_case_and_optional_spaces() {
+    let dict = test_dict();
+    let pinyin = CharPinyinMap::from_dictionary(&dict);
+    let lm = crate::sentence::NoLanguageModel;
+    let lex = VoiceLexicon::parse("B安 => 币安\np安 => 币安\nBon和 Ox => 币安和OKX\n");
+    let config = VoiceCalibrationConfig::default();
+
+    assert_eq!(
+        calibrate_text("b安的BTC", config, &lex, &[], &[], &pinyin, &dict, &lm),
+        "币安的BTC"
+    );
+    assert_eq!(
+        calibrate_text("B 安和P 安", config, &lex, &[], &[], &pinyin, &dict, &lm),
+        "币安和币安"
+    );
+    assert_eq!(
+        calibrate_text(
+            "bon和Ox合约，about不变",
+            config,
+            &lex,
+            &[],
+            &[],
+            &pinyin,
+            &dict,
+            &lm
+        ),
+        "币安和OKX合约，about不变"
     );
 }

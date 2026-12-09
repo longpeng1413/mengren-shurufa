@@ -128,21 +128,22 @@ impl VoiceCommitTrace {
             return None;
         }
 
-        let matched_pos = if self.erased_chars > 0 {
+        let (matched_pos, wrong_len) = if self.erased_chars > 0 {
             self.match_tail(&typed_chars, pinyin)
                 .or_else(|| self.match_unique_in_sentence(&typed_chars, pinyin))?
         } else {
             self.match_unique_in_sentence(&typed_chars, pinyin)?
         };
 
-        let (wrong, right) = build_contextual_rule(&self.chars, matched_pos, len, &typed_chars)?;
+        let (wrong, right) =
+            build_contextual_rule(&self.chars, matched_pos, wrong_len, &typed_chars)?;
         self.chars
-            .splice(matched_pos..matched_pos + len, typed_chars);
+            .splice(matched_pos..matched_pos + wrong_len, typed_chars);
         self.erased_chars = 0;
         Some((wrong, right))
     }
 
-    fn match_tail(&self, typed_chars: &[char], pinyin: &CharPinyinMap) -> Option<usize> {
+    fn match_tail(&self, typed_chars: &[char], pinyin: &CharPinyinMap) -> Option<(usize, usize)> {
         let start = self.chars.len().saturating_sub(self.erased_chars);
         let mut slice = &self.chars[start..];
         while let Some(&last) = slice.last() {
@@ -162,17 +163,42 @@ impl VoiceCommitTrace {
             && slice.iter().all(|c| crate::sentence::is_han(*c))
             && matches
         {
-            Some(start)
-        } else {
-            None
+            return Some((start, slice.len()));
         }
+        // 中英混排/英文错词退格匹配（如删掉 B安 / be安 / BM / Bon 再打 币安）
+        if (1..=8).contains(&slice.len())
+            && slice != typed_chars
+            && slice.iter().any(|c| c.is_ascii_alphabetic())
+            && slice
+                .iter()
+                .all(|c| crate::sentence::is_han(*c) || c.is_ascii_alphanumeric() || *c == ' ')
+        {
+            let shares_han = slice.iter().any(|&sc| {
+                crate::sentence::is_han(sc)
+                    && typed_chars.iter().any(|&tc| {
+                        let pair_a = [sc];
+                        let pair_b = [tc];
+                        sc == tc
+                            || pinyin.is_homophone(&pair_a, &pair_b, true)
+                            || pinyin.shares_initial(sc, tc)
+                    })
+            });
+            let first_ascii_matches = slice
+                .iter()
+                .find(|c| c.is_ascii_alphabetic())
+                .is_some_and(|&ch| pinyin.first_initial_matches_ascii(typed_chars[0], ch));
+            if shares_han || first_ascii_matches {
+                return Some((start, slice.len()));
+            }
+        }
+        None
     }
 
     fn match_unique_in_sentence(
         &self,
         typed_chars: &[char],
         pinyin: &CharPinyinMap,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         let len = typed_chars.len();
         if self.chars.len() < len {
             return None;
@@ -195,7 +221,7 @@ impl VoiceCommitTrace {
                     // 全句多处同音，无法唯一确定用户删了哪一处
                     return None;
                 }
-                found = Some(pos);
+                found = Some((pos, len));
             }
         }
         if count == 1 {
@@ -211,25 +237,120 @@ impl VoiceCommitTrace {
                     if initial_found.is_some() {
                         return None;
                     }
-                    initial_found = Some(pos);
+                    initial_found = Some((pos, 1));
                 }
             }
             return initial_found;
         }
-        None
+        // 2 字以上纠错：补充中英混排唯一匹配（如 B安 / be安 / B 安 / p安 -> 币安），绝不碰纯英文词如 BTC/OKX
+        match_unique_mixed_ascii_han(&self.chars, typed_chars, pinyin)
     }
+}
+
+/// 扫描全句唯一的中英混排错词（必须同时含 ASCII 字母与汉字，防止误伤 BTC/OKX 等纯英文缩写）。
+fn match_unique_mixed_ascii_han(
+    chars: &[char],
+    typed_chars: &[char],
+    pinyin: &CharPinyinMap,
+) -> Option<(usize, usize)> {
+    let n = chars.len();
+    let tlen = typed_chars.len();
+    if tlen < 2 || n < 2 {
+        return None;
+    }
+    let mut found: Option<(usize, usize)> = None;
+    for pos in 0..n {
+        if pos > 0 && chars[pos].is_ascii_alphabetic() && chars[pos - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        // 形式 A：1..=4 个 ASCII 字母（可选 1 个空格）+ 汉字尾（长度 = tlen - 1）
+        if chars[pos].is_ascii_alphabetic() {
+            let mut ascii_end = pos;
+            while ascii_end < n && ascii_end - pos < 4 && chars[ascii_end].is_ascii_alphabetic() {
+                ascii_end += 1;
+            }
+            if ascii_end < n && chars[ascii_end].is_ascii_alphanumeric() {
+                continue;
+            }
+            let mut han_start = ascii_end;
+            if han_start < n && chars[han_start] == ' ' {
+                han_start += 1;
+            }
+            let han_need = tlen - 1;
+            if han_start + han_need <= n {
+                let han_slice = &chars[han_start..han_start + han_need];
+                if han_slice.iter().all(|c| crate::sentence::is_han(*c))
+                    && pinyin.first_initial_matches_ascii(typed_chars[0], chars[pos])
+                    && han_slice
+                        .iter()
+                        .zip(typed_chars[1..].iter())
+                        .all(|(&sc, &tc)| {
+                            sc == tc
+                                || pinyin.is_homophone(&[sc], &[tc], true)
+                                || pinyin.shares_initial(sc, tc)
+                        })
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((pos, han_start + han_need - pos));
+                    continue;
+                }
+            }
+        }
+        // 形式 B：汉字头（长度 = tlen - 1）+（可选 1 个空格）+ 1..=4 个 ASCII 字母
+        let han_need = tlen - 1;
+        if pos + han_need < n
+            && chars[pos..pos + han_need]
+                .iter()
+                .all(|c| crate::sentence::is_han(*c))
+        {
+            let mut ascii_start = pos + han_need;
+            if ascii_start < n && chars[ascii_start] == ' ' {
+                ascii_start += 1;
+            }
+            if ascii_start < n && chars[ascii_start].is_ascii_alphabetic() {
+                let mut ascii_end = ascii_start;
+                while ascii_end < n
+                    && ascii_end - ascii_start < 4
+                    && chars[ascii_end].is_ascii_alphabetic()
+                {
+                    ascii_end += 1;
+                }
+                let boundary_ok = ascii_end == n || !chars[ascii_end].is_ascii_alphanumeric();
+                if boundary_ok
+                    && pinyin.first_initial_matches_ascii(typed_chars[tlen - 1], chars[ascii_start])
+                    && chars[pos..pos + han_need]
+                        .iter()
+                        .zip(typed_chars[..han_need].iter())
+                        .all(|(&sc, &tc)| {
+                            sc == tc
+                                || pinyin.is_homophone(&[sc], &[tc], true)
+                                || pinyin.shares_initial(sc, tc)
+                        })
+                {
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some((pos, ascii_end - pos));
+                }
+            }
+        }
+    }
+    found
 }
 
 fn build_contextual_rule(
     chars: &[char],
     pos: usize,
-    len: usize,
+    wrong_len: usize,
     typed_chars: &[char],
 ) -> Option<(String, String)> {
-    if len >= 2 {
-        let wrong: String = chars[pos..pos + len].iter().collect();
+    if typed_chars.len() >= 2 || wrong_len >= 2 {
+        let wrong: String = chars[pos..pos + wrong_len].iter().collect();
+        let wrong = wrong.trim().to_owned();
         let right: String = typed_chars.iter().collect();
-        return Some((wrong, right));
+        return (!wrong.is_empty() && wrong != right).then_some((wrong, right));
     }
     // 单字纠错：优先取左侧最多 2 个连续汉字作为上下文（如 交易时 => 交易是）；
     // 句首单字取右侧 1 个汉字作为上下文（如 某人 => 猛人）。
@@ -237,10 +358,10 @@ fn build_contextual_rule(
     while left > 0 && pos - left < 2 && crate::sentence::is_han(chars[left - 1]) {
         left -= 1;
     }
-    let mut right_end = pos + len;
+    let mut right_end = pos + wrong_len;
     if left == pos {
         while right_end < chars.len()
-            && right_end - (pos + len) < 1
+            && right_end - (pos + wrong_len) < 1
             && crate::sentence::is_han(chars[right_end])
         {
             right_end += 1;
@@ -257,7 +378,7 @@ fn build_contextual_rule(
     for ch in typed_chars {
         right.push(*ch);
     }
-    for ch in &chars[pos + len..right_end] {
+    for ch in &chars[pos + wrong_len..right_end] {
         right.push(*ch);
     }
     (wrong != right).then_some((wrong, right))
