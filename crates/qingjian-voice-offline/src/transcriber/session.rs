@@ -143,7 +143,7 @@ impl Session {
 }
 
 /// 说话途中每隔这么久重识别一次。
-const PARTIAL_EVERY: Duration = Duration::from_millis(900);
+const PARTIAL_EVERY: Duration = Duration::from_millis(450);
 
 /// 当前段不到这么长不出中间结果（太短的识别不准，白耗电）。
-const MIN_PARTIAL_SECONDS: f32 = 0.6;
+const MIN_PARTIAL_SECONDS: f32 = 0.35;

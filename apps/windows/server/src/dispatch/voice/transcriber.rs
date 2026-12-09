@@ -19,6 +19,9 @@ pub fn build(
     if config.is_offline() {
         let offline = offline_config(config, user_dir, exe_dir);
         tracing::info!(root = %offline.model.root().display(), "语音识别：本机离线（SenseVoice）");
+        if offline.model.installed() {
+            qingjian_voice_offline::warmup_offline(offline.clone());
+        }
         return Box::new(OfflineTranscriber::new(offline));
     }
     if config.is_volcengine() {

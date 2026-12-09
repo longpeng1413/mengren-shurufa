@@ -29,6 +29,13 @@ impl ClipboardApp {
                 }
             }
             Signal::Sync(event) => self.handle_sync(event),
+            #[cfg(windows)]
+            Signal::Reconnect => {
+                if let Some(service) = self.link.service() {
+                    tracing::info!("System unlocked or resumed, reconnecting sync peers");
+                    service.reconnect_all();
+                }
+            }
             Signal::Settings(settings) => {
                 let sync_changed = settings.relay_enabled != self.settings.relay_enabled
                     || settings.private_receive != self.settings.private_receive

@@ -38,6 +38,7 @@ impl Recognizer {
         config.feat.sample_rate = SAMPLE_RATE as i32;
         config.feat.feature_dim = 80;
         config.model.sense_voice.model = model.as_ptr();
+        config.model.sense_voice.language = c"zh".as_ptr();
         config.model.sense_voice.use_itn = 1;
         config.model.tokens = tokens.as_ptr();
         config.model.num_threads = threads.max(1);

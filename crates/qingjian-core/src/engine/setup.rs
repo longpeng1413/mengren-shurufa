@@ -32,6 +32,7 @@ impl Engine {
     pub fn set_custom_phrases(&mut self, phrases: Vec<crate::CustomPhrase>) -> Result<(), String> {
         crate::custom_phrase::validate_phrases(&phrases)?;
         self.custom_phrases = phrases;
+        *self.cached_voice_lexicon.borrow_mut() = None;
         Ok(())
     }
 

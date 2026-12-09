@@ -462,7 +462,10 @@ unsafe extern "system" fn procedure(
         0x02B1 => {
             match wparam.0 {
                 2 | 4 | 6 | 7 => super::private::lock(),
-                8 => super::private::unlock(),
+                8 => {
+                    super::private::unlock();
+                    send(Signal::Reconnect);
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -475,6 +478,7 @@ unsafe extern "system" fn procedure(
                         super::private::lock();
                     }
                     super::private::resume();
+                    send(Signal::Reconnect);
                 }
                 _ => {}
             }

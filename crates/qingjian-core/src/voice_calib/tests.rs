@@ -633,3 +633,48 @@ fn explicit_mixed_rules_match_case_and_optional_spaces() {
         "币安和OKX合约，about不变"
     );
 }
+
+#[test]
+fn two_letter_ascii_before_han_auto_learns_without_touching_btc_okx() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    let cand_bian = crate::Candidate {
+        text: "币安".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["bi".to_owned(), "an".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+
+    engine.commit_voice("BR和OKX的BTC合约。");
+    engine.commit(&cand_bian);
+
+    engine.commit_voice("BI和OKX的BTC合约。");
+    engine.commit(&cand_bian);
+
+    engine.commit_voice("BM和OKX的BTC合约。");
+    engine.commit(&cand_bian);
+
+    let learned = rules_ref.lock().unwrap();
+    assert!(
+        learned.iter().any(|(w, r, _)| w == "BR" && r == "币安"),
+        "expected BR => 币安, got {learned:?}"
+    );
+    assert!(
+        learned.iter().any(|(w, r, _)| w == "BI" && r == "币安"),
+        "expected BI => 币安, got {learned:?}"
+    );
+    assert!(
+        learned.iter().any(|(w, r, _)| w == "BM" && r == "币安"),
+        "expected BM => 币安, got {learned:?}"
+    );
+    assert!(
+        !learned.iter().any(|(w, _, _)| w == "BTC" || w == "OKX"),
+        "must not mislearn BTC/OKX: {learned:?}"
+    );
+}

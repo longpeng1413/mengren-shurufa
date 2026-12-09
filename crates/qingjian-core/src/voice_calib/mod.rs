@@ -244,6 +244,7 @@ impl VoiceCommitTrace {
         }
         // 2 字以上纠错：补充中英混排唯一匹配（如 B安 / be安 / B 安 / p安 -> 币安），绝不碰纯英文词如 BTC/OKX
         match_unique_mixed_ascii_han(&self.chars, typed_chars, pinyin)
+            .or_else(|| match_unique_two_letter_prefix(&self.chars, typed_chars, pinyin))
     }
 }
 
@@ -336,6 +337,45 @@ fn match_unique_mixed_ascii_han(
                 }
             }
         }
+    }
+    found
+}
+
+/// 扫描全句唯一的「2 字母独立英文词紧邻汉字」错词（如 `BR和...`、`BI的...`、`BM合约`），
+/// 要求首字母匹配正词首字声母（如 B/p 匹配 币），且只匹配恰好 2 字母词以避开 BTC/OKX 等 3+ 字母缩写。
+fn match_unique_two_letter_prefix(
+    chars: &[char],
+    typed_chars: &[char],
+    pinyin: &CharPinyinMap,
+) -> Option<(usize, usize)> {
+    let n = chars.len();
+    if typed_chars.len() < 2 || n < 3 {
+        return None;
+    }
+    let mut found: Option<(usize, usize)> = None;
+    for pos in 0..=n.saturating_sub(2) {
+        if !(chars[pos].is_ascii_alphabetic() && chars[pos + 1].is_ascii_alphabetic()) {
+            continue;
+        }
+        let left_ok = pos == 0 || !chars[pos - 1].is_ascii_alphanumeric();
+        let right_ok = pos + 2 == n || !chars[pos + 2].is_ascii_alphanumeric();
+        if !left_ok || !right_ok {
+            continue;
+        }
+        let right_han = (pos + 2 < n && crate::sentence::is_han(chars[pos + 2]))
+            || (pos + 3 < n && chars[pos + 2] == ' ' && crate::sentence::is_han(chars[pos + 3]));
+        let left_han = (pos > 0 && crate::sentence::is_han(chars[pos - 1]))
+            || (pos >= 2 && chars[pos - 1] == ' ' && crate::sentence::is_han(chars[pos - 2]));
+        if !(right_han || left_han) {
+            continue;
+        }
+        if !pinyin.first_initial_matches_ascii(typed_chars[0], chars[pos]) {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some((pos, 2));
     }
     found
 }

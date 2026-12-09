@@ -44,6 +44,10 @@ pub enum Signal {
     /// 同步服务的消息。
     Sync(SyncEvent),
 
+    /// 系统唤醒或解锁，立即重连配对设备。
+    #[cfg(windows)]
+    Reconnect,
+
     /// 按了呼出快捷键。
     Hotkey {
         /// 粘贴回去的目标：Windows 是当时的前台窗口（`HWND` 的值），macOS 是前台程序的进程号。

@@ -26,11 +26,13 @@ impl Engine {
     /// 替换语音专属词库。
     pub fn set_voice_lexicon(&mut self, lexicon: VoiceLexicon) {
         self.voice_lexicon = lexicon;
+        *self.cached_voice_lexicon.borrow_mut() = None;
     }
 
     /// 更新语音校准开关配置。
     pub fn set_voice_calibration(&mut self, config: VoiceCalibrationConfig) {
         self.voice_calib_config = config;
+        *self.cached_voice_lexicon.borrow_mut() = None;
     }
 
     /// 把语音自学习数据落盘。
@@ -77,15 +79,22 @@ impl Engine {
         if !self.voice_calib_config.enabled {
             return text.to_owned();
         }
-        let mut effective_lexicon = self.voice_lexicon.clone();
-        for phrase in &self.custom_phrases {
-            if !phrase.enabled {
-                continue;
+        if self.cached_voice_lexicon.borrow().is_none() {
+            let mut merged = self.voice_lexicon.clone();
+            for phrase in &self.custom_phrases {
+                if !phrase.enabled {
+                    continue;
+                }
+                if phrase.code.is_empty() || self.voice_calib_config.use_user_words {
+                    merged.extend_from_phrase_text(&phrase.text);
+                }
             }
-            if phrase.code.is_empty() || self.voice_calib_config.use_user_words {
-                effective_lexicon.extend_from_phrase_text(&phrase.text);
-            }
+            *self.cached_voice_lexicon.borrow_mut() = Some(merged);
         }
+        let lexicon_ref = self.cached_voice_lexicon.borrow();
+        let Some(effective_lexicon) = lexicon_ref.as_ref() else {
+            return text.to_owned();
+        };
         let extra = self.voice_extra_hotwords();
         let learned = if self.voice_calib_config.auto_learn {
             self.voice_learner.active_rules()
@@ -103,7 +112,7 @@ impl Engine {
         calibrate_text(
             text,
             self.voice_calib_config,
-            &effective_lexicon,
+            effective_lexicon,
             &learned,
             &extra,
             pinyin,

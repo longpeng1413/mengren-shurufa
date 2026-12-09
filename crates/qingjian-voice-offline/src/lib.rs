@@ -27,6 +27,11 @@ pub fn model_loaded() -> bool {
     shared::loaded()
 }
 
+/// 在后台线程提前预热离线模型，消除首次语音识别冷启动延迟。
+pub fn warmup_offline(config: OfflineConfig) {
+    shared::warmup(config);
+}
+
 /// 设置页「测试识别」：加载模型（已加载就直接用）并识别半秒静音，阻塞到完成，回用时。
 pub fn test_recognizer(config: &OfflineConfig) -> Result<Duration, OfflineError> {
     let started = Instant::now();

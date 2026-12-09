@@ -104,7 +104,21 @@ fn spawn_reaper() {
     }
 }
 
-/// 空闲这么久释放模型。
-pub const IDLE: Duration = Duration::from_secs(180);
+/// 启动时在后台提前加载离线模型（已加载或未安装则直接跳过），消除首次长按说话的 1～2 秒冷启动等待。
+pub fn warmup(config: OfflineConfig) {
+    if !config.model.installed() || loaded() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("mengren-voice-warmup".to_owned())
+        .spawn(move || {
+            if let Err(error) = acquire(&config) {
+                tracing::debug!(%error, "offline speech model warmup skipped");
+            }
+        });
+}
+
+/// 空闲这么久释放模型（30 分钟内随时秒级唤醒）。
+pub const IDLE: Duration = Duration::from_secs(1800);
 
 const CHECK_EVERY: Duration = Duration::from_secs(20);

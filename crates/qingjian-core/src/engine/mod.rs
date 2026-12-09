@@ -404,6 +404,9 @@ pub struct Engine {
     /// 语音专属词库（热词 + 显式替换）。
     voice_lexicon: crate::voice_calib::VoiceLexicon,
 
+    /// 合并自定义短语后的语音词库缓存，配置变化时失效。
+    cached_voice_lexicon: std::cell::RefCell<Option<crate::voice_calib::VoiceLexicon>>,
+
     /// 语音改错自学习持久化方。
     voice_learner: Box<dyn crate::voice_calib::VoiceLearner>,
 
@@ -626,6 +629,7 @@ impl Engine {
             traditional: Traditional::default(),
             voice_calib_config: crate::voice_calib::VoiceCalibrationConfig::default(),
             voice_lexicon: crate::voice_calib::VoiceLexicon::default(),
+            cached_voice_lexicon: std::cell::RefCell::new(None),
             voice_learner: Box::new(crate::voice_calib::NoVoiceLearner),
             char_pinyin: std::cell::RefCell::new(None),
             voice_trace: None,
