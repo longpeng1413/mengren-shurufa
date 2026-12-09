@@ -107,8 +107,9 @@ val stageData by tasks.registering(Sync::class) {
     into(bundledAssets.map { it.dir("data") })
     if (hasGenerated) {
         from(generated) {
-            // 学习语言可选，几门语言的释义表都带上（共约 65 MB）
+            // 学习语言可选，保留英语及其余外语释义表，清理不再随包的越南语释义
             include("dict.qj", "lm.qj", "glossary-*.qj", "english.tsv")
+            exclude("glossary-vi.qj")
         }
         // 随包领域词库（与 PC 同一份），词库页里勾选
         from(generated.resolve("dicts")) { into("dicts") }
@@ -118,11 +119,6 @@ val stageData by tasks.registering(Sync::class) {
     from(repoRoot.resolve("assets/emoji")) { include("emoji-zh.tsv", "emoji-en.tsv") }
     // 词汇等级表（英语 CEFR、日语 JLPT），生词本按级筛与统计页按级分用
     from(repoRoot.resolve("assets/levels")) { include("levels-*.tsv") }
-    // 五笔码表（形码方案用，与 PC 随包的同一份），解出来仍叫 wubi86.tsv
-    from(repoRoot.resolve("assets/schemes/wubi86")) {
-        include("table.tsv")
-        rename { "wubi86.tsv" }
-    }
 }
 
 // 本机离线语音识别的引擎（sherpa-onnx，Apache-2.0）：取 pub.dev 上 sherpa_onnx_android_arm64 包里预编译好的两个库，

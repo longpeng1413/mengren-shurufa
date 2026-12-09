@@ -45,15 +45,27 @@ pub fn scheme_options(page: &Page) -> Vec<(String, String)> {
         .iter()
         .filter(|_| Feature::Schemes.here())
         .map(|entry| (entry.label.clone(), entry.id.clone()));
+    let keep = |scheme: &&Scheme| {
+        *scheme != &Scheme::Zhuyin && (Feature::Schemes.here() || *scheme != &Scheme::Off)
+    };
     let split = Scheme::ALL
         .iter()
         .rposition(|scheme| matches!(scheme, Scheme::Shuangpin(_)))
         .map_or(Scheme::ALL.len(), |last| last + 1);
     Scheme::ALL[..split]
         .iter()
+        .filter(keep)
         .map(builtin)
         .chain(custom)
-        .chain(Scheme::ALL[split..].iter().map(builtin))
+        .chain(Scheme::ALL[split..].iter().filter(keep).map(builtin))
+        .collect()
+}
+
+/// 界面上列出的学习语言（过滤掉已清理的越南语）。
+pub fn visible_learning_languages() -> Vec<(&'static str, &'static str)> {
+    learning_languages()
+        .into_iter()
+        .filter(|(code, _)| *code != "vi")
         .collect()
 }
 
@@ -144,22 +156,26 @@ pub fn menu(
                 let selected = values.iter().position(|value| *value == current);
                 ("code", labels, strings(values), selected)
             }
-            Popup::LearningLanguage => (
-                "learning_language",
-                learning_languages()
+            Popup::LearningLanguage => {
+                let languages = visible_learning_languages();
+                let current = languages
                     .iter()
-                    .map(|(_, label)| (*label).to_owned())
-                    .collect(),
-                strings(
-                    learning_languages()
+                    .position(|(code, _)| *code == general.learning_language);
+                (
+                    "learning_language",
+                    languages
                         .iter()
-                        .map(|(code, _)| (*code).to_owned())
+                        .map(|(_, label)| (*label).to_owned())
                         .collect(),
-                ),
-                learning_languages()
-                    .iter()
-                    .position(|(code, _)| *code == general.learning_language),
-            ),
+                    strings(
+                        languages
+                            .iter()
+                            .map(|(code, _)| (*code).to_owned())
+                            .collect(),
+                    ),
+                    current,
+                )
+            }
             Popup::Traditional => {
                 let current = general.traditional();
                 (

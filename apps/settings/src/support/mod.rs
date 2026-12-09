@@ -130,8 +130,8 @@ impl Feature {
     fn table(self) -> [Status; 3] {
         use Status::{NotApplicable as No, Planned as Todo, Supported as Yes};
         match self {
-            Self::AuxCode => [Yes, Yes, Todo],
-            Self::Schemes => [Yes, Yes, Todo],
+            Self::AuxCode => [Yes, No, Todo],
+            Self::Schemes => [Yes, No, Todo],
             Self::SwitchKeys => [Yes, Yes, Yes],
             // macOS 只做了单击 Shift，Caps Lock 仍是系统那一套
             Self::SwitchKeyCombos => [No, Yes, Yes],
@@ -227,6 +227,7 @@ impl Feature {
             Self::AuxCode => &[
                 (PageId::Input, "input.aux_enabled"),
                 (PageId::Input, "shortcut.aux_code_key"),
+                (PageId::Input, "笔画"),
                 (PageId::Input, "input.import_code_table"),
             ],
             Self::Schemes => &[(PageId::Input, "input.code")],

@@ -158,6 +158,7 @@ data class Settings(
             val prefs = preferences(context)
             return Settings(
                 layout = Layout.entries.firstOrNull { it.name == prefs.getString(KEY_LAYOUT, null) }
+                    ?.takeUnless { it == Layout.WUBI || it == Layout.ZHUYIN }
                     ?: Layout.QWERTY,
                 heightPercent = prefs.getInt(KEY_HEIGHT, 100).coerceIn(HEIGHT_MIN, HEIGHT_MAX),
                 fullscreenAdapt = prefs.getBoolean(KEY_FULLSCREEN, true),

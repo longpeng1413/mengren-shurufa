@@ -11,7 +11,7 @@ import app.qingjian.inputmethod.settings.Settings
 import app.qingjian.inputmethod.settings.home.SettingsPage
 
 /**
- * 输入二级页：管「打出什么字」——中文输入方案（选了双拼 / 五笔多出各自的选项）、拼音（模糊音、纠错、分次选词）、
+ * 输入二级页：管「打出什么字」——中文输入方案（选了双拼多出各自的选项）、拼音（模糊音、纠错、分次选词）、
  * 中英混打、候选后面配的 emoji / 颜文字 / 符号、标点与字形、学习输入习惯。与 PC 设置程序「输入」「中英文」「候选」页的同名项一致；改了马上写设置，开着的键盘跟着重建。
  */
 class InputSettingsActivity : PageActivity() {
@@ -63,7 +63,7 @@ class InputSettingsActivity : PageActivity() {
         )
     }
 
-    /** 五种方案排成一行方块，选中的描品牌色边。 */
+    /** 三种拼音方案排成一行方块，选中的描品牌色边。 */
     private fun layoutPicker(current: Settings.Layout) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL
         setPadding(ui.dp(8), ui.dp(14), ui.dp(8), ui.dp(12))
@@ -98,7 +98,7 @@ class InputSettingsActivity : PageActivity() {
         else -> R.string.layout_english_note
     }
 
-    /** 选了双拼才有方案与 preedit 写法，选了五笔才有混输（与 PC 设置程序的这几项一致）。 */
+    /** 选了双拼才有方案与 preedit 写法。 */
     private fun schemeRows(settings: Settings): List<View> = when (settings.layout) {
         Settings.Layout.SHUANGPIN -> {
             val choices = Shuangpin.choices
@@ -116,12 +116,6 @@ class InputSettingsActivity : PageActivity() {
                 },
             )
         }
-
-        Settings.Layout.WUBI -> listOf(
-            ui.toggle(R.string.wubi_mixed_title, R.string.wubi_mixed_note, settings.wubiMixed) {
-                prefs.edit().putBoolean(Settings.KEY_WUBI_MIXED, it).apply()
-            },
-        )
 
         else -> emptyList()
     }
@@ -188,8 +182,6 @@ class InputSettingsActivity : PageActivity() {
             Settings.Layout.QWERTY to "QW",
             Settings.Layout.NINE_KEY to "9",
             Settings.Layout.SHUANGPIN to "双",
-            Settings.Layout.WUBI to "五",
-            Settings.Layout.ZHUYIN to "ㄅ",
         )
     }
 }

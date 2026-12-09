@@ -88,10 +88,6 @@ Source: "{#Repo}\data\generated\glossary-en.qj"; DestDir: "{app}\data\generated"
 Source: "{#Repo}\data\generated\glossary-zh.qj"; DestDir: "{app}\data\generated";       Flags: ignoreversion
 Source: "{#Repo}\data\generated\english.tsv";    DestDir: "{app}\data\generated";       Flags: ignoreversion
 Source: "{#Repo}\data\generated\dicts\*.qj";     DestDir: "{app}\data\generated\dicts";  Flags: ignoreversion
-; —— 随包辅码码表（笔画，开箱可用）：Server 扫 data\generated\codes\；CNS11643 筆順資料派生，署名见「关于」页 ——
-;    产品数据一律不加 skipifsourcedoesntexist：缺了就编不过，不悄悄打出少数据的包（build.ps1 编译前先查一遍）
-Source: "{#Repo}\data\generated\codes\*.qj";   DestDir: "{app}\data\generated\codes"; Flags: ignoreversion
-Source: "{#Repo}\assets\stroke\LICENSE-CNS11643.txt"; DestDir: "{app}\data\generated\codes"; Flags: ignoreversion
 ; 本地整句模型不随包：含章·通变与知意都在设置的「实验功能」里下载到用户目录 %APPDATA%\Qingjian\models
 ; —— 随 git 的资源 ——
 Source: "{#Repo}\assets\emoji\emoji-zh.tsv";     DestDir: "{app}\assets\emoji";  Flags: ignoreversion
@@ -101,11 +97,6 @@ Source: "{#Repo}\assets\levels\levels-en.tsv";   DestDir: "{app}\assets\levels";
 Source: "{#Repo}\assets\wordcard\wordcard-en.tsv";      DestDir: "{app}\assets\wordcard"; Flags: ignoreversion
 Source: "{#Repo}\assets\wordcard\LICENSE-ECDICT.txt";   DestDir: "{app}\assets\wordcard"; Flags: ignoreversion
 Source: "{#Repo}\assets\wordcard\LICENSE-CMUdict.txt";  DestDir: "{app}\assets\wordcard"; Flags: ignoreversion
-; 随包形码方案（五笔，见 assets/schemes/wubi86/README.md；极点 86 码表，Apache-2.0）。
-; 走 assets\ 与 emoji / levels 一致，Server 的 `dispatch::code::find_bundled_schemes` 照同一个相对路径找，
-; 开发布局（cargo run）也对得上
-Source: "{#Repo}\assets\schemes\wubi86\scheme.toml";  DestDir: "{app}\assets\schemes\wubi86"; Flags: ignoreversion
-Source: "{#Repo}\assets\schemes\wubi86\table.tsv";    DestDir: "{app}\assets\schemes\wubi86"; Flags: ignoreversion
 Source: "{#Repo}\assets\sample\dict.tsv";        DestDir: "{app}\assets\sample"; Flags: ignoreversion
 ; —— 知意（ONNX）的运行库：开发时 Server 从 target\installer\onnxruntime 加载；
 ;    由 build.ps1 调 fetch-onnxruntime.ps1 取到 target\installer\onnxruntime（含许可）。
@@ -192,10 +183,12 @@ Type: files; Name: "{app}\wuceffectsi.dll"
 Type: files; Name: "{app}\data\generated\glossary-ja.qj"; Check: not ConfigHas('learning_language', 'ja')
 Type: files; Name: "{app}\assets\levels\levels-ja.tsv"; Check: not ConfigHas('learning_language', 'ja')
 Type: files; Name: "{app}\data\generated\glossary-es.qj"; Check: not ConfigHas('learning_language', 'es')
-Type: files; Name: "{app}\data\generated\glossary-vi.qj"; Check: not ConfigHas('learning_language', 'vi')
+Type: files; Name: "{app}\data\generated\glossary-vi.qj"
 Type: files; Name: "{app}\data\generated\glossary-de.qj"; Check: not ConfigHas('learning_language', 'de')
-Type: files; Name: "{app}\data\generated\vietnamese.tsv"; Check: not ConfigHas('double_shift_input', 'vietnamese')
-Type: files; Name: "{app}\data\generated\vietnamese-zh.tsv"; Check: not ConfigHas('double_shift_input', 'vietnamese')
+Type: files; Name: "{app}\data\generated\vietnamese.tsv"
+Type: files; Name: "{app}\data\generated\vietnamese-zh.tsv"
+Type: filesandordirs; Name: "{app}\data\generated\codes"
+Type: filesandordirs; Name: "{app}\assets\schemes\wubi86"
 
 [UninstallDelete]
 ; 历次升级留下的旧版本 DLL（正常在升级时就删了；仍被占用的会留到这里）。

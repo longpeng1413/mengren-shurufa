@@ -42,8 +42,7 @@ $data = @(
     'data\generated\dict.qj',
     'data\generated\lm.qj',
     'data\generated\english.tsv',
-    'data\generated\dicts\*.qj',
-    'data\generated\codes\*.qj'
+    'data\generated\dicts\*.qj'
 ) + ('en', 'zh' | ForEach-Object { "data\generated\glossary-$_.qj" })
 $absent = @($data | Where-Object { -not (Test-Path (Join-Path $Repo $_)) })
 if ($absent.Count -gt 0) {

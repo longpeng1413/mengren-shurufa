@@ -14,6 +14,7 @@ use qingjian_platform::UpdateChannel;
 
 use crate::i18n::{tr, tr_args};
 use crate::message::Message;
+use crate::support::Feature;
 use crate::system::action::Action;
 use crate::view::Page;
 use crate::view::parts::actions::{actions, with_notice};
@@ -170,6 +171,11 @@ pub fn about(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     ];
     if open {
         for (title, text) in SOURCES {
+            if (title == "about.source_wubi" && !Feature::Schemes.here())
+                || (title == "about.source_stroke" && !Feature::AuxCode.here())
+            {
+                continue;
+            }
             rows.push(note(ui, page, Some(tr(title)), tr(text))?);
         }
     }

@@ -13,8 +13,8 @@ object SettingChoices {
     /** 模糊音规则，按 PC 设置程序的顺序。 */
     val fuzzy: List<Choice> by lazy { choices("fuzzy") }
 
-    /** 学习语言，最后一项是不显示译文。 */
-    val learningLanguages: List<Choice> by lazy { choices("learning_languages") }
+    /** 学习语言，最后一项是不显示译文（过滤已清理的越南语）。 */
+    val learningLanguages: List<Choice> by lazy { choices("learning_languages").filterNot { it.key == "vi" } }
 
     val defaultLearningLanguage: String by lazy { json.optString("default_learning_language") }
 

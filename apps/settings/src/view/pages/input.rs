@@ -125,7 +125,7 @@ pub fn input(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
         }
     }
     // 字根图只有 86 五笔有
-    let roots = general.code().as_deref() == Some(code_schemes::WUBI86);
+    let roots = Feature::Schemes.here() && general.code().as_deref() == Some(code_schemes::WUBI86);
     if (scheme.is_shuangpin() || roots) && Feature::KeyHint.here() {
         rows.extend(key_hint(ui, page)?);
     }

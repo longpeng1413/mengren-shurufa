@@ -32,8 +32,6 @@ class KeyboardPickerPanel(
         Choice(Mode.CHINESE, Settings.Layout.NINE_KEY, "拼", "9", "拼音 9 键"),
         Choice(Mode.CHINESE, Settings.Layout.QWERTY, "拼", "26", "拼音 26 键"),
         Choice(Mode.CHINESE, Settings.Layout.SHUANGPIN, "双", "26", "双拼"),
-        Choice(Mode.CHINESE, Settings.Layout.WUBI, "五", "86", "五笔 86 版"),
-        Choice(Mode.CHINESE, Settings.Layout.ZHUYIN, "ㄅ", "", "注音 大千"),
         Choice(Mode.ENGLISH, null, "EN", "26", "英文 26 键"),
         Choice(Mode.JAPANESE, null, "あ", "26", "日语 罗马音"),
     )

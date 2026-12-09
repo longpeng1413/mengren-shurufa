@@ -2,7 +2,7 @@
 
 use bamboo_slip::taffy::NodeId;
 use bamboo_slip::{RenderError, SettingRow, Stepper, Ui, group, section_title};
-use qingjian_core::{ENGLISH_CANDIDATES_MAX, TraditionalVariant, learning_languages};
+use qingjian_core::{ENGLISH_CANDIDATES_MAX, TraditionalVariant};
 use qingjian_platform::{EmojiCount, MAX_PAGE_SIZE, NumpadDigit};
 
 use crate::i18n::tr;
@@ -10,6 +10,7 @@ use crate::message::{Message, Popup};
 use crate::support::Feature;
 use crate::view::Page;
 use crate::view::parts::controls::{choice, select, toggle_info, toggle_with};
+use crate::view::parts::menus::visible_learning_languages;
 
 pub fn candidates(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
     let theme = &page.theme;
@@ -27,7 +28,7 @@ pub fn candidates(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, Rend
             Message::set("general", "page_size", (size - 1) as i64),
             Message::set("general", "page_size", (size + 1) as i64),
         )?;
-    let languages = learning_languages();
+    let languages = visible_learning_languages();
     let language = languages
         .iter()
         .find(|(code, _)| *code == general.learning_language)

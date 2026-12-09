@@ -6,6 +6,7 @@ use bamboo_slip::{RenderError, Ui, group, paragraph, section_title};
 use crate::i18n::tr;
 use crate::library::Kind;
 use crate::message::Message;
+use crate::support::Feature;
 use crate::view::Page;
 use crate::view::parts::lists::{domain_grid, entry_row, import_row, toggle_disabled};
 
@@ -36,6 +37,7 @@ pub fn dictionaries(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, Re
             library
                 .code_words
                 .iter()
+                .filter(|_| Feature::Schemes.here())
                 .map(|entry| (Kind::CodeWords, entry)),
         );
     for (kind, entry) in imported {
