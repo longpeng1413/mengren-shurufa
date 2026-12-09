@@ -359,6 +359,13 @@ fn peer_states_report_persistent_channel_and_rtt() {
     };
     assert!(!states[0].via_relay);
 
+    // 模拟对端入站重连触发 record_metrics(..., None, true) 不应擦除已测出的延迟毫秒数
+    let peer_id = states[0].peer.device_id.clone();
+    phone.service.shared.record_metrics(&peer_id, None, true);
+    let after = phone.service.peer_states();
+    assert_eq!(after[0].rtt_ms, states[0].rtt_ms);
+    assert!(after[0].persistent);
+
     phone.service.reconnect_all();
 
     let dirs = [host.directory.clone(), phone.directory.clone()];

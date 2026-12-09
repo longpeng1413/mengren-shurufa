@@ -84,12 +84,47 @@ fn show_neon(success: bool) {
     app.run();
 }
 
+#[cfg(windows)]
+fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let dir = qingjian_platform::dirs::log_dir().and_then(|dir| {
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    });
+    if let Some(dir) = dir
+        && let Ok(appender) = tracing_appender::rolling::RollingFileAppender::builder()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("clipboard")
+            .filename_suffix("log")
+            .max_log_files(7)
+            .build(&dir)
+    {
+        let (writer, guard) = tracing_appender::non_blocking(
+            qingjian_platform::logs::secrets::MaskingWriter::new(appender),
+        );
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer.and(std::io::stderr))
+            .try_init();
+        return Some(guard);
+    }
+    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    None
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::path::PathBuf;
 
     use bamboo_slip::{WindowOptions, run_window, system_acrylic};
     use qingjian_clipboard::{ClipSettings, ClipStore, Edge};
+
+    #[cfg(windows)]
+    let _log_guard = init_logging();
 
     let mut forced_edge = None;
     let mut forced_dark = None;

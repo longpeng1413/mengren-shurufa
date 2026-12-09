@@ -65,6 +65,7 @@ fn test_dict() -> Dictionary {
         "猛\tmeng\t500\n\
          梦\tmeng\t500\n\
          蒙\tmeng\t400\n\
+         某\tmou\t400\n\
          人\tren\t900\n\
          仁\tren\t300\n\
          输\tshu\t600\n\
@@ -407,4 +408,61 @@ fn fullwidth_arrow_ascii_hotwords_and_colloquial_smoothing() {
         &MockLm,
     );
     assert_eq!(out, "用Docker和Antigravity做交易是测试，那个时候很快");
+}
+
+#[test]
+fn break_chain_overwrite_and_near_homophone_correction_all_learn() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    // 1. 鼠标点进句中触发 break_chain 后，不按退格直接选中覆盖改「是」也应学到 交易时 => 交易是
+    assert_eq!(
+        engine.commit_voice("猛人交易时最牛逼的交易软件"),
+        "猛人交易时最牛逼的交易软件"
+    );
+    engine.break_chain();
+    let cand_shi = crate::Candidate {
+        text: "是".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["shi".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    engine.commit(&cand_shi);
+    assert!(
+        rules_ref
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(w, r, _)| w == "交易时" && r == "交易是")
+    );
+
+    // 2. 句中把近音错词「某人」改为「猛人」也应准确记录
+    assert_eq!(
+        engine.commit_voice("某人交易时最牛逼的交易软件"),
+        "某人交易时最牛逼的交易软件"
+    );
+    engine.break_chain();
+    engine.note_backspace();
+    engine.note_backspace();
+    let cand_mengren = crate::Candidate {
+        text: "猛人".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["meng".to_owned(), "ren".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    engine.commit(&cand_mengren);
+    assert!(
+        rules_ref
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(w, r, _)| w == "某人" && r == "猛人")
+    );
 }

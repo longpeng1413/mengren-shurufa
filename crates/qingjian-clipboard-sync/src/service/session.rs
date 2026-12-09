@@ -657,9 +657,8 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
                     break;
                 }
                 tracing::debug!(peer = %peer.name, %err, "persistent session lost, reconnecting");
-                shared.record_metrics(&peer.device_id, None, false);
                 conn = None;
-                // 如果推剪贴板时刚好旧连接断开，立刻重连一次补发，做到不丢消息
+                // 如果推剪贴板时刚好旧连接断开，立刻重连一次补发；重连失败才清延迟指标，避免数字闪烁
                 if (need_clip || need_resync || need_phrases)
                     && let Ok(mut reconnected) = try_connect_persistent(&shared, &peer)
                 {
@@ -670,6 +669,8 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
                         let _ = send_phrases(&shared, &mut reconnected);
                     }
                     conn = Some(reconnected);
+                } else {
+                    shared.record_metrics(&peer.device_id, None, false);
                 }
             } else {
                 shared.record_link(&peer.device_id, true);

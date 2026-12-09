@@ -82,6 +82,38 @@ impl CharPinyinMap {
             .all(|(&ca, &cb)| self.char_matches(ca, cb, fuzzy))
     }
 
+    /// 宽松近音匹配：除精确/模糊同音外，允许 `>=2` 字词在其余字相同且仅 1 字不同时，该字共享声母（如 `某人` vs `猛人`）。
+    pub fn is_near_homophone(&self, a: &[char], b: &[char]) -> bool {
+        if self.is_homophone(a, b, true) {
+            return true;
+        }
+        if a.len() != b.len() || a.len() < 2 {
+            return false;
+        }
+        let mut diff_idx = None;
+        for i in 0..a.len() {
+            if a[i] != b[i] {
+                if diff_idx.is_some() {
+                    return false;
+                }
+                diff_idx = Some(i);
+            }
+        }
+        let Some(idx) = diff_idx else {
+            return false;
+        };
+        let (ca, cb) = (a[idx], b[idx]);
+        if self.char_matches(ca, cb, true) {
+            return true;
+        }
+        let ra = self.exact_readings(ca);
+        let rb = self.exact_readings(cb);
+        ra.iter().any(|sa| {
+            let ia = initial_of(sa);
+            !ia.is_empty() && rb.iter().any(|sb| initial_of(sb) == ia)
+        })
+    }
+
     fn char_matches(&self, a: char, b: char, fuzzy: bool) -> bool {
         if a == b {
             return true;
@@ -101,5 +133,20 @@ impl CharPinyinMap {
             let fa = Self::fuzzy_syllable(sa);
             rb.iter().any(|sb| fa == Self::fuzzy_syllable(sb))
         })
+    }
+}
+
+fn initial_of(syllable: &str) -> &str {
+    for prefix in ["zh", "ch", "sh"] {
+        if syllable.starts_with(prefix) {
+            return prefix;
+        }
+    }
+    match syllable.as_bytes().first().copied() {
+        Some(
+            b'b' | b'p' | b'm' | b'f' | b'd' | b't' | b'n' | b'l' | b'g' | b'k' | b'h' | b'j'
+            | b'q' | b'x' | b'r' | b'z' | b'c' | b's' | b'y' | b'w',
+        ) => &syllable[..1],
+        _ => "",
     }
 }

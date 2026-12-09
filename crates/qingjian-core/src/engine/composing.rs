@@ -61,7 +61,6 @@ impl Engine {
     pub fn break_chain(&mut self) {
         self.chain.reset();
         self.recent_commits.clear();
-        self.voice_trace = None;
         self.flush_passthrough();
         self.finish_examples();
         if self.committed_since_break {

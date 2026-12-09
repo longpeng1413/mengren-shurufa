@@ -156,7 +156,6 @@ fn input_at(target: Option<isize>) -> bool {
     let Some((secret_id, secret)) = vault.peek() else {
         return false;
     };
-    automation::cancel();
     let target = target.unwrap_or_else(|| unsafe { GetForegroundWindow() }.0 as isize);
     let generation = automation::generation();
     std::thread::spawn(move || {
@@ -181,20 +180,61 @@ fn input_at(target: Option<isize>) -> bool {
             || automation::generation() != generation
             || target == 0
             || unsafe { GetForegroundWindow() }.0 as isize != target
-            || focus.as_ref().is_some_and(|focus| !focus.unchanged())
         {
             super::listener::notice("private.failed");
             return;
         }
         let hwnd = windows::Win32::Foundation::HWND(target as *mut _);
-        if !focus::can_accept_text(hwnd, focus.as_ref()) {
+        if focus::is_desktop_or_shell_window(hwnd) {
+            tracing::info!(
+                window_class = %focus::window_class_name(hwnd),
+                "Private input blocked on desktop or shell window"
+            );
+            super::listener::notice("private.no_input_focus");
+            return;
+        }
+        // 松开快捷键后重确认焦点（按 Alt 可能短暂切焦，且部分浏览器 UIA 节点在松键后才就绪）
+        let active_focus = if let Some(captured) = focus
+            && captured.unchanged()
+        {
+            Some(captured)
+        } else {
+            let mut recaptured = focus::Focus::capture(false);
+            if recaptured.is_none() && focus::is_browser_window(hwnd) {
+                for _ in 0..3 {
+                    std::thread::sleep(Duration::from_millis(25));
+                    if blocked()
+                        || automation::generation() != generation
+                        || unsafe { GetForegroundWindow() }.0 as isize != target
+                    {
+                        super::listener::notice("private.failed");
+                        return;
+                    }
+                    recaptured = focus::Focus::capture(false);
+                    if recaptured.is_some() {
+                        break;
+                    }
+                }
+            }
+            recaptured
+        };
+        if !focus::can_accept_text(hwnd, active_focus.as_ref()) {
+            tracing::info!(
+                window_class = %focus::window_class_name(hwnd),
+                "Private input blocked: no editable focus"
+            );
             super::listener::notice("private.no_input_focus");
             return;
         }
         let committed = inject(&secret, false);
-        tracing::info!(committed, "Private input completed");
+        tracing::info!(
+            committed,
+            window_class = %focus::window_class_name(hwnd),
+            "Private input completed"
+        );
         if committed {
             vault.consume(secret_id);
+            automation::cancel();
         } else {
             super::listener::notice("private.failed");
         }

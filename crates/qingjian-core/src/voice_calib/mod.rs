@@ -108,13 +108,13 @@ impl VoiceCommitTrace {
         }
     }
 
-    /// 匹配用户刚改打的纠错词：支持句尾删改与句中单字/词改错，单字自动补 1~2 个上文汉字组成规则。
+    /// 匹配用户刚改打的纠错词：支持句尾删改、句中单字/词改错，以及 25 秒内无退格的选中直接覆盖改打。
     pub(crate) fn match_correction(
         &mut self,
         typed_text: &str,
         pinyin: &CharPinyinMap,
     ) -> Option<(String, String)> {
-        if self.erased_chars == 0 || self.chars.is_empty() || self.is_expired() {
+        if self.chars.is_empty() || self.is_expired() {
             return None;
         }
         let typed_chars: Vec<char> = typed_text.chars().collect();
@@ -122,10 +122,18 @@ impl VoiceCommitTrace {
         if !(1..=6).contains(&len) || !typed_chars.iter().all(|c| crate::sentence::is_han(*c)) {
             return None;
         }
+        if self.erased_chars == 0
+            && (len > 3 || self.committed_at.elapsed() > Duration::from_secs(25))
+        {
+            return None;
+        }
 
-        let matched_pos = self
-            .match_tail(&typed_chars, pinyin)
-            .or_else(|| self.match_unique_in_sentence(&typed_chars, pinyin))?;
+        let matched_pos = if self.erased_chars > 0 {
+            self.match_tail(&typed_chars, pinyin)
+                .or_else(|| self.match_unique_in_sentence(&typed_chars, pinyin))?
+        } else {
+            self.match_unique_in_sentence(&typed_chars, pinyin)?
+        };
 
         let (wrong, right) = build_contextual_rule(&self.chars, matched_pos, len, &typed_chars)?;
         self.chars
@@ -144,10 +152,15 @@ impl VoiceCommitTrace {
                 break;
             }
         }
+        let matches = if typed_chars.len() >= 2 {
+            pinyin.is_near_homophone(slice, typed_chars)
+        } else {
+            pinyin.is_homophone(slice, typed_chars, true)
+        };
         if slice.len() == typed_chars.len()
             && slice != typed_chars
             && slice.iter().all(|c| crate::sentence::is_han(*c))
-            && pinyin.is_homophone(slice, typed_chars, true)
+            && matches
         {
             Some(start)
         } else {
@@ -167,9 +180,14 @@ impl VoiceCommitTrace {
         let mut found = None;
         for pos in 0..=(self.chars.len() - len) {
             let window = &self.chars[pos..pos + len];
+            let matches = if len >= 2 {
+                pinyin.is_near_homophone(window, typed_chars)
+            } else {
+                pinyin.is_homophone(window, typed_chars, true)
+            };
             if window != typed_chars
                 && window.iter().all(|c| crate::sentence::is_han(*c))
-                && pinyin.is_homophone(window, typed_chars, true)
+                && matches
             {
                 if found.is_some() {
                     // 全句多处同音，无法唯一确定用户删了哪一处

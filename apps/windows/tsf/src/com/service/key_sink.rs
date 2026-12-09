@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{FALSE, LPARAM, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_CAPITAL, VK_LSHIFT, VK_PACKET, VK_RSHIFT, VK_SHIFT,
+    VK_BACK, VK_CAPITAL, VK_LSHIFT, VK_PACKET, VK_RSHIFT, VK_SHIFT,
 };
 use windows::Win32::UI::TextServices::{ITfContext, ITfKeyEventSink_Impl};
 use windows::core::{BOOL, GUID, Ref, Result};
@@ -44,6 +44,15 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             return Ok(FALSE);
         }
         let event = self.key_event(vk);
+        if !self.shared.composing()
+            && !self.shared.translating()
+            && !event.modifiers.has_command_key()
+            && vk == u32::from(VK_BACK.0)
+            && self.ensure_connected()
+        {
+            // 非组句状态按退格时顺便通知 Server 计数（放行给应用原生删字），供语音自学习追踪
+            let _ = self.query_key(&pic, event);
+        }
         if let Some(eat) = self.preflight_digit(&pic, event) {
             return Ok(eat.into());
         }

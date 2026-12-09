@@ -3,12 +3,14 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationElement, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationValuePattern,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_TextEditPatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    FindWindowExW, GA_ROOT, GUI_CARETBLINKING, GUITHREADINFO, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
 };
+use windows::core::w;
 
 pub(super) struct Focus {
     automation: IUIAutomation,
@@ -23,7 +25,7 @@ pub(super) struct Focus {
 impl Focus {
     pub fn capture(password: bool) -> Option<Self> {
         let window = unsafe { GetForegroundWindow() };
-        if window.is_invalid() {
+        if window.is_invalid() || is_desktop_or_shell_window(window) {
             return None;
         }
         let automation: IUIAutomation =
@@ -42,6 +44,31 @@ impl Focus {
         }
         let is_password = unsafe { element.CurrentIsPassword() }.ok()?.as_bool();
         if password && !is_password {
+            return None;
+        }
+        let value_pattern =
+            unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) };
+        let (has_value_pattern, value_read_only) = match value_pattern {
+            Ok(pattern) => (
+                true,
+                unsafe { pattern.CurrentIsReadOnly() }
+                    .ok()
+                    .map(|value| value.as_bool()),
+            ),
+            Err(_) => (false, None),
+        };
+        let has_text_edit_pattern =
+            unsafe { element.GetCurrentPattern(UIA_TextEditPatternId) }.is_ok();
+        let editable = is_editable_uia_control(
+            kind.0,
+            has_value_pattern,
+            value_read_only,
+            has_text_edit_pattern,
+        ) || (kind == UIA_DocumentControlTypeId
+            && value_read_only != Some(true)
+            && !is_browser_window(window)
+            && has_active_caret(window));
+        if !editable {
             return None;
         }
         Some(Self {
@@ -92,6 +119,10 @@ pub(super) fn can_accept_text(window: HWND, captured: Option<&Focus>) -> bool {
     has_active_caret(window) || is_terminal_window(window)
 }
 
+pub(super) fn window_class_name(window: HWND) -> String {
+    window_class(window)
+}
+
 fn window_class(window: HWND) -> String {
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(window, &mut buf) };
@@ -101,17 +132,60 @@ fn window_class(window: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
-fn is_desktop_or_shell_window(window: HWND) -> bool {
-    let class = window_class(window);
+fn is_desktop_or_shell_class(class: &str) -> bool {
     matches!(
-        class.as_str(),
+        class,
         "Progman"
             | "WorkerW"
+            | "SHELLDLL_DefView"
+            | "SysListView32"
             | "Shell_TrayWnd"
             | "Shell_SecondaryTrayWnd"
             | "NotifyIconOverflowWindow"
             | "DV2ControlHost"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "XamlExplorerHostIslandWindow"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "EdgeUiInputTopWndClass"
+            | "DummyDWMListenerWindow"
+            | "TaskListThumbnailWnd"
+            | "Shell_LightDismissOverlay"
+            | "TaskManagerWindow"
     )
+}
+
+fn is_editable_uia_control(
+    control_type: i32,
+    has_value_pattern: bool,
+    value_read_only: Option<bool>,
+    has_text_edit_pattern: bool,
+) -> bool {
+    if value_read_only == Some(true) {
+        return false;
+    }
+    if control_type == UIA_EditControlTypeId.0 {
+        return true;
+    }
+    if control_type == UIA_DocumentControlTypeId.0 {
+        return (has_value_pattern && value_read_only != Some(true)) || has_text_edit_pattern;
+    }
+    false
+}
+
+pub(super) fn is_desktop_or_shell_window(window: HWND) -> bool {
+    if window.is_invalid() {
+        return true;
+    }
+    if is_desktop_or_shell_class(&window_class(window)) {
+        return true;
+    }
+    let root = unsafe { GetAncestor(window, GA_ROOT) };
+    if !root.is_invalid() && root != window && is_desktop_or_shell_class(&window_class(root)) {
+        return true;
+    }
+    let host = if !root.is_invalid() { root } else { window };
+    unsafe { FindWindowExW(Some(host), None, w!("SHELLDLL_DefView"), None) }
+        .is_ok_and(|child| !child.is_invalid())
 }
 
 fn is_terminal_window(window: HWND) -> bool {
@@ -131,7 +205,12 @@ fn has_active_caret(window: HWND) -> bool {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
     };
-    unsafe { GetGUIThreadInfo(thread_id, &mut info) }.is_ok() && !info.hwndCaret.is_invalid()
+    if unsafe { GetGUIThreadInfo(thread_id, &mut info) }.is_err() || info.hwndCaret.is_invalid() {
+        return false;
+    }
+    let blinking = (info.flags.0 & GUI_CARETBLINKING.0) != 0;
+    let has_size = info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top;
+    blinking && has_size && !is_desktop_or_shell_window(info.hwndCaret)
 }
 
 pub(super) fn is_browser_window(window: HWND) -> bool {
@@ -139,4 +218,84 @@ pub(super) fn is_browser_window(window: HWND) -> bool {
     class.contains("Chrome_WidgetWin")
         || class.contains("MozillaWindowClass")
         || class.contains("ApplicationFrameWindow")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_and_shell_classes_are_blocked() {
+        for class in [
+            "Progman",
+            "WorkerW",
+            "SHELLDLL_DefView",
+            "SysListView32",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+            "NotifyIconOverflowWindow",
+            "DV2ControlHost",
+            "TopLevelWindowForOverflowXamlIsland",
+            "XamlExplorerHostIslandWindow",
+            "Shell_InputSwitchTopLevelWindow",
+            "EdgeUiInputTopWndClass",
+            "DummyDWMListenerWindow",
+            "TaskListThumbnailWnd",
+            "Shell_LightDismissOverlay",
+            "TaskManagerWindow",
+        ] {
+            assert!(
+                is_desktop_or_shell_class(class),
+                "{class} should be blocked"
+            );
+        }
+        assert!(!is_desktop_or_shell_class("Chrome_WidgetWin_1"));
+        assert!(!is_desktop_or_shell_class("Notepad"));
+    }
+
+    #[test]
+    fn editable_uia_control_distinguishes_readonly_document_from_inputs() {
+        assert!(is_editable_uia_control(
+            UIA_EditControlTypeId.0,
+            true,
+            Some(false),
+            false
+        ));
+        assert!(is_editable_uia_control(
+            UIA_EditControlTypeId.0,
+            false,
+            None,
+            false
+        ));
+        assert!(!is_editable_uia_control(
+            UIA_EditControlTypeId.0,
+            true,
+            Some(true),
+            true
+        ));
+        assert!(!is_editable_uia_control(
+            UIA_DocumentControlTypeId.0,
+            false,
+            None,
+            false
+        ));
+        assert!(!is_editable_uia_control(
+            UIA_DocumentControlTypeId.0,
+            true,
+            Some(true),
+            true
+        ));
+        assert!(is_editable_uia_control(
+            UIA_DocumentControlTypeId.0,
+            true,
+            Some(false),
+            false
+        ));
+        assert!(is_editable_uia_control(
+            UIA_DocumentControlTypeId.0,
+            false,
+            None,
+            true
+        ));
+    }
 }

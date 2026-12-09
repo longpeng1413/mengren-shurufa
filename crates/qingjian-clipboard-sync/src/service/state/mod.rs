@@ -150,8 +150,15 @@ impl Shared {
     pub fn record_metrics(&self, device_id: &str, rtt_ms: Option<u32>, persistent: bool) {
         let mut links = lock(&self.links);
         let link = links.entry(device_id.to_owned()).or_default();
-        let changed = link.rtt_ms != rtt_ms || link.persistent != persistent;
-        link.rtt_ms = rtt_ms;
+        let next_rtt = if !persistent {
+            None
+        } else if rtt_ms.is_some() {
+            rtt_ms
+        } else {
+            link.rtt_ms
+        };
+        let changed = link.rtt_ms != next_rtt || link.persistent != persistent;
+        link.rtt_ms = next_rtt;
         link.persistent = persistent;
         drop(links);
         if changed {
