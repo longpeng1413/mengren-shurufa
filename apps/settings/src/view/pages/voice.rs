@@ -11,10 +11,12 @@ use qingjian_platform::{PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE};
 use crate::i18n::{tr, tr_args};
 use crate::jobs::voice::{Stage, model_installed, model_size, model_total_bytes};
 use crate::message::{FieldId, Message};
+use crate::page_id::PageId;
+use crate::system::{action::Action, paths};
 use crate::view::Page;
 use crate::view::pages::cloud::field;
 use crate::view::parts::actions::with_notice;
-use crate::view::parts::controls::choice;
+use crate::view::parts::controls::{choice, toggle_info};
 
 /// 长按触发的毫秒范围与步进。
 const HOLD_MIN: u64 = 150;
@@ -121,7 +123,120 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
         PROVIDER_OFFLINE => out.extend(offline(ui, page)?),
         _ => out.push(paragraph(ui, theme, tr("voice.none_note"), None)?),
     }
+
+    // 识别校准、词库与无感自学习（离线与云端通用）
+    out.extend(calibration(ui, page)?);
     Ok(out)
+}
+
+/// 识别校准与词库：开关、词条统计、打开词库/学习表、清空学习。
+fn calibration(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
+    let theme = &page.theme;
+    let config = &page.settings.config.voice;
+
+    let (hotwords, replacements) = qingjian_learning::count_voice_phrases(
+        &page.settings.config.custom_phrases,
+        paths::user_dir().as_deref(),
+    );
+    let (learned_total, learned_active) = paths::user_dir()
+        .map(|dir| {
+            let store = qingjian_learning::VoiceCorrectionStore::open(&dir);
+            (store.entries().len(), store.active_count())
+        })
+        .unwrap_or((0, 0));
+
+    let summary = tr_args(
+        "voice.lexicon_summary",
+        &[
+            ("hotwords", &hotwords),
+            ("rules", &replacements),
+            ("learned", &learned_total),
+            ("active", &learned_active),
+        ],
+    );
+
+    let manage_phrases = Button::new(tr("voice.edit_lexicon")).build(
+        ui,
+        theme,
+        "voice-manage-phrases",
+        Message::Page(PageId::Phrases),
+    )?;
+    let open_learned = Button::new(tr("voice.open_learned")).build(
+        ui,
+        theme,
+        "voice-open-learned",
+        Message::Run(Action::OpenVoiceLearned),
+    )?;
+    let buttons = ui.scene().node(
+        bamboo_slip::taffy::Style {
+            flex_direction: bamboo_slip::taffy::FlexDirection::Row,
+            gap: page.gap(8.0),
+            ..bamboo_slip::taffy::Style::default()
+        },
+        bamboo_slip::Visual::Group,
+        &[manage_phrases, open_learned],
+    )?;
+    let armed = page.settings.armed == Some(Action::ClearVoiceLearned);
+    let mut clear_learned = Button::new(if armed {
+        tr("voice.clear_learned_confirm")
+    } else {
+        tr("voice.clear_learned")
+    });
+    if armed {
+        clear_learned = clear_learned.primary();
+    }
+    let clear_learned = clear_learned.build(
+        ui,
+        theme,
+        "voice-clear-learned",
+        Message::Run(Action::ClearVoiceLearned),
+    )?;
+
+    let rows = vec![
+        toggle_info(
+            ui,
+            page,
+            tr("voice.calibration_enabled"),
+            Some(tr("voice.calibration_enabled_info")),
+            ("voice", "calibration_enabled"),
+            config.calibration_enabled,
+            false,
+        )?,
+        toggle_info(
+            ui,
+            page,
+            tr("voice.use_user_words"),
+            Some(tr("voice.use_user_words_info")),
+            ("voice", "use_user_words"),
+            config.use_user_words,
+            false,
+        )?,
+        toggle_info(
+            ui,
+            page,
+            tr("voice.auto_learn"),
+            Some(tr("voice.auto_learn_info")),
+            ("voice", "auto_learn"),
+            config.auto_learn,
+            false,
+        )?,
+        SettingRow::new(tr("voice.lexicon_files"))
+            .detail(&summary)
+            .control(buttons)
+            .build(ui, theme)?,
+        with_notice(
+            ui,
+            page,
+            SettingRow::new(tr("voice.clear_learned")).control(clear_learned),
+            "voice-lexicon",
+        )?,
+    ];
+
+    Ok(vec![
+        section_title(ui, theme, tr("voice.section_calibration"))?,
+        group(ui, theme, &rows)?,
+        paragraph(ui, theme, tr("voice.calibration_note"), None)?,
+    ])
 }
 
 /// 豆包：资源 ID（按时长 / 并发 / 文件）、API Key、测试连接、清除密钥。

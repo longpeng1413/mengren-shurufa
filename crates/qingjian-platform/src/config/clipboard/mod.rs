@@ -42,6 +42,8 @@ pub struct ClipboardConfig {
 
     pub private_auto_fill: bool,
 
+    pub private_compat_paste: bool,
+
     pub private_send_mode: String,
 
     pub relay_url: String,
@@ -68,6 +70,7 @@ impl Default for ClipboardConfig {
             file_enabled: false,
             private_receive: true,
             private_auto_fill: false,
+            private_compat_paste: false,
             private_send_mode: "auto".into(),
             relay_url: String::new(),
             relay_revision: String::new(),

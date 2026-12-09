@@ -25,7 +25,7 @@ object ClipboardSync {
     const val KEY_NEON = "clipboard_sync_neon"
     const val KEY_DEVICE_NAME = "clipboard_device_name"
 
-    private const val POLL_MILLIS = 500
+    private const val POLL_MILLIS = 200
 
     /** 界面的监听：霓虹灯和设备页。主线程回调。 */
     interface Listener {

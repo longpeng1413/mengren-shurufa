@@ -78,17 +78,34 @@ impl<S: Read + Write> SecureChannel<S> {
         let length = u32::try_from(message.len())
             .map_err(|_| SyncError::Protocol("message too large".to_owned()))?;
         let mut buffer = vec![0_u8; MAX_NOISE_MESSAGE];
-        self.send_chunk(&length.to_be_bytes(), &mut buffer)?;
+        // 将多块密文帧合并成整块写出，减少小消息多系统调用和多余 flush 带来的 RTT 延迟
+        let mut batch = Vec::with_capacity((message.len() + 64).min(256 * 1024));
+        self.append_chunk(&length.to_be_bytes(), &mut buffer, &mut batch)?;
         for chunk in message.chunks(MAX_CHUNK) {
-            self.send_chunk(chunk, &mut buffer)?;
+            self.append_chunk(chunk, &mut buffer, &mut batch)?;
+            if batch.len() >= 256 * 1024 {
+                self.stream.write_all(&batch)?;
+                batch.clear();
+            }
+        }
+        if !batch.is_empty() {
+            self.stream.write_all(&batch)?;
         }
         self.stream.flush()?;
         Ok(())
     }
 
-    fn send_chunk(&mut self, chunk: &[u8], buffer: &mut [u8]) -> Result<(), SyncError> {
+    fn append_chunk(
+        &mut self,
+        chunk: &[u8],
+        buffer: &mut [u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), SyncError> {
         let length = self.transport.write_message(chunk, buffer)?;
-        write_frame(&mut self.stream, &buffer[..length])
+        let frame_len = u16::try_from(length).map_err(|_| SyncError::Handshake)?;
+        out.extend_from_slice(&frame_len.to_be_bytes());
+        out.extend_from_slice(&buffer[..length]);
+        Ok(())
     }
 
     pub fn receive(&mut self) -> Result<Vec<u8>, SyncError> {
@@ -150,8 +167,10 @@ impl<S: Read + Write> SecureChannel<S> {
 
 fn write_frame<S: Write>(stream: &mut S, frame: &[u8]) -> Result<(), SyncError> {
     let length = u16::try_from(frame.len()).map_err(|_| SyncError::Handshake)?;
-    stream.write_all(&length.to_be_bytes())?;
-    stream.write_all(frame)?;
+    let mut packet = Vec::with_capacity(2 + frame.len());
+    packet.extend_from_slice(&length.to_be_bytes());
+    packet.extend_from_slice(frame);
+    stream.write_all(&packet)?;
     stream.flush()?;
     Ok(())
 }

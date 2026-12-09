@@ -246,6 +246,7 @@ class Composer(private val engine: Engine, private val host: Host) {
                 } else {
                     // 猛人输入法：删之前记下要删的字，删除键下滑可以撤回
                     deleteHistory.beforeBackspace(host.connection)
+                    engine.noteBackspace()
                     host.sendKey(KeyEvent.KEYCODE_DEL)
                 }
 

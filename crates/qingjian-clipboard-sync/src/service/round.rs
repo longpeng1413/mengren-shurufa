@@ -8,7 +8,9 @@ use super::hello::PairHello;
 use super::received_item::ReceivedItem;
 use super::state::Shared;
 use super::state::now_millis;
-use super::{CONNECT_TIMEOUT, IO_TIMEOUT, device_id_of, lock, scan};
+use super::{
+    IO_TIMEOUT, LAN_CONNECT_TIMEOUT, PERSISTENT_IO_TIMEOUT, device_id_of, local_ip, lock, scan,
+};
 use crate::channel::{Opening, accept, connect, pair_host, read_opening};
 use crate::error::SyncError;
 use crate::peers::Peer;
@@ -26,6 +28,9 @@ pub(super) fn handle_incoming(stream: TcpStream, address: SocketAddr, shared: &S
         if let Ok(opening) = read_opening(&mut stream) {
             if opening == Opening::LanFile {
                 super::files::incoming(stream, shared);
+            } else if opening == Opening::Persistent {
+                let _ = stream.set_read_timeout(Some(PERSISTENT_IO_TIMEOUT));
+                let _ = super::session::respond(stream, Some(address), shared);
             } else {
                 dispatch(opening, stream, Some(address), shared);
             }
@@ -51,6 +56,7 @@ fn dispatch<S: std::io::Read + std::io::Write>(
 ) {
     let result = match opening {
         Opening::LanFile => Err(SyncError::Handshake),
+        Opening::Persistent => super::session::respond(stream, address, shared),
         Opening::Pair => host_pairing(stream, address, shared),
         Opening::Sync => respond(stream, address, shared),
         Opening::Capabilities => super::private::respond(stream, shared, false),
@@ -84,6 +90,8 @@ fn host_pairing<S: std::io::Read + std::io::Write>(
             port: shared.port,
         };
         channel.send(&own.encode()?)?;
+        // 等对端读完 PairHello 并关闭连接再退出，避免 Windows 提前 reset
+        let _ = channel.receive_limited(4);
         lock(&shared.book).add(
             channel.remote(),
             hello.name.clone(),
@@ -133,7 +141,7 @@ fn respond<S: std::io::Read + std::io::Write>(
 }
 
 /// 对方换了 IP 又连进来：端口不变，记下新 IP，下次这边也连得回去。
-fn remember_new_ip(shared: &Shared, device_id: &str, source: SocketAddr) {
+pub(super) fn remember_new_ip(shared: &Shared, device_id: &str, source: SocketAddr) {
     let mut book = lock(&shared.book);
     let port = book
         .peers()
@@ -154,11 +162,14 @@ pub(super) fn sync_peer(shared: &Shared, peer: &Peer) {
     let online = lock(&shared.nearby)
         .get(&peer.device_id)
         .map(|nearby| nearby.address);
-    let address = online.or_else(|| peer.last_address.as_deref()?.parse().ok());
+    let address = online
+        .or_else(|| peer.last_address.as_deref()?.parse().ok())
+        .filter(|addr| !local_ip::is_self_endpoint(*addr, shared.port));
     let mut result = address.map_or_else(
         || Err(SyncError::Io(std::io::Error::other("No LAN address"))),
         |address| {
-            let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+            let stream = TcpStream::connect_timeout(&address, LAN_CONNECT_TIMEOUT)?;
+            let _ = stream.set_nodelay(true);
             stream.set_read_timeout(Some(IO_TIMEOUT))?;
             stream.set_write_timeout(Some(IO_TIMEOUT))?;
             initiate(shared, peer, stream, false)
@@ -225,7 +236,7 @@ fn initiate<S: std::io::Read + std::io::Write>(
     result
 }
 
-fn peer_name(shared: &Shared, device_id: &str) -> String {
+pub(super) fn peer_name(shared: &Shared, device_id: &str) -> String {
     lock(&shared.book)
         .peers()
         .iter()
@@ -234,7 +245,7 @@ fn peer_name(shared: &Shared, device_id: &str) -> String {
         .unwrap_or_default()
 }
 
-fn newest_at(replica: &dyn Replica) -> i64 {
+pub(super) fn newest_at(replica: &dyn Replica) -> i64 {
     replica
         .stamps()
         .ok()
@@ -249,7 +260,7 @@ fn newest_at(replica: &dyn Replica) -> i64 {
 }
 
 /// 把一轮的进度翻成事件。
-struct Watcher<'a> {
+pub(super) struct Watcher<'a> {
     shared: &'a Shared,
 
     peer: String,
@@ -261,7 +272,7 @@ struct Watcher<'a> {
 }
 
 impl<'a> Watcher<'a> {
-    fn new(shared: &'a Shared, peer: String) -> Self {
+    pub(super) fn new(shared: &'a Shared, peer: String) -> Self {
         Self {
             shared,
             peer,
@@ -270,7 +281,7 @@ impl<'a> Watcher<'a> {
         }
     }
 
-    fn observe(&mut self, progress: Progress) {
+    pub(super) fn observe(&mut self, progress: Progress) {
         match progress {
             Progress::Receiving => {
                 self.started = Some(Instant::now());
@@ -299,7 +310,12 @@ impl<'a> Watcher<'a> {
         }
     }
 
-    fn finish(&self, result: &Result<usize, SyncError>, replica: &dyn Replica, before: i64) {
+    pub(super) fn finish(
+        &self,
+        result: &Result<usize, SyncError>,
+        replica: &dyn Replica,
+        before: i64,
+    ) {
         if self.started.is_none() {
             return;
         }

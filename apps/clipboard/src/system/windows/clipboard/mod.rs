@@ -2,7 +2,8 @@
 
 use std::borrow::Cow;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::time::Duration;
 
 use qingjian_clipboard::{
@@ -11,13 +12,18 @@ use qingjian_clipboard::{
 };
 use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VK_A, VK_CONTROL, VK_V,
+};
 use windows::core::{PCWSTR, w};
+use zeroize::Zeroizing;
 
 use super::source::{clipboard_source, total_size};
 use crate::picture;
@@ -46,10 +52,20 @@ const OPEN_ATTEMPTS: u32 = 10;
 
 const OPEN_RETRY: Duration = Duration::from_millis(20);
 
-/// 写完后等剪贴板变化的通知过去，这段时间内的通知是自己写的，不记。
-const SELF_WRITE_SETTLE: Duration = Duration::from_millis(100);
-
 static SELF_WRITE: AtomicBool = AtomicBool::new(false);
+
+/// 记录最近一次自写剪贴板后的系统序号，零阻塞识别自己写入的通知。
+static SELF_WRITE_SEQ: AtomicU32 = AtomicU32::new(0);
+
+static TRANSIENT_PASTE_LOCK: Mutex<()> = Mutex::new(());
+
+fn is_self_write() -> bool {
+    if SELF_WRITE.load(Ordering::Acquire) {
+        return true;
+    }
+    let seq = SELF_WRITE_SEQ.load(Ordering::Acquire);
+    seq != 0 && unsafe { GetClipboardSequenceNumber() } == seq
+}
 
 /// 监听线程的消息窗口：`SetClipboardData` 要求剪贴板有主人，否则系统可以让它失败。
 static OWNER: AtomicIsize = AtomicIsize::new(0);
@@ -168,7 +184,7 @@ fn marked_sensitive(opened: &Opened) -> bool {
 pub(crate) fn read_private(
     only_sensitive: bool,
 ) -> Option<qingjian_clipboard_sync::private::Secret> {
-    if SELF_WRITE.load(Ordering::Relaxed) {
+    if is_self_write() {
         return None;
     }
     let opened = Opened::new()?;
@@ -200,7 +216,7 @@ pub fn read_capture(
     records: impl Fn(&str) -> bool,
     copied_files: impl FnOnce(Vec<String>),
 ) -> Option<Capture> {
-    if SELF_WRITE.load(Ordering::Relaxed) || sensitive() {
+    if is_self_write() || sensitive() {
         return None;
     }
     let source = clipboard_source();
@@ -279,6 +295,8 @@ pub(crate) fn publish_file(path: &Path, stamp: i64) {
         );
         opened.write(CF_HDROP, &raw);
     }
+    drop(opened);
+    SELF_WRITE_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
 }
 
 fn read_image() -> Option<(Vec<u8>, Vec<u8>)> {
@@ -286,9 +304,9 @@ fn read_image() -> Option<(Vec<u8>, Vec<u8>)> {
     picture::encode(image.width as u32, image.height as u32, &image.bytes)
 }
 
-/// 写回系统剪贴板；返回时自己写引起的通知已经过去。
+/// 写回系统剪贴板，通过剪贴板序号零阻塞去重，不再固定休眠等待。
 pub fn write_payload(payload: &Payload) {
-    SELF_WRITE.store(true, Ordering::Relaxed);
+    SELF_WRITE.store(true, Ordering::Release);
     if payload.kind == ClipKind::Image {
         write_image(payload);
     } else if let Some(opened) = Opened::new()
@@ -307,8 +325,106 @@ pub fn write_payload(payload: &Payload) {
             opened.write(id, &format.data);
         }
     }
-    std::thread::sleep(SELF_WRITE_SETTLE);
-    SELF_WRITE.store(false, Ordering::Relaxed);
+    SELF_WRITE_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
+    SELF_WRITE.store(false, Ordering::Release);
+}
+
+/// 兼容瞬时粘贴：临时写入带防历史/防云同步标记的剪贴板并发送 Ctrl+V，300ms 后自动擦除并还原原文本。
+pub(crate) fn paste_secret_transient(
+    secret: &qingjian_clipboard_sync::private::Secret,
+    replace: bool,
+) -> bool {
+    let _guard = TRANSIENT_PASTE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    SELF_WRITE.store(true, Ordering::SeqCst);
+
+    let backup = {
+        let Some(opened) = Opened::new() else {
+            SELF_WRITE.store(false, Ordering::Release);
+            return false;
+        };
+        if marked_sensitive(&opened) {
+            None
+        } else {
+            opened.read(CF_UNICODETEXT, 1024 * 1024).map(Zeroizing::new)
+        }
+    };
+
+    let encoded = Zeroizing::new(encode_text(secret.as_str()));
+    let wrote = if let Some(opened) = Opened::new()
+        && unsafe { EmptyClipboard() }.is_ok()
+    {
+        for name in [
+            w!("CanIncludeInClipboardHistory"),
+            w!("CanUploadToCloudClipboard"),
+        ] {
+            let fmt = unsafe { RegisterClipboardFormatW(name) };
+            if fmt != 0 {
+                opened.write(fmt, &0u32.to_le_bytes());
+            }
+        }
+        for name in SENSITIVE_FORMATS {
+            let fmt = unsafe { RegisterClipboardFormatW(name) };
+            if fmt != 0 {
+                opened.write(fmt, &[0u8; 4]);
+            }
+        }
+        opened.write(CF_UNICODETEXT, &encoded);
+        true
+    } else {
+        false
+    };
+    let written_seq = unsafe { GetClipboardSequenceNumber() };
+    SELF_WRITE_SEQ.store(written_seq, Ordering::Release);
+    SELF_WRITE.store(false, Ordering::Release);
+    if !wrote {
+        return false;
+    }
+
+    let mut keys = Vec::with_capacity(if replace { 8 } else { 4 });
+    let push_combo = |keys: &mut Vec<INPUT>, key| {
+        for (vk, up) in [
+            (VK_CONTROL, false),
+            (key, false),
+            (key, true),
+            (VK_CONTROL, true),
+        ] {
+            keys.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        dwFlags: if up {
+                            KEYEVENTF_KEYUP
+                        } else {
+                            KEYBD_EVENT_FLAGS(0)
+                        },
+                        ..KEYBDINPUT::default()
+                    },
+                },
+            });
+        }
+    };
+    if replace {
+        push_combo(&mut keys, VK_A);
+    }
+    push_combo(&mut keys, VK_V);
+    let sent = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) } as usize == keys.len();
+
+    std::thread::sleep(Duration::from_millis(300));
+    if unsafe { GetClipboardSequenceNumber() } == written_seq {
+        SELF_WRITE.store(true, Ordering::SeqCst);
+        if let Some(opened) = Opened::new()
+            && unsafe { EmptyClipboard() }.is_ok()
+            && let Some(prev) = backup
+        {
+            opened.write(CF_UNICODETEXT, &prev);
+        }
+        SELF_WRITE_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
+        SELF_WRITE.store(false, Ordering::Release);
+    }
+    sent
 }
 
 fn write_image(payload: &Payload) {

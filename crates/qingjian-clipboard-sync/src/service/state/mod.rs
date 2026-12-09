@@ -4,9 +4,9 @@ mod nearby;
 mod pending_code;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::event::SyncEvent;
@@ -70,7 +70,11 @@ pub(crate) struct Shared {
 
     pub private_gate: Mutex<()>,
 
-    pub private_sending: AtomicBool,
+    pub private_generation: AtomicU64,
+
+    pub stop: Arc<AtomicBool>,
+
+    pub(in crate::service) sessions: super::session::SessionHub,
 
     pub private_vault: std::sync::Arc<crate::private::PrivateVault>,
 
@@ -111,7 +115,9 @@ impl Shared {
             private_available: AtomicBool::new(true),
             private_running: AtomicBool::new(true),
             private_gate: Mutex::new(()),
-            private_sending: AtomicBool::new(false),
+            private_generation: AtomicU64::new(0),
+            stop: Arc::new(AtomicBool::new(false)),
+            sessions: super::session::SessionHub::default(),
             private_vault: std::sync::Arc::new(crate::private::PrivateVault::default()),
             events,
         }

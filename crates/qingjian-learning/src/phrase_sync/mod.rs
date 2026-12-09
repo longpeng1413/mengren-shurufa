@@ -128,7 +128,7 @@ pub fn merged_custom_phrases(directory: &Path, local: &[CustomPhrase]) -> Vec<Cu
     match SyncedPhrases::new(directory).from_custom(local) {
         Ok(phrases) => phrases
             .iter()
-            .filter(|p| qingjian_core::custom_phrase::valid_code(&p.code))
+            .filter(|p| p.code.is_empty() || qingjian_core::custom_phrase::valid_code(&p.code))
             .map(|p| CustomPhrase {
                 code: p.code.clone(),
                 text: p.text.clone(),

@@ -6,7 +6,9 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
-use qingjian_learning::{ENCOUNTER_LOG_FILE, FrequencyLearner};
+use qingjian_learning::{
+    ENCOUNTER_LOG_FILE, FrequencyLearner, VOICE_LEARNED_FILE, VOICE_LEXICON_FILE,
+};
 
 /// 词频文件（[`crate::assemble`] 从这里读学习数据），其余各表是它同目录的侧车。
 const FREQUENCY_FILE: &str = "user.tsv";
@@ -25,7 +27,10 @@ pub fn export_files(user_dir: &Path) -> Vec<(String, PathBuf)> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.is_file())
-        .filter(|path| path.extension().is_some_and(|e| e == "tsv" || e == "json"))
+        .filter(|path| {
+            path.extension().is_some_and(|e| e == "tsv" || e == "json")
+                || path.file_name().is_some_and(|n| n == VOICE_LEXICON_FILE)
+        })
         .filter_map(|path| Some((path.file_name()?.to_str()?.to_owned(), path)))
         .collect();
     files.sort();
@@ -39,6 +44,7 @@ pub fn clear(user_dir: &Path, habits: bool, vocabulary: bool) -> usize {
     let mut targets = Vec::new();
     if habits {
         targets.extend(FrequencyLearner::files(&user_dir.join(FREQUENCY_FILE)));
+        targets.push(user_dir.join(VOICE_LEARNED_FILE));
     }
     if vocabulary {
         targets.push(user_dir.join(VOCABULARY_FILE));

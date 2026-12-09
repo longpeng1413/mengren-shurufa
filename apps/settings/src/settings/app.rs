@@ -327,8 +327,10 @@ impl App for Settings {
             }
             Message::Run(action) => {
                 // 清空要点两下：第一下只是把按钮换成确认
-                if matches!(action, Action::ClearInputLog | Action::ClearClipboard)
-                    && armed != Some(action)
+                if matches!(
+                    action,
+                    Action::ClearInputLog | Action::ClearClipboard | Action::ClearVoiceLearned
+                ) && armed != Some(action)
                 {
                     self.armed = Some(action);
                     self.notice = None;

@@ -14,6 +14,9 @@ pub const PHRASE_BOOK_FILE: &str = "phrases.json";
 /// 没指定分组时放进去的那组，总排第一。
 pub const DEFAULT_GROUP: &str = "默认";
 
+/// 语音专属校准词默认归入的分组（输入码留空，跨设备同步）。
+pub const VOICE_CALIB_GROUP: &str = "语音校准";
+
 /// 最多存多少条。
 const MAX_PHRASES: usize = 10_000;
 
@@ -137,14 +140,14 @@ impl PhraseBook {
         self.save()
     }
 
-    /// 带输入码的常用语换成 Core 的自定义短语：权重都一样，同一个码按常用语的先后排。
+    /// 全部常用语换成 Core 的自定义短语（含输入码留空的语音校准词）：权重都一样，同一个码按常用语的先后排。
     /// 以前存下的超长输入码挂不成短语，跳过它，不连累别的。
     pub fn custom_phrases(&self) -> Vec<CustomPhrase> {
         let mut phrases: Vec<CustomPhrase> = Vec::new();
         for phrase in self
             .phrases
             .iter()
-            .filter(|phrase| valid_code(&phrase.code))
+            .filter(|phrase| phrase.code.is_empty() || valid_code(&phrase.code))
         {
             if !phrases
                 .iter()
@@ -159,6 +162,84 @@ impl PhraseBook {
             }
         }
         phrases
+    }
+
+    /// 导出「语音校准」分组里输入码为空的词条为多行文本（每行一条）。
+    pub fn voice_group_text(&self) -> String {
+        self.phrases
+            .iter()
+            .filter(|p| p.enabled && p.group == VOICE_CALIB_GROUP && p.code.is_empty())
+            .map(|p| p.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// 用多行文本替换「语音校准」分组的空码条目并持久化（同步隐藏被删条目）。
+    pub fn replace_voice_group(&mut self, source: &str) -> Result<(), LearningError> {
+        let mut removed = Vec::new();
+        self.phrases.retain(|p| {
+            let is_voice_entry = p.group == VOICE_CALIB_GROUP && p.code.is_empty();
+            if is_voice_entry {
+                removed.push(p.clone());
+            }
+            !is_voice_entry
+        });
+        let mut added = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for raw_line in source.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if !seen.insert(line.to_owned()) {
+                continue;
+            }
+            if self.phrases.len() + added.len() >= MAX_PHRASES {
+                break;
+            }
+            added.push(Phrase {
+                weight: 10,
+                enabled: true,
+                text: line.to_owned(),
+                group: VOICE_CALIB_GROUP.to_owned(),
+                code: String::new(),
+            });
+        }
+        // 保持编辑顺序插在最前
+        for phrase in added.into_iter().rev() {
+            self.phrases.insert(0, phrase);
+        }
+        if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+            crate::SyncedPhrases::new(dir).hide(&removed, &self.phrases)?;
+        }
+        self.save()
+    }
+
+    /// 向「语音校准」分组追加一条空码语音词/纠错规则（已存在则不重复加）。
+    pub fn add_voice_rule(&mut self, text: &str) -> Result<bool, LearningError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() || self.phrases.len() >= MAX_PHRASES {
+            return Ok(false);
+        }
+        if self
+            .phrases
+            .iter()
+            .any(|p| p.code.is_empty() && p.text == trimmed)
+        {
+            return Ok(false);
+        }
+        self.phrases.insert(
+            0,
+            Phrase {
+                weight: 10,
+                enabled: true,
+                text: trimmed.to_owned(),
+                group: VOICE_CALIB_GROUP.to_owned(),
+                code: String::new(),
+            },
+        );
+        self.save()?;
+        Ok(true)
     }
 
     fn save(&self) -> Result<(), LearningError> {
@@ -238,9 +319,10 @@ mod tests {
         book.add("一", "", "aa").unwrap();
         book.add("无码", "", "").unwrap();
         let custom = book.custom_phrases();
-        assert_eq!(custom.len(), 2);
-        assert_eq!(custom[0].text, "一");
-        assert_eq!(custom[1].text, "二");
+        assert_eq!(custom.len(), 3);
+        assert_eq!(custom[0].text, "无码");
+        assert_eq!(custom[1].text, "一");
+        assert_eq!(custom[2].text, "二");
         assert!(qingjian_core::custom_phrase::validate_phrases(&custom).is_ok());
     }
 

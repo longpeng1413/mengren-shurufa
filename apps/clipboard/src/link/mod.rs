@@ -133,6 +133,7 @@ impl SyncLink {
                 service.private_sender(),
                 settings.private_receive,
             );
+            crate::system::windows::private::set_compat_paste(settings.private_compat_paste);
         }
         Ok(service)
     }

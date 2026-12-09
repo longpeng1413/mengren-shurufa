@@ -301,6 +301,23 @@
     <string name="voice_offline_test">测试识别</string>
     <string name="voice_offline_delete">删除模型</string>
     <string name="voice_offline_note">在手机上识别，不联网、不收费，录音不离开手机。模型约 229 MB，第一次使用前下载（来自 GitHub，国内网络可能要开代理，代理设置与检查更新相同），下载可取消、可断点续传、下完自动校验。说话时边说边出字，说完一般一两秒内出最终结果；中文效果好，英文也能识别。模型空闲 3 分钟后从内存释放，之后第一次说话要多等一两秒。识别模型 SenseVoice 遵循 FunASR 模型许可，识别引擎 sherpa-onnx 为 Apache-2.0 许可。</string>
+    <string name="voice_calib_section">识别校准与词库</string>
+    <string name="voice_calib_enabled">语音词库校准</string>
+    <string name="voice_calib_enabled_note">识别出文字后自动按专属词库与上下文校正同音错词</string>
+    <string name="voice_calib_user_words">联动打字词库与常用短语</string>
+    <string name="voice_calib_user_words_note">平时打字积累的新词与纯汉字短语也会自动参与语音校准</string>
+    <string name="voice_calib_auto_learn">改错自动学习</string>
+    <string name="voice_calib_auto_learn_note">删掉语音错字并重打同音词时，累计两次自动记住并生效</string>
+    <string name="voice_lexicon_edit">编辑语音词库</string>
+    <string name="voice_lexicon_summary">%1$d 个热词 · %2$d 条规则</string>
+    <string name="voice_learned_manage">已自动学习的纠错</string>
+    <string name="voice_learned_summary">%1$d 条（已生效 %2$d 条）</string>
+    <string name="voice_calib_note">已与「常用语 / 自定义短语」融合，支持与电脑端跨设备同步：直接写正确词可同音校准，写「错词 => 正词」可强制替换；保存后立即生效。</string>
+    <string name="voice_learned_empty">还没有自动学到的纠错记录。语音上屏后如果退格删掉错字并改打同音词，输入法会自动记住。</string>
+    <string name="voice_learned_promote">转为永久词库</string>
+    <string name="voice_learned_delete">删除这条</string>
+    <string name="voice_learned_clear">清空全部</string>
+    <string name="voice_saved">已保存并生效</string>
     <string name="export_title">导出数据</string>
     <string name="export_value">存为 zip</string>
     <string name="export_running">导出中…</string>

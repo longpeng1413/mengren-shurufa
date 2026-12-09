@@ -41,6 +41,8 @@ pub(super) struct ClipboardSection {
 
     pub(super) private_auto_fill: Option<toml::Value>,
 
+    pub(super) private_compat_paste: Option<toml::Value>,
+
     pub(super) private_send_mode: Option<toml::Value>,
 
     pub(super) relay_url: Option<toml::Value>,

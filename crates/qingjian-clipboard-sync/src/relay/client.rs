@@ -96,7 +96,7 @@ fn listen(
                     .as_str()
                     .filter(|id| super::valid_id(id))
                 {
-                    if shared.relay_active.fetch_add(1, Ordering::Relaxed) >= 4 {
+                    if shared.relay_active.fetch_add(1, Ordering::Relaxed) >= 16 {
                         shared.relay_active.fetch_sub(1, Ordering::Relaxed);
                         continue;
                     }

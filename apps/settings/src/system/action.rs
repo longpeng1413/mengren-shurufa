@@ -22,6 +22,10 @@ pub enum Action {
     OpenConfig,
     OpenDataDir,
     OpenLogDir,
+    /// 打开语音自动学习纠错表。
+    OpenVoiceLearned,
+    /// 清空语音自动学习记录（需二次确认）。
+    ClearVoiceLearned,
     /// 日志目录加配置文件打成桌面上的 zip。
     ExportLogs,
     /// 第一次点只是让按钮变成「再点一次清空」，见 [`crate::settings::Settings::armed`]。
@@ -47,6 +51,7 @@ impl Action {
             Self::ClearInputLog => "input-log",
             Self::ClearClipboard => "clipboard-clear",
             Self::OpenConfig | Self::OpenDataDir => "config",
+            Self::OpenVoiceLearned | Self::ClearVoiceLearned => "voice-lexicon",
             Self::OpenWebsite | Self::OpenRepository | Self::OpenMengrenRepository => "links",
             Self::OpenDownload => "update",
         }
@@ -81,6 +86,8 @@ impl Action {
             Self::OpenConfig => open_in_editor(config),
             Self::OpenDataDir => open_dir(paths::user_dir()),
             Self::OpenLogDir => open_dir(paths::log_dir()),
+            Self::OpenVoiceLearned => open_voice_learned(),
+            Self::ClearVoiceLearned => clear_voice_learned(),
             Self::ExportLogs => export_logs(config).map(|zip| {
                 reveal(&zip);
                 tr("action.logs_exported").to_owned()
@@ -111,6 +118,10 @@ fn open_in_editor(path: &Path) -> Result<String, String> {
         qingjian_platform::Config::write_template_if_missing(path)
             .map_err(|error| tr_args("action.cant_create_config", &[("error", &error)]))?;
     }
+    launch_editor(path)
+}
+
+fn launch_editor(path: &Path) -> Result<String, String> {
     let path = path.to_string_lossy();
     if cfg!(windows) {
         spawn("notepad.exe", &[&path])?;
@@ -120,6 +131,22 @@ fn open_in_editor(path: &Path) -> Result<String, String> {
         spawn("xdg-open", &[&path])?;
     }
     Ok(String::new())
+}
+
+fn open_voice_learned() -> Result<String, String> {
+    let dir = paths::user_dir().ok_or(tr("action.no_dir"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| tr_args("action.cant_create_dir", &[("error", &error)]))?;
+    let path =
+        qingjian_learning::ensure_voice_learned_file(&dir).map_err(|error| error.to_string())?;
+    launch_editor(&path)
+}
+
+fn clear_voice_learned() -> Result<String, String> {
+    let dir = paths::user_dir().ok_or(tr("action.no_dir"))?;
+    let mut store = qingjian_learning::VoiceCorrectionStore::open(&dir);
+    store.clear().map_err(|error| error.to_string())?;
+    Ok(tr("voice.learned_cleared").to_owned())
 }
 
 fn open_dir(dir: Option<PathBuf>) -> Result<String, String> {

@@ -261,6 +261,11 @@ fn main() -> ExitCode {
     engine.set_shuangpin_full_pinyin(config.general.shuangpin_full_pinyin);
     engine.set_hold_selections(config.general.hold_selections);
     engine.set_context_memory(config.model.context_memory_seconds);
+    engine.set_voice_calibration(qingjian_core::VoiceCalibrationConfig {
+        enabled: config.voice.calibration_enabled,
+        use_user_words: config.voice.use_user_words,
+        auto_learn: config.voice.auto_learn,
+    });
     engine.log_session(env!("CARGO_PKG_VERSION"), "windows");
     let usage_path = user_dir().map(|dir| dir.join(qingjian_predict::API_USAGE_FILE));
     qingjian_windows_server::clipboard_process::sync(config.clipboard.enabled);

@@ -1,7 +1,9 @@
 //! 独立认证的私密消息，不进入普通同步协议、历史或重试队列。
 
 use super::state::{Shared, now_millis};
-use super::{CONNECT_TIMEOUT, IO_TIMEOUT, SyncEvent, SyncService, device_id_of, lock};
+use super::{
+    IO_TIMEOUT, LAN_CONNECT_TIMEOUT, SyncEvent, SyncService, device_id_of, local_ip, lock,
+};
 use crate::channel::{Opening, accept, connect_mode};
 use crate::private::{LIFETIME, MAX_SECRET_BYTES, PrivateVault, Secret};
 use crate::{Peer, SyncError};
@@ -60,9 +62,9 @@ pub(super) fn send_once(shared: Arc<Shared>, secret: Secret) -> bool {
     if !shared.private_running.load(Ordering::SeqCst) {
         return false;
     }
-    if shared.private_sending.swap(true, Ordering::SeqCst) {
-        return false;
-    }
+    // 取消并发丢弃限制：每次新复制递增代数，覆盖并立即发送最新密码
+    let generation = shared.private_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let secret = Arc::new(secret);
     let task = shared.clone();
     let spawned = std::thread::Builder::new()
         .name("clipboard-private-send".into())
@@ -71,41 +73,77 @@ pub(super) fn send_once(shared: Arc<Shared>, secret: Secret) -> bool {
             shared.emit(SyncEvent::PrivateSendStarted);
             let expires = now_millis() + LIFETIME.as_millis() as i64;
             let peers = lock(&shared.book).peers().to_vec();
-            let mut count = 0;
-            // 有界并行，各目标独立尝试；慢目标不能耗尽全局时间而跳过后面的设备。
-            for group in peers.chunks(4) {
-                count += std::thread::scope(|scope| {
-                    let tasks: Vec<_> = group.iter().map(|peer| {
+            let count: usize = std::thread::scope(|scope| {
+                let tasks: Vec<_> = peers
+                    .iter()
+                    .map(|peer| {
                         let shared = &shared;
-                        let secret = &secret;
+                        let secret = secret.clone();
                         scope.spawn(move || {
-                            let confirmed = match deliver(shared, peer, secret, expires) {
-                                Ok(()) => true,
-                                Err(error) => {
-                                    tracing::debug!(peer = %crate::default_name::short_id(&peer.device_id), %error, "Private delivery unconfirmed");
-                                    false
-                                }
-                            };
-                            tracing::info!(peer = %crate::default_name::short_id(&peer.device_id), confirmed, "Private delivery confirmation");
-                            shared.emit(SyncEvent::PrivateDelivery { peer: peer.device_id.clone(), confirmed });
+                            let confirmed = deliver_fast(shared, peer, secret, expires, generation);
+                            if shared.private_generation.load(Ordering::SeqCst) == generation {
+                                tracing::info!(
+                                    peer = %crate::default_name::short_id(&peer.device_id),
+                                    confirmed,
+                                    "Private delivery confirmation"
+                                );
+                                shared.emit(SyncEvent::PrivateDelivery {
+                                    peer: peer.device_id.clone(),
+                                    confirmed,
+                                });
+                            }
                             usize::from(confirmed)
                         })
-                    }).collect();
-                    tasks.into_iter().map(|task| task.join().unwrap_or(0)).sum::<usize>()
+                    })
+                    .collect();
+                tasks.into_iter().map(|task| task.join().unwrap_or(0)).sum()
+            });
+            drop(secret);
+            if shared.private_generation.load(Ordering::SeqCst) == generation {
+                shared.emit(if count == 0 {
+                    SyncEvent::PrivateFailed
+                } else {
+                    SyncEvent::PrivateSent { count }
                 });
             }
-            drop(secret);
-            shared.private_sending.store(false, Ordering::SeqCst);
-            shared.emit(if count == 0 {
-                SyncEvent::PrivateFailed
-            } else {
-                SyncEvent::PrivateSent { count }
-            });
         });
-    if spawned.is_err() {
-        shared.private_sending.store(false, Ordering::SeqCst);
-    }
     spawned.is_ok()
+}
+
+fn deliver_fast(
+    shared: &Arc<Shared>,
+    peer: &Peer,
+    secret: Arc<Secret>,
+    expires: i64,
+    generation: u64,
+) -> bool {
+    if shared.private_generation.load(Ordering::SeqCst) != generation {
+        return false;
+    }
+    if let Some(reply) = shared.sessions.try_send_private(
+        shared,
+        &peer.device_id,
+        generation,
+        secret.clone(),
+        expires,
+    ) && reply.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
+    {
+        return true;
+    }
+    if shared.private_generation.load(Ordering::SeqCst) != generation {
+        return false;
+    }
+    match deliver(shared, peer, &secret, expires) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::debug!(
+                peer = %crate::default_name::short_id(&peer.device_id),
+                %error,
+                "Private delivery unconfirmed"
+            );
+            false
+        }
+    }
 }
 
 pub(super) fn respond<S: Read + Write>(
@@ -171,10 +209,12 @@ fn deliver(shared: &Shared, peer: &Peer, secret: &Secret, expires: i64) -> Resul
     let address = lock(&shared.nearby)
         .get(&peer.device_id)
         .map(|value| value.address)
-        .or_else(|| peer.last_address.as_deref()?.parse().ok());
+        .or_else(|| peer.last_address.as_deref()?.parse().ok())
+        .filter(|addr| !local_ip::is_self_endpoint(*addr, shared.port));
     if let Some(address) = address {
         let lan = || {
-            let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+            let stream = TcpStream::connect_timeout(&address, LAN_CONNECT_TIMEOUT)?;
+            let _ = stream.set_nodelay(true);
             stream.set_read_timeout(Some(IO_TIMEOUT))?;
             stream.set_write_timeout(Some(IO_TIMEOUT))?;
             Ok::<_, SyncError>(stream)

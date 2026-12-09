@@ -48,6 +48,11 @@ impl Session {
         self.refresh(String::new())
     }
 
+    /// 非组句态按了退格：用于捕捉语音上屏后的删改纠错。
+    pub fn note_backspace(&mut self) {
+        self.engine.note_backspace();
+    }
+
     pub fn backspace(&mut self) -> Frame {
         if let Some(kana) = &mut self.kana {
             kana.backspace();

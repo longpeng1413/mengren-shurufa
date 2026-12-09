@@ -48,7 +48,7 @@ impl Engine {
             && self
                 .custom_phrases
                 .iter()
-                .any(|p| p.enabled && p.code == self.composition.scope())
+                .any(|p| p.enabled && !p.code.is_empty() && p.code == self.composition.scope())
     }
 
     /// 所有普通候选完成排序后，这个输入码的短语按权重从高到低占最前面几位（权重相同的按列表顺序），
@@ -89,6 +89,7 @@ impl Engine {
             .iter()
             .filter(|p| {
                 p.enabled
+                    && !p.code.is_empty()
                     && p.code == self.composition.scope()
                     && (!self.english_mode || !p.text.chars().any(crate::sentence::is_han))
             })

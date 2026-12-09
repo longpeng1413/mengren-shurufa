@@ -226,6 +226,15 @@ fn clipboard(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
             config.private_auto_fill,
             !on || !config.sync_enabled || !config.private_receive,
         )?);
+        rows.push(toggle_info(
+            ui,
+            page,
+            tr("private.compat_paste"),
+            Some(tr("private.compat_paste_info")),
+            ("clipboard", "private_compat_paste"),
+            config.private_compat_paste,
+            !on || !config.sync_enabled || !config.private_receive,
+        )?);
         let modes = [
             tr("private.mode_auto"),
             tr("private.mode_manual"),

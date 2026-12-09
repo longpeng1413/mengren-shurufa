@@ -242,11 +242,19 @@ class Engine(context: Context, private val onReady: () -> Unit) {
      * 按「语音识别」设置换识别方，null 或没配好是不用。同一份配置不重交，只记摘要，不留密钥明文。
      */
     fun setVoice(config: VoiceConfig?) {
-        val json = config?.takeIf { it.ready }?.toJson()
+        val json = config?.toJson()
         val signature = json?.hashCode() ?: 0
         if (!ready || signature == voiceSignature) return
         voiceSignature = signature
         Native.setVoice(handle, json)
+    }
+
+    fun noteBackspace() {
+        if (ready) Native.noteBackspace(handle)
+    }
+
+    fun reloadVoiceLexicon() {
+        if (ready) Native.reloadVoiceLexicon(handle)
     }
 
     /** Rust 侧有能用的识别方（云端、离线模型）：「语音识别」里配好了。 */
@@ -293,6 +301,21 @@ class Engine(context: Context, private val onReady: () -> Unit) {
 
         /** 导出前把开着的引擎里还没落盘的学习数据写下（组句一并丢掉，导出时用户在 App 里）。主线程调。 */
         fun flushAll() = live.forEach(Engine::reset)
+
+        /** 设置页改完语音词库/学习表后，立刻热重载进程里开着的引擎。 */
+        fun reloadVoiceLexiconAll() = live.forEach(Engine::reloadVoiceLexicon)
+
+        /** 常用语/语音短语改动后，立刻热重载进程里开着的引擎。 */
+        fun reloadPhrasesAll(context: Context) {
+            val dir = userDir(context).path
+            live.forEach { it.reloadPhrases(dir) }
+        }
+
+        /** 设置页改完语音校准开关后，立刻同步到进程里开着的引擎。 */
+        fun setVoiceAll(context: Context) {
+            val config = VoiceConfig.load(context)
+            live.forEach { it.setVoice(config) }
+        }
 
         /**
          * 清空学习数据，返回删掉的文件数（-1 是出错）。引擎内存里的学习数据下次落盘会把删掉的写回去，

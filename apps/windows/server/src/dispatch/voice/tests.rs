@@ -389,6 +389,102 @@ fn noise_like_results_are_not_typed() {
 }
 
 #[test]
+fn silent_or_click_only_finals_are_not_typed() {
+    use qingjian_platform::windows_text::tr;
+    use std::sync::Mutex;
+
+    /// 不论听到什么都回一句完整英文：模拟 SenseVoice 对底噪猜出「Okay.」/「Yeah.」。
+    struct Says(Option<TranscriptEvent>);
+    impl Transcriber for Says {
+        fn available(&self) -> bool {
+            true
+        }
+        fn start(&mut self, _: u32) {}
+        fn feed(&mut self, _: &[i16]) {}
+        fn finish(&mut self) {
+            self.0 = Some(TranscriptEvent::Final("Okay.".into()));
+        }
+        fn cancel(&mut self) {}
+        fn poll(&mut self) -> Option<TranscriptEvent> {
+            self.0.take()
+        }
+    }
+
+    // 25 / 65 块电平约合 0.5 / 1.3 秒，与用户日志里被误上屏的那几段一致。
+    let click = {
+        let mut levels = vec![0.0; 25];
+        levels[3] = 0.3;
+        levels
+    };
+    for (levels, typed, hint) in [
+        (vec![0.3; 25], true, ""),
+        (vec![0.0007; 25], false, "mic_silent"),
+        // 0.26 秒的极短片段也不能放过：测试包曾把它猜成「う。」写进 ChatGPT
+        (vec![0.0007; 13], false, "mic_silent"),
+        (vec![0.009; 65], false, "voice_empty"),
+        (click, false, "voice_empty"),
+    ] {
+        let mut router = router();
+        router.voice.transcriber = Box::new(Says(None));
+        let notes = open(&mut router);
+        let (level_tx, level_rx) = mpsc::channel();
+        let slot = Mutex::new(Some(level_rx));
+        router.set_voice_capture(Some(Arc::new(move || {
+            Ok(Capture {
+                pcm: mpsc::channel().1,
+                level: slot.lock().unwrap().take(),
+                stop: Arc::default(),
+                failure: None,
+            })
+        })));
+        router.toggle_status_voice();
+        for level in &levels {
+            level_tx.send(*level).unwrap();
+        }
+        router.toggle_status_voice();
+        router.advance_voice();
+        router.advance_voice();
+        let delivered = router.take_async_commit(SessionId(1));
+        assert_eq!(
+            delivered.is_some(),
+            typed,
+            "peak {:?} blocks {}",
+            levels.iter().copied().fold(0.0, f32::max),
+            levels.len()
+        );
+        if !typed {
+            assert_eq!(notes.last().as_deref(), Some(tr(hint)));
+        }
+    }
+}
+
+#[test]
+fn a_field_becoming_private_drops_active_and_pending_voice() {
+    use super::PendingCommit;
+    use std::time::{Duration, Instant};
+
+    let mut router = router();
+    open(&mut router);
+    let now = Instant::now();
+    router.voice.pending = Some(PendingCommit {
+        session: SessionId(1),
+        focus: Some(InputFocus {
+            session: SessionId(1),
+            window: 10,
+        }),
+        fallback_at: now + Duration::from_millis(520),
+        expires: now + Duration::from_secs(5),
+        text: "Okay.".into(),
+    });
+    router.toggle_status_voice();
+    assert!(router.voice.active.is_some());
+
+    router.set_privacy(SessionId(1), true);
+    assert!(router.voice.active.is_none(), "录音要停");
+    assert!(router.voice.pending.is_none(), "待上屏的结果要丢");
+}
+
+#[test]
 fn text_from_dead_silence_is_discarded_with_a_mic_hint() {
     use qingjian_platform::windows_text::tr;
     use std::sync::Mutex;

@@ -45,6 +45,9 @@ pub fn assemble(spec: &AssemblySpec) -> Result<Engine, ServerError> {
         )?));
     }
     if let Some(dir) = &spec.user_dir {
+        engine.set_voice_lexicon(qingjian_learning::load_voice_lexicon(dir));
+        engine =
+            engine.with_voice_learner(Box::new(qingjian_learning::VoiceCorrectionStore::open(dir)));
         engine = engine
             .with_usage_meter(Box::new(UsageStats::open(dir)))
             .with_panel_history(Box::new(PanelUsage::open(dir)))

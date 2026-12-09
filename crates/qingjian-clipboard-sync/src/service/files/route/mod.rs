@@ -56,7 +56,7 @@ impl Route {
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         self.pin(&socket)?;
         socket.bind(&SocketAddr::from((self.local, 0)).into())?;
-        socket.connect_timeout(&address.into(), crate::service::CONNECT_TIMEOUT)?;
+        socket.connect_timeout(&address.into(), std::time::Duration::from_millis(1000))?;
         let stream = TcpStream::from(socket);
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(crate::service::IO_TIMEOUT))?;

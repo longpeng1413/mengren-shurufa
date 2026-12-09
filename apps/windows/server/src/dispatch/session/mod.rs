@@ -49,6 +49,10 @@ impl Router {
         if self.focused == Some(session) {
             self.engine.set_private(private);
         }
+        if private {
+            // 录音 / 待上屏的听写结果是冲着原来的输入框来的，别跟着落进刚变成密码框的输入框
+            self.voice_field_became_private(session);
+        }
     }
 
     /// 焦点离开：把缓冲区原样交出并清组句。组句不属于 `session` 时只清不交，别把 A 应用的拼音落进 B。

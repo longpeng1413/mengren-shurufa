@@ -116,8 +116,11 @@ fn selected_only_no_relay_no_replay_and_history_still_syncs() {
     let probe = Record::text("relay-before-reconnect".into(), 99);
     a.add(probe.clone());
     until(|| b.memory.0.lock().unwrap().contains_key(&probe.stamp.id));
-    assert!(server.recorder.openings.lock().unwrap().contains(&1));
-    assert!(!server.recorder.openings.lock().unwrap().contains(&8));
+    {
+        let openings = server.recorder.openings.lock().unwrap();
+        assert!(openings.contains(&1) || openings.contains(&9));
+        assert!(!openings.contains(&8));
+    }
     drop(server);
     until(|| !a.service().relay_connected());
     let server = RelayServer::start(address, TOKEN.into()).unwrap();
@@ -133,8 +136,11 @@ fn selected_only_no_relay_no_replay_and_history_still_syncs() {
     }
     assert_eq!(b.service().file_inbox().read_dir().unwrap().count(), count);
     assert_eq!(b.memory.0.lock().unwrap().len(), 3);
-    assert!(server.recorder.openings.lock().unwrap().contains(&1));
-    assert!(!server.recorder.openings.lock().unwrap().contains(&8));
+    {
+        let openings = server.recorder.openings.lock().unwrap();
+        assert!(openings.contains(&1) || openings.contains(&9));
+        assert!(!openings.contains(&8));
+    }
 }
 
 #[test]

@@ -1,11 +1,53 @@
-//! 语音上屏：各平台的识别结果（系统识别器、云端、离线模型）都从这里进 Core，与打字同样记历史与统计。
+//! 语音上屏与校准：各平台的识别结果（系统识别器、云端、离线模型）都从这里进 Core，
+//! 统一经过语音词库/同音校准、繁体转换，与打字同样记历史与统计。
 
 use super::Engine;
 use super::commit::LastCommit;
 use super::input_log::InputSource;
+use super::learning::Learner;
+use crate::sentence::is_han;
+use crate::voice_calib::{
+    CharPinyinMap, VoiceCalibrationConfig, VoiceCommitTrace, VoiceLearner, VoiceLexicon,
+    calibrate_text,
+};
 
 impl Engine {
-    /// 语音识别出的一段文字上屏，返回交给应用的文字（繁体输出开着时转成繁体）。
+    /// 装配语音自学习器。
+    pub fn with_voice_learner(mut self, learner: Box<dyn VoiceLearner>) -> Self {
+        self.voice_learner = learner;
+        self
+    }
+
+    /// 替换语音自学习器（热加载时用）。
+    pub fn set_voice_learner(&mut self, learner: Box<dyn VoiceLearner>) {
+        self.voice_learner = learner;
+    }
+
+    /// 替换语音专属词库。
+    pub fn set_voice_lexicon(&mut self, lexicon: VoiceLexicon) {
+        self.voice_lexicon = lexicon;
+    }
+
+    /// 更新语音校准开关配置。
+    pub fn set_voice_calibration(&mut self, config: VoiceCalibrationConfig) {
+        self.voice_calib_config = config;
+    }
+
+    /// 把语音自学习数据落盘。
+    pub fn flush_voice_learner(&mut self) {
+        self.voice_learner.flush();
+    }
+
+    /// 只读预览校准：供说话途中的中间结果展示，不写日志与统计、不记追踪。
+    pub fn preview_voice(&self, text: &str) -> String {
+        if text.trim().is_empty() {
+            return String::new();
+        }
+        let calibrated = self.calibrate_voice(text);
+        self.traditional.convert(&calibrated)
+    }
+
+    /// 语音识别出的一段文字上屏，返回交给应用的文字（先做词库校准，繁体输出开着时转成繁体）。
     ///
     /// 记进输入历史（云联想的上文）、例句、输入日志与输入统计（词数按语言模型切，不算选词）；
     /// 不记词频：识别结果不是从候选里挑的。组句要由调用方先落下，这里不碰缓冲区。
@@ -13,14 +55,120 @@ impl Engine {
         if text.trim().is_empty() {
             return String::new();
         }
+        let calibrated = self.calibrate_voice(text);
         // 上一段组句的查询快照与这段话无关，别让输入日志把它记成这条的作用域
         *self.last_query.borrow_mut() = None;
-        self.log_commit("", text, InputSource::Voice);
-        self.meter_commit(text, InputSource::Voice, false);
-        self.remember_commit(LastCommit::plain(text));
-        self.punctuation.note_committed(text);
-        self.note_text(text);
+        self.log_commit("", &calibrated, InputSource::Voice);
+        self.meter_commit(&calibrated, InputSource::Voice, false);
+        self.remember_commit(LastCommit::plain(&calibrated));
+        self.punctuation.note_committed(&calibrated);
+        self.note_text(&calibrated);
         self.chain.reset();
-        self.traditional.convert(text)
+        if !self.learner.is_muted() && self.voice_calib_config.auto_learn {
+            self.voice_trace = Some(VoiceCommitTrace::new(&calibrated));
+        } else {
+            self.voice_trace = None;
+        }
+        self.traditional.convert(&calibrated)
+    }
+
+    /// 对识别结果做词库、自定义短语、用户词与语言模型校准。
+    fn calibrate_voice(&self, text: &str) -> String {
+        if !self.voice_calib_config.enabled {
+            return text.to_owned();
+        }
+        let mut effective_lexicon = self.voice_lexicon.clone();
+        for phrase in &self.custom_phrases {
+            if !phrase.enabled {
+                continue;
+            }
+            if phrase.code.is_empty() || self.voice_calib_config.use_user_words {
+                effective_lexicon.extend_from_phrase_text(&phrase.text);
+            }
+        }
+        let extra = self.voice_extra_hotwords();
+        let learned = if self.voice_calib_config.auto_learn {
+            self.voice_learner.active_rules()
+        } else {
+            Vec::new()
+        };
+        if effective_lexicon.is_empty() && learned.is_empty() && extra.is_empty() {
+            return text.to_owned();
+        }
+        self.ensure_char_pinyin();
+        let pinyin_ref = self.char_pinyin.borrow();
+        let Some(pinyin) = pinyin_ref.as_ref() else {
+            return text.to_owned();
+        };
+        calibrate_text(
+            text,
+            self.voice_calib_config,
+            &effective_lexicon,
+            &learned,
+            &extra,
+            pinyin,
+            &self.dictionary,
+            self.language_model.as_ref(),
+        )
+    }
+
+    fn ensure_char_pinyin(&self) {
+        if self.char_pinyin.borrow().is_none() {
+            let map = CharPinyinMap::from_dictionary(&self.dictionary);
+            *self.char_pinyin.borrow_mut() = Some(map);
+        }
+    }
+
+    /// 收集输入法已有用户造词作为联动热词（自定义短语已直接并入 `effective_lexicon`）。
+    fn voice_extra_hotwords(&self) -> Vec<String> {
+        if !self.voice_calib_config.use_user_words {
+            return Vec::new();
+        }
+        let mut words = Vec::new();
+        if let Some(dict) = self.learner.user_words() {
+            for entry in dict.entries() {
+                let len = entry.text.chars().count();
+                if (2..=8).contains(&len) && entry.text.chars().all(is_han) {
+                    words.push(entry.text.to_owned());
+                }
+            }
+        }
+        words
+    }
+
+    /// 检查用户是否刚删掉了语音上屏的句尾错词，并手打了同音/近音词来纠正。
+    pub(super) fn maybe_learn_voice_correction(&mut self, typed_text: &str) {
+        let Some(trace) = self.voice_trace.take() else {
+            return;
+        };
+        if self.learner.is_muted() || !self.voice_calib_config.auto_learn || trace.is_expired() {
+            return;
+        }
+        let Some(wrong) = trace.erased_wrong_han() else {
+            return;
+        };
+        let typed_chars: Vec<char> = typed_text.chars().collect();
+        let wrong_chars: Vec<char> = wrong.chars().collect();
+        if typed_chars.len() != wrong_chars.len()
+            || !typed_chars.iter().all(|c| is_han(*c))
+            || wrong_chars == typed_chars
+        {
+            return;
+        }
+        self.ensure_char_pinyin();
+        let is_homophone = self
+            .char_pinyin
+            .borrow()
+            .as_ref()
+            .is_some_and(|map| map.is_homophone(&wrong_chars, &typed_chars, true));
+        if is_homophone {
+            let count = self.voice_learner.record_correction(&wrong, typed_text);
+            tracing::info!(
+                wrong = %wrong,
+                right = %typed_text,
+                count,
+                "语音改错已自动学习"
+            );
+        }
     }
 }

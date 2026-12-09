@@ -4,5 +4,5 @@
 mod book;
 mod phrase;
 
-pub use book::{DEFAULT_GROUP, MAX_CODE_CHARS, PHRASE_BOOK_FILE, PhraseBook};
+pub use book::{DEFAULT_GROUP, MAX_CODE_CHARS, PHRASE_BOOK_FILE, PhraseBook, VOICE_CALIB_GROUP};
 pub use phrase::Phrase;

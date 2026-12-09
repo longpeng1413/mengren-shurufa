@@ -400,6 +400,8 @@ class QingjianInputMethodService :
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         engine.reloadPhrases(ClipboardStore.userDir(this))
+        engine.setVoice(VoiceConfig.load(this))
+        engine.reloadVoiceLexicon()
         AppLog.info(
             "start input view: ${info.packageName}, inputType 0x${Integer.toHexString(info.inputType)}, " +
                 "imeOptions 0x${Integer.toHexString(info.imeOptions)}, restarting $restarting",

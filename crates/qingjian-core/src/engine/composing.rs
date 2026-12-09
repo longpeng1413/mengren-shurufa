@@ -61,6 +61,7 @@ impl Engine {
     pub fn break_chain(&mut self) {
         self.chain.reset();
         self.recent_commits.clear();
+        self.voice_trace = None;
         self.flush_passthrough();
         self.finish_examples();
         if self.committed_since_break {
@@ -143,6 +144,13 @@ impl Engine {
     /// 接着重打那段拼音选了别的词，那次记的学习就退回去（见 `apply_retraction`）。
     /// 删得比记着的几次上屏加起来还多说明在改别处，全忘掉。
     pub fn note_backspace(&mut self) {
+        if let Some(trace) = &mut self.voice_trace {
+            if trace.is_expired() {
+                self.voice_trace = None;
+            } else {
+                trace.note_backspace();
+            }
+        }
         let Some(commit) = self
             .recent_commits
             .iter_mut()

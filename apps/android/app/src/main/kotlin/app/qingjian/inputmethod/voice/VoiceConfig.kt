@@ -16,6 +16,9 @@ class VoiceConfig(
     private val apiKey: String?,
     private val modelRoot: String,
     private val libraryDir: String,
+    val calibrationEnabled: Boolean = true,
+    val useUserWords: Boolean = true,
+    val autoLearn: Boolean = true,
 ) {
     /** 豆包选了服务且填了密钥、离线选上了，才算配好。 */
     val ready get() = provider == PROVIDER_OFFLINE || (provider == PROVIDER_VOLCENGINE && !apiKey.isNullOrBlank())
@@ -29,6 +32,9 @@ class VoiceConfig(
         .put("resource_id", resourceId)
         .put("model_root", modelRoot)
         .put("library_dir", libraryDir)
+        .put("calibration_enabled", calibrationEnabled)
+        .put("use_user_words", useUserWords)
+        .put("auto_learn", autoLearn)
         .toString()
 
     companion object {
@@ -43,6 +49,9 @@ class VoiceConfig(
 
         const val KEY_PROVIDER = "provider"
         const val KEY_RESOURCE = "resource_id"
+        const val KEY_CALIBRATION_ENABLED = "calibration_enabled"
+        const val KEY_USE_USER_WORDS = "use_user_words"
+        const val KEY_AUTO_LEARN = "auto_learn"
         private const val KEY_CIPHER = "api_key_cipher"
 
         /** 离线模型的根目录（App 私有，卸载时随 App 删除）；模型按版本放在它下面的文件夹里。 */
@@ -56,11 +65,18 @@ class VoiceConfig(
                 prefs.getString(KEY_CIPHER, null)?.let(SecretStore::open),
                 modelRoot(context),
                 context.applicationInfo.nativeLibraryDir.orEmpty(),
+                prefs.getBoolean(KEY_CALIBRATION_ENABLED, true),
+                prefs.getBoolean(KEY_USE_USER_WORDS, true),
+                prefs.getBoolean(KEY_AUTO_LEARN, true),
             )
         }
 
         fun set(context: Context, key: String, value: String) {
             prefs(context).edit().putString(key, value).apply()
+        }
+
+        fun setBool(context: Context, key: String, value: Boolean) {
+            prefs(context).edit().putBoolean(key, value).apply()
         }
 
         fun saveKey(context: Context, secret: String) {

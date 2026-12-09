@@ -51,27 +51,26 @@ impl Engine {
             self.traditional.apply(&mut query.candidates);
             return Ok(query);
         }
-        let mut query = match self.query_inner() {
-            Ok(query) => query,
-            Err(error) => {
-                if !self
-                    .custom_phrases
-                    .iter()
-                    .any(|p| p.enabled && p.code == self.composition.scope())
-                {
-                    return Err(error);
+        let mut query =
+            match self.query_inner() {
+                Ok(query) => query,
+                Err(error) => {
+                    if !self.custom_phrases.iter().any(|p| {
+                        p.enabled && !p.code.is_empty() && p.code == self.composition.scope()
+                    }) {
+                        return Err(error);
+                    }
+                    Query::custom_only(
+                        &self.composition.typed_text(),
+                        self.composition.cursor(),
+                        self.shuangpin.is_some() || self.zhuyin,
+                        self.shuangpin.is_some() && self.shuangpin_raw_preedit,
+                        self.shuangpin.is_some() && self.shuangpin_raw_window,
+                        self.composition.scope(),
+                        self.marked_rest(self.composition.rest()),
+                    )
                 }
-                Query::custom_only(
-                    &self.composition.typed_text(),
-                    self.composition.cursor(),
-                    self.shuangpin.is_some() || self.zhuyin,
-                    self.shuangpin.is_some() && self.shuangpin_raw_preedit,
-                    self.shuangpin.is_some() && self.shuangpin_raw_window,
-                    self.composition.scope(),
-                    self.marked_rest(self.composition.rest()),
-                )
-            }
-        };
+            };
         query.aux = self.aux_segment();
         query.held = self.held_text();
         self.apply_demotions(&mut query.candidates.items);

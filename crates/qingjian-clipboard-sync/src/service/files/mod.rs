@@ -14,6 +14,7 @@ use route::Route;
 #[cfg(target_os = "android")]
 pub use route::android::update as update_android_network;
 use std::fs::File;
+use std::io::{BufReader, BufWriter};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 
@@ -29,15 +30,19 @@ impl SyncService {
     pub(crate) fn test_forget_direct_routes(&self) {
         let peers = self.peers();
         lock(&self.shared.nearby).clear();
-        let mut book = lock(&self.shared.book);
-        for peer in peers {
-            book.touch(
-                &peer.device_id,
-                crate::service::state::now_millis(),
-                Some("127.0.0.1:0".into()),
-            )
-            .unwrap();
+        {
+            let mut book = lock(&self.shared.book);
+            for peer in peers {
+                book.touch(
+                    &peer.device_id,
+                    crate::service::state::now_millis(),
+                    Some("127.0.0.1:0".into()),
+                )
+                .unwrap();
+            }
         }
+        self.shared.sessions.reset_all();
+        self.shared.sessions.sync_peers(&self.shared);
     }
 
     pub fn files_enabled(&self) -> bool {
@@ -98,6 +103,9 @@ impl SyncService {
                     .get(&p.device_id)
                     .map(|n| n.address)
                     .or_else(|| p.last_address.as_ref()?.parse().ok())?;
+                if super::local_ip::is_self_endpoint(address, shared.port) {
+                    return None;
+                }
                 Some((
                     p.device_id.clone(),
                     address,
@@ -112,24 +120,39 @@ impl SyncService {
             return;
         }
         std::thread::spawn(move || {
-            let mut outputs: Vec<_> = targets
-                .into_iter()
-                .filter_map(|(id, addr, route)| {
-                    Outgoing::open(&shared, revision, id, addr, route, &name, length).ok()
-                })
-                .collect();
+            // 多目标并行建连，避免离线设备拖慢在线设备的小文件/小图片传输
+            let mut outputs: Vec<_> = std::thread::scope(|scope| {
+                let handles: Vec<_> = targets
+                    .into_iter()
+                    .map(|(id, addr, route)| {
+                        let shared = &shared;
+                        let name = &name;
+                        scope.spawn(move || {
+                            Outgoing::open(shared, revision, id, addr, route, name, length).ok()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok().flatten())
+                    .collect()
+            });
             if outputs.is_empty() {
                 shared.emit(SyncEvent::FileStatus("unavailable"));
                 return;
             }
-            let result = wire::send(file, length, |frame| {
-                outputs.retain_mut(|out| out.send(&shared, revision, frame).is_ok());
-                if outputs.is_empty() {
-                    Err(SyncError::Handshake)
-                } else {
-                    Ok(())
-                }
-            });
+            let result = wire::send(
+                BufReader::with_capacity(256 * 1024, file),
+                length,
+                |frame| {
+                    outputs.retain_mut(|out| out.send(&shared, revision, frame).is_ok());
+                    if outputs.is_empty() {
+                        Err(SyncError::Handshake)
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
             let confirmed = if result.is_ok() {
                 outputs
                     .iter_mut()
@@ -261,11 +284,14 @@ fn receive(stream: TcpStream, shared: &Shared) -> Result<(), SyncError> {
     let mut temp = tempfile::Builder::new()
         .prefix("partial-")
         .tempfile_in(&root)?;
-    wire::receive(&mut temp, length, |limit| {
-        let frame = channel.receive_limited(limit)?;
-        guard()?;
-        Ok(frame)
-    })?;
+    {
+        let mut writer = BufWriter::with_capacity(256 * 1024, &mut temp);
+        wire::receive(&mut writer, length, |limit| {
+            let frame = channel.receive_limited(limit)?;
+            guard()?;
+            Ok(frame)
+        })?;
+    }
     temp.as_file().sync_all()?;
     guard()?;
     let dir = tempfile::Builder::new().prefix("item-").tempdir_in(&root)?;

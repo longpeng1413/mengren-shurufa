@@ -19,6 +19,10 @@ impl Secret {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    pub fn duplicate(&self) -> Self {
+        Self(Zeroizing::new(self.0.as_str().to_owned()))
+    }
 }
 
 impl std::fmt::Debug for Secret {

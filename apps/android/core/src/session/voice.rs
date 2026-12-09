@@ -1,6 +1,7 @@
 //! 语音：识别结果上屏（各种识别方式共用），以及 Rust 侧识别方（云端、离线模型）的录音进出。
 
-use qingjian_core::{NoTranscriber, Transcriber, TranscriptEvent};
+use qingjian_core::{NoTranscriber, Transcriber, TranscriptEvent, VoiceCalibrationConfig};
+use qingjian_learning::{VoiceCorrectionStore, load_voice_lexicon};
 
 use super::Session;
 use crate::frame::Frame;
@@ -9,11 +10,24 @@ use crate::voice::VoiceSettings;
 impl Session {
     /// 按设置页「语音识别」那份换识别方；`None`（没配）退回 `NoTranscriber`。
     pub fn set_voice(&mut self, settings: Option<&VoiceSettings>) {
+        let calib = settings.map_or_else(
+            VoiceCalibrationConfig::default,
+            VoiceSettings::calibration_config,
+        );
+        self.engine.set_voice_calibration(calib);
         let transcriber = settings.map_or_else(
             || Box::new(NoTranscriber) as Box<dyn Transcriber>,
             VoiceSettings::transcriber,
         );
         self.set_transcriber(transcriber);
+    }
+
+    /// 从用户目录热重载语音专属词库与自动学习表。
+    pub fn reload_voice_lexicon(&mut self) {
+        self.engine
+            .set_voice_lexicon(load_voice_lexicon(&self.user_dir));
+        self.engine
+            .set_voice_learner(Box::new(VoiceCorrectionStore::open(&self.user_dir)));
     }
 
     /// 换识别方；不用 Rust 侧识别时是 `NoTranscriber`。
@@ -44,7 +58,13 @@ impl Session {
     }
 
     pub fn poll_voice(&mut self) -> Option<TranscriptEvent> {
-        self.transcriber.poll()
+        let event = self.transcriber.poll()?;
+        Some(match event {
+            TranscriptEvent::Partial(text) => {
+                TranscriptEvent::Partial(self.engine.preview_voice(&text))
+            }
+            other => other,
+        })
     }
 
     /// 识别出的一段文字上屏：Core 转繁体、记历史与统计。组句中（壳没先落下）把敲的字母原样落在前面。

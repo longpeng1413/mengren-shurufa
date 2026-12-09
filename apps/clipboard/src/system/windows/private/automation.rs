@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+const AUTO_FILL_WINDOW: Duration = Duration::from_secs(15);
+const POLL_STEP: Duration = Duration::from_millis(120);
 
 pub(super) fn cancel() {
     GENERATION.fetch_add(1, Ordering::SeqCst);
@@ -17,6 +19,7 @@ pub(super) fn generation() -> u64 {
 }
 
 pub(super) fn received(automatic: bool) {
+    let current_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     if !automatic {
         listener::notice("private.received");
         return;
@@ -24,28 +27,37 @@ pub(super) fn received(automatic: bool) {
     let Some(vault) = super::current() else {
         return;
     };
-    let Some(permit) = super::INPUT_GATE.acquire() else {
-        return;
-    };
-    let generation = GENERATION.load(Ordering::SeqCst);
     std::thread::spawn(move || {
-        let _permit = permit;
-        let handled = (|| {
-            let _com = Com::new()?;
-            let focus = Focus::capture(true)?;
-            if GENERATION.load(Ordering::SeqCst) != generation {
-                return Some(true);
-            }
-            Some(fill(&focus, &vault, generation))
-        })()
-        .unwrap_or(false);
-        if !handled {
+        let Some(_com) = Com::new() else {
             listener::notice("private.received");
+            return;
+        };
+        let deadline = Instant::now() + AUTO_FILL_WINDOW;
+        let mut notified = false;
+        while Instant::now() < deadline {
+            if GENERATION.load(Ordering::SeqCst) != current_gen
+                || super::blocked()
+                || !vault.pending()
+            {
+                return;
+            }
+            if let Some(focus) = Focus::capture(true) {
+                // 仅在真正准备填入时占用 INPUT_GATE，保证用户在 15 秒等待期间随时可按快捷键手动粘贴
+                if let Some(_permit) = super::INPUT_GATE.acquire()
+                    && try_fill(&focus, &vault, current_gen)
+                {
+                    return;
+                }
+            } else if !notified {
+                listener::notice("private.received");
+                notified = true;
+            }
+            std::thread::sleep(POLL_STEP);
         }
     });
 }
 
-fn fill(focus: &Focus, vault: &PrivateVault, generation: u64) -> bool {
+fn try_fill(focus: &Focus, vault: &PrivateVault, generation: u64) -> bool {
     let deadline = Instant::now() + Duration::from_secs(2);
     while [0x10, 0x11, 0x12, 0x5B, 0x5C]
         .iter()
@@ -63,11 +75,12 @@ fn fill(focus: &Focus, vault: &PrivateVault, generation: u64) -> bool {
     if super::blocked() || !focus.unchanged() || self::generation() != generation {
         return false;
     }
-    let Some(secret) = vault.take() else {
+    let Some((id, secret)) = vault.peek() else {
         return true;
     };
-    if !super::type_into(&secret, focus.password()) {
-        listener::notice("private.failed");
+    let committed = super::inject(&secret, focus.password());
+    if committed {
+        vault.consume(id);
     }
-    true
+    committed
 }

@@ -19,8 +19,13 @@ static SENDER: Mutex<Option<qingjian_clipboard_sync::service::PrivateSender>> = 
 static INPUT_GATE: qingjian_clipboard_sync::private::input::InputGate =
     qingjian_clipboard_sync::private::input::InputGate::new();
 static RECEIVE: AtomicBool = AtomicBool::new(false);
+static COMPAT_PASTE: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(true);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_compat_paste(enabled: bool) {
+    COMPAT_PASTE.store(enabled, Ordering::SeqCst);
+}
 
 pub(crate) fn attach(
     vault: Arc<PrivateVault>,
@@ -145,10 +150,10 @@ fn input_at(target: Option<isize>) -> bool {
     let Some(permit) = INPUT_GATE.acquire() else {
         return true;
     };
-    let Some(vault) = current().filter(|vault| vault.pending()) else {
+    let Some(vault) = current() else {
         return false;
     };
-    let Some(secret) = vault.take() else {
+    let Some((secret_id, secret)) = vault.peek() else {
         return false;
     };
     automation::cancel();
@@ -181,13 +186,23 @@ fn input_at(target: Option<isize>) -> bool {
             super::listener::notice("private.failed");
             return;
         }
-        let committed = type_into(&secret, false);
+        let committed = inject(&secret, false);
         tracing::info!(committed, "Private input completed");
-        if !committed {
+        if committed {
+            vault.consume(secret_id);
+        } else {
             super::listener::notice("private.failed");
         }
     });
     true
+}
+
+pub(super) fn inject(secret: &qingjian_clipboard_sync::private::Secret, replace: bool) -> bool {
+    if COMPAT_PASTE.load(Ordering::SeqCst) {
+        super::clipboard::paste_secret_transient(secret, replace)
+    } else {
+        type_into(secret, replace)
+    }
 }
 
 fn blocked() -> bool {
@@ -253,7 +268,18 @@ fn type_into(secret: &qingjian_clipboard_sync::private::Secret, replace: bool) -
             });
         }
     }
-    let sent = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) } as usize;
+    // 分片发送，兼容丢长连续键事件的网页/Electron 密码框
+    let mut ok = true;
+    for chunk in keys.chunks(64) {
+        let sent = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) } as usize;
+        if sent != chunk.len() {
+            ok = false;
+            break;
+        }
+        if keys.len() > 64 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     // INPUT 是无析构的 Win32 POD；覆盖编码后的键盘事件副本。
     unsafe {
         std::slice::from_raw_parts_mut(
@@ -263,5 +289,5 @@ fn type_into(secret: &qingjian_clipboard_sync::private::Secret, replace: bool) -
     }
     .zeroize();
 
-    sent == keys.len()
+    ok
 }

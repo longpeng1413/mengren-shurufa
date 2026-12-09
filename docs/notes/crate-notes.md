@@ -906,9 +906,11 @@ Windows `cloud_usage` 本机 HTTP 回归服务在回复后先半关闭写方向�
 
 ### Windows 快捷键与翻译窗口
 
-Windows Server 在 UI 线程安装一个低级键盘钩子，识别语音和翻译两套快捷键。修饰键按物理左右键分别跟踪，组合键通过当前布局映射，计时器只在到达长按阈值后发送遮罩键。Router 工人线程负责音频、取消、配置热加载及会话结果交付。
+Windows Server 在 UI 线程安装一个低级键盘钩子，识别语音和翻译两套快捷键。修饰键按物理左右键分别跟踪，组合键通过当前布局映射，计时器只在到达长按阈值后发送遮罩键。按住说话期间按任何别的键（修饰键或普通键）都发 `VoiceCancel` 并清掉 `held_voice`，松开触发键不再补发结束；长按阈值很短时 `Ctrl+Alt+V` 这类含 Alt 的快捷键会顺带开录，这条是主要防线。Router 工人线程负责音频、取消、配置热加载及会话结果交付。
 
 Windows 麦克风采集在 `apps/windows/server/src/audio`。设备取系统默认录音设备（eConsole），取不到退回默认通信设备。共享模式 `Initialize` 先带 `AUTOCONVERTPCM | SRC_DEFAULT_QUALITY` 直接要 16 kHz 单声道 16 位；被拒（多为混音格式 48 kHz 多声道的笔记本阵列麦克风，`AUDCLNT_E_UNSUPPORTED_FORMAT`）就换新客户端按 `GetMixFormat` 录，进程内折成单声道（int16 / int24 / int32 / float32，含扩展格式头）并用加窗 sinc 重采样到 16 kHz（`format.rs`、`resample.rs`）。工厂等录音线程 `Start` 成功（最多 1.5 秒）才返回，打不开时把分类后的原因（拒绝访问、被独占、没设备、超时、错误码）交给语音面板；录到一半出错经 `Capture.failure` 通道让 Router 结束这一段。info 日志记设备名、混音格式、每次 `Initialize` 的标志与 HRESULT、每段的时长、包数、静音包数与原始峰值，Router 记识别方类型、最终字数与峰值；结果为空时按峰值（低于约 −50 dBFS）区分「没收到声音」和「没听清」。`cargo test -p qingjian-windows-server --lib real_microphone -- --ignored` 在有麦克风的机器上实测两条初始化路径。每包 16 kHz 单声道 PCM 先计算均方根电平和峰值，再按需增益。目标均方根为 −20 dBFS，增益上限为 +24 dB，放大后的峰值限制为 −1 dBFS。低于 −60 dBFS 的包保持原电平。增益上升采用 40 毫秒时间常数，峰值限制立即应用。波形显示原始峰值，离线和云端识别接收调整后的 PCM。松键后先让采集线程交出末尾音频，Router 最多等 150 毫秒再通知识别器结束。
+
+Router 把录音线程每 20 ms 的原始峰值存进 `Active.levels`（封顶 10 分钟）：终稿前算整段峰值与「有声音」的时长（块峰值 ≥ 整段峰值 1/10 的算有声音）。峰值低于 `SPEECH_PEAK = 0.02`（约 −34 dBFS）的一律丢弃，不限录音长短；「有声音」不足 `MIN_VOICED = 120 ms` 也丢弃，但只在电平块够 300 ms 时检查，极短录音不据此丢字。这样 SenseVoice 把底噪 / 按键脉冲猜成「Okay.」「Yeah.」「う。」时不会写进输入框；阈值取自 2026-11-29～12-01 的实测与用户日志，见 `docs/notes/voice-noise-20261129.md`。输入框变成密码框时 `Router::set_privacy` 调 `voice_field_became_private`，取消当前录音并丢掉该会话的待交付结果。
 
 `apps/windows/translator` 生成 `qingjian-translator.exe`。窗口用 Win32 多行编辑控件支持 TSF，复用 CloudPredictor 后台翻译与 Windows SAPI。只有与当前输入代次匹配的响应才能刷新译文。互译语言代码单独保存在用户配置目录的 `translator-language` 文件；隐藏窗口在本进程内保留位置和内容，十分钟后退出。EDIT 控件只认 `\r\n`，网页经辅助接口取来的选区和译文多是 `\n`，`set` / `text` 在进出控件时互转，模型里一律存 `\n`。`window/fit.rs` 按 `DrawTextW` 量出的折行高度调窗口：新选区按原文定大小，窗口仍是上次自动调出的尺寸时可缩回默认 660×615；译文回来只长不缩；高度封顶到所在屏工作区，只有加宽能少折行时才每次加 160（上限 1200，均按 96 DPI）。用户自己打字不触发。
 

@@ -11,15 +11,13 @@ use super::command::Command;
 use super::event::SyncEvent;
 use super::link::PeerStatus;
 use super::lock;
-use super::round::{handle_incoming, sync_peer};
+use super::round::handle_incoming;
 use super::scan;
+use super::session::PeerCmd;
 use super::state::{Nearby, Shared, now_millis};
 use crate::discovery::{Discovery, Found};
 
-/// 隔多久主动对一次账，兜住错过的通知。
-const RESYNC_INTERVAL: Duration = Duration::from_secs(120);
-
-/// 设备页开着时的对账间隔，状态要跟得上。
+/// 兜底检查间隔：长连接自带心跳与增量直推，不再高频短连接重扫。
 const WATCH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 有设备连不上时，隔多久扫一次找它的新地址。
@@ -36,19 +34,22 @@ pub(super) fn spawn_accept(
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::SeqCst) {
             shared.private_vault.expire();
             match listener.accept() {
                 Ok((stream, address)) => {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let shared = shared.clone();
                     thread::spawn(move || handle_incoming(stream, address, &shared));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(POLL);
-                }
                 Err(error) => {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                     tracing::warn!(%error, "accept failed");
-                    thread::sleep(POLL);
+                    thread::sleep(Duration::from_millis(50));
                 }
             }
         }
@@ -97,6 +98,9 @@ pub(super) fn apply_found(shared: &Shared, commands: &Sender<Command>, found: Fo
                 tracing::warn!(%error, "cannot save peer address");
             }
             if fresh {
+                shared
+                    .sessions
+                    .try_send(&device_id, PeerCmd::AddressUpdated);
                 let _ = commands.send(Command::SyncPeer(device_id));
                 shared.emit(SyncEvent::NearbyChanged);
             }
@@ -115,32 +119,31 @@ pub(super) fn spawn_worker(
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut last_all = Instant::now();
         let mut last_scan = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            let command = match inbox.recv_timeout(POLL) {
+            let command = match inbox.recv_timeout(Duration::from_secs(2)) {
                 Ok(command) => Some(command),
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             };
-            // 连着来的「全部同步」并成一轮
+            shared.private_vault.expire();
             if matches!(command, Some(Command::SyncAll)) {
                 while matches!(inbox.try_recv(), Ok(Command::SyncAll)) {}
             }
-            let only = match command {
-                Some(Command::SyncPeer(id)) => Some(id),
-                Some(Command::SyncAll) => None,
-                None if last_all.elapsed() >= resync_interval(&shared) => None,
-                None => continue,
-            };
-            if only.is_none() {
-                last_all = Instant::now();
-            }
-            // 先取出来：写在 for 头上锁会拿到循环结束，两台设备互连时都等对方的名单就死锁了
-            let peers = lock(&shared.book).peers().to_vec();
-            for peer in peers {
-                if only.as_ref().is_none_or(|id| *id == peer.device_id) {
-                    sync_peer(&shared, &peer);
+            match command {
+                Some(Command::SyncPeer(id)) => {
+                    shared
+                        .sessions
+                        .send_to(&shared, &id, PeerCmd::AddressUpdated);
+                }
+                Some(Command::SyncAll) => {
+                    shared.sessions.sync_peers(&shared);
+                    if shared.watching.load(Ordering::Relaxed) {
+                        shared.sessions.broadcast(&shared, || PeerCmd::ForceResync);
+                    }
+                }
+                None => {
+                    shared.sessions.sync_peers(&shared);
                 }
             }
             if last_scan.elapsed() >= scan_interval(&shared) {
@@ -149,17 +152,6 @@ pub(super) fn spawn_worker(
             }
         }
     })
-}
-
-fn resync_interval(shared: &Shared) -> Duration {
-    if lock(&shared.relay).enabled {
-        return Duration::from_secs(5);
-    }
-    if shared.watching.load(Ordering::Relaxed) || lock(&shared.phrases).is_some() {
-        WATCH_INTERVAL
-    } else {
-        RESYNC_INTERVAL
-    }
 }
 
 /// 没人看、也没有连不上的设备时不扫：一遍要连两百多个地址。
@@ -176,6 +168,8 @@ fn scan_interval(shared: &Shared) -> Duration {
         WATCH_SCAN_INTERVAL
     } else if lost {
         RECOVER_SCAN_INTERVAL
+    } else if lock(&shared.phrases).is_some() {
+        WATCH_INTERVAL.max(RECOVER_SCAN_INTERVAL)
     } else {
         Duration::MAX
     }

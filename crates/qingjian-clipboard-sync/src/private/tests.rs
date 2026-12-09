@@ -81,3 +81,30 @@ fn failed_input_permit_does_not_erase_a_later_delivery() {
     drop(permit);
     assert_eq!(vault.take().unwrap().as_str(), "later");
 }
+
+#[test]
+fn private_vault_peek_retains_until_consume_and_respects_id() {
+    let vault = PrivateVault::default();
+    vault.store(
+        Secret::new("pw-first".into()).unwrap(),
+        Duration::from_secs(120),
+    );
+    let (id1, s1) = vault.peek().unwrap();
+    assert_eq!(s1.as_str(), "pw-first");
+    // 模拟一次注入失败（未调 consume），再次 peek 必须仍在
+    let (id1_again, s1_again) = vault.peek().unwrap();
+    assert_eq!(id1, id1_again);
+    assert_eq!(s1_again.as_str(), "pw-first");
+
+    // 期间收到新密码覆盖槽位，旧 id 不能误删新密码
+    vault.store(
+        Secret::new("pw-second".into()).unwrap(),
+        Duration::from_secs(120),
+    );
+    assert!(!vault.consume(id1));
+    let (id2, s2) = vault.peek().unwrap();
+    assert_ne!(id1, id2);
+    assert_eq!(s2.as_str(), "pw-second");
+    assert!(vault.consume(id2));
+    assert!(vault.peek().is_none());
+}

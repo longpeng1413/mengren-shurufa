@@ -7,9 +7,7 @@ mod tests;
 pub use source::PhraseSource;
 pub(crate) use state::PhraseState;
 
-use super::{
-    CONNECT_TIMEOUT, IO_TIMEOUT, SyncEvent, SyncService, device_id_of, lock, state::Shared,
-};
+use super::{IO_TIMEOUT, SyncEvent, SyncService, device_id_of, lock, state::Shared};
 use crate::channel::{Opening, SecureChannel, accept, connect_mode};
 use crate::{Peer, SyncError};
 use qingjian_learning::{Phrase, SyncedPhrases};
@@ -20,7 +18,7 @@ use std::{
     path::Path,
 };
 
-const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub(in crate::service) const MAX_BYTES: usize = 8 * 1024 * 1024;
 
 impl SyncService {
     /// 跟随设备同步开关；关闭设备同步会销毁服务和适配器。
@@ -30,11 +28,14 @@ impl SyncService {
             source,
             received: Default::default(),
         });
+        self.shared
+            .sessions
+            .broadcast(&self.shared, || super::session::PeerCmd::PushPhrases);
         self.notify_changed();
     }
 }
 
-fn snapshot(shared: &Shared) -> Result<Vec<u8>, SyncError> {
+pub(in crate::service) fn snapshot(shared: &Shared) -> Result<Vec<u8>, SyncError> {
     let guard = lock(&shared.phrases);
     let Some(state) = guard.as_ref() else {
         return Ok(b"[]".to_vec());
@@ -89,25 +90,8 @@ fn exchange<S: Read + Write>(
     let receive = |channel: &mut SecureChannel<S>| -> Result<(), SyncError> {
         if want {
             let bytes = channel.receive_limited(MAX_BYTES)?;
-            if Sha256::digest(&bytes).as_slice() != &remote[1..] {
-                return Err(SyncError::Handshake);
-            }
-            let phrases: Vec<Phrase> =
-                serde_json::from_slice(&bytes).map_err(|_| SyncError::Handshake)?;
-            // 解除配对与入库串行，认证后被撤销的连接不能再写短语。
-            let book = lock(&shared.book);
-            if !book.contains(channel.remote()) {
-                return Err(SyncError::UnknownPeer);
-            }
-            let mut guard = lock(&shared.phrases);
-            let state = guard.as_mut().ok_or(SyncError::Handshake)?;
-            let count = SyncedPhrases::new(&state.directory).receive(&phrases)?;
-            state.received.insert(id.clone(), remote[1..].to_vec());
-            drop(guard);
-            drop(book);
-            if count > 0 {
-                shared.emit(SyncEvent::PhrasesReceived { count });
-            }
+            let remote_key = *channel.remote();
+            apply_remote_phrases(shared, &remote_key, &remote[1..], &bytes)?;
             channel.send(&[1])?;
         }
         Ok(())
@@ -118,6 +102,50 @@ fn exchange<S: Read + Write>(
     } else {
         receive(channel)?;
         send(channel)?;
+    }
+    Ok(())
+}
+
+pub(in crate::service) fn digest_of(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+pub(in crate::service) fn wants_digest(
+    shared: &Shared,
+    peer_id: &str,
+    remote_digest: &[u8],
+) -> bool {
+    lock(&shared.phrases).as_ref().is_some_and(|s| {
+        s.received
+            .get(peer_id)
+            .is_none_or(|old| old.as_slice() != remote_digest)
+    })
+}
+
+pub(in crate::service) fn apply_remote_phrases(
+    shared: &Shared,
+    remote_key: &[u8; 32],
+    remote_digest: &[u8],
+    bytes: &[u8],
+) -> Result<(), SyncError> {
+    if Sha256::digest(bytes).as_slice() != remote_digest {
+        return Err(SyncError::Handshake);
+    }
+    let phrases: Vec<Phrase> = serde_json::from_slice(bytes).map_err(|_| SyncError::Handshake)?;
+    // 解除配对与入库串行，认证后被撤销的连接不能再写短语。
+    let book = lock(&shared.book);
+    if !book.contains(remote_key) {
+        return Err(SyncError::UnknownPeer);
+    }
+    let id = device_id_of(remote_key);
+    let mut guard = lock(&shared.phrases);
+    let state = guard.as_mut().ok_or(SyncError::Handshake)?;
+    let count = SyncedPhrases::new(&state.directory).receive(&phrases)?;
+    state.received.insert(id, remote_digest.to_vec());
+    drop(guard);
+    drop(book);
+    if count > 0 {
+        shared.emit(SyncEvent::PhrasesReceived { count });
     }
     Ok(())
 }
@@ -142,7 +170,11 @@ pub(in crate::service) fn sync_peer(shared: &Shared, peer: &Peer) {
         .or_else(|| peer.last_address.as_deref()?.parse().ok());
     let attempt = || -> Result<(), SyncError> {
         let address = address.ok_or(SyncError::Handshake)?;
-        let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+        if super::local_ip::is_self_endpoint(address, shared.port) {
+            return Err(SyncError::Handshake);
+        }
+        let stream = TcpStream::connect_timeout(&address, super::LAN_CONNECT_TIMEOUT)?;
+        let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         initiate(stream, shared, peer)

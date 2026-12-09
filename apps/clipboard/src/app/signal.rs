@@ -44,6 +44,8 @@ impl ClipboardApp {
                     let _ = s.set_files_enabled(settings.file_enabled);
                 }
                 self.neon_on = settings.sync_neon;
+                #[cfg(windows)]
+                crate::system::windows::private::set_compat_paste(settings.private_compat_paste);
                 self.settings = settings.clone();
                 if sync_changed {
                     self.private_deliveries.clear();

@@ -287,4 +287,25 @@ internal object Native {
 
     /** 启动时清理：旧版本模型、超过 7 天没续上的半截下载。 */
     external fun voiceModelCleanup(root: String)
+
+    /** 非组句态按了退格：用于捕捉语音上屏后的删改纠错。 */
+    external fun noteBackspace(handle: Long)
+
+    /** 热重载语音专属词库与自动学习表。 */
+    external fun reloadVoiceLexicon(handle: Long)
+
+    /** 读取语音专属词库原文（不存在会先写入模板）。 */
+    external fun voiceLexiconRead(userDir: String): String?
+
+    /** 保存语音专属词库原文。 */
+    external fun voiceLexiconSave(userDir: String, content: String): Boolean
+
+    /** 语音词库与自学习汇总 JSON：{hotwords, replacements, learned}。 */
+    external fun voiceLexiconSummary(userDir: String): String?
+
+    external fun voiceLearnedDelete(userDir: String, wrong: String, right: String): Boolean
+
+    external fun voiceLearnedPromote(userDir: String, wrong: String, right: String): Boolean
+
+    external fun voiceLearnedClear(userDir: String): Boolean
 }

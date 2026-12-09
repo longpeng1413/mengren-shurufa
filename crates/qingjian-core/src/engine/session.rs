@@ -57,6 +57,9 @@ pub struct EngineSession {
 
     /// 本会话连续上屏的学习链。
     chain: CommitChain,
+
+    /// 本会话最近一次语音上屏的删改追踪。
+    voice_trace: Option<crate::voice_calib::VoiceCommitTrace>,
 }
 
 impl Engine {
@@ -92,6 +95,7 @@ impl Engine {
         self.history.fresh_like(&session.history);
         std::mem::swap(&mut self.examples, &mut session.examples);
         std::mem::swap(&mut self.chain, &mut session.chain);
+        std::mem::swap(&mut self.voice_trace, &mut session.voice_trace);
         self.forget_span_cache();
         *self.correction_cache.borrow_mut() = None;
         *self.last_query.borrow_mut() = None;
@@ -116,6 +120,7 @@ impl EngineSession {
         self.history.clear();
         self.examples.clear();
         self.chain = CommitChain::default();
+        self.voice_trace = None;
     }
 }
 
@@ -139,6 +144,7 @@ impl Engine {
         self.history.clear();
         self.examples.clear();
         self.chain = CommitChain::default();
+        self.voice_trace = None;
         self.rescoring_before = None;
         *self.neural_cache.borrow_mut() = super::rescoring::NeuralCache::default();
         *self.correction_cache.borrow_mut() = None;

@@ -1,0 +1,353 @@
+//! 语音专属词库（`voice-lexicon.txt`）与无感自学习纠错表（`voice-learned.tsv`）的持久化。
+
+#[cfg(test)]
+mod tests;
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use qingjian_core::storage::{read_text_lossy, write_atomic_str};
+use qingjian_core::{VoiceLearner, VoiceLexicon};
+
+use crate::error::LearningError;
+
+/// 用户语音专属词库文件名（放在用户数据目录根目录）。
+pub const VOICE_LEXICON_FILE: &str = "voice-lexicon.txt";
+
+/// 语音改错自学习表文件名（放在用户数据目录根目录）。
+pub const VOICE_LEARNED_FILE: &str = "voice-learned.tsv";
+
+/// 同一个改错记录达到多少次后自动生效。
+pub const VOICE_LEARNED_THRESHOLD: u32 = 2;
+
+/// 最多保留多少条自学习纠错记录。
+pub const MAX_VOICE_LEARNED_ENTRIES: usize = 2000;
+
+/// 首次创建 `voice-lexicon.txt` 时写入的说明模板（全部以 `#` 注释，不影响解析）。
+pub const VOICE_LEXICON_TEMPLATE: &str = "\
+# 猛人输入法 · 语音识别专属词库
+# 修改保存后自动生效（支持本机离线与云端语音识别）
+#
+# 用法 1：直接写正确词（每行一个，自动按同音/近音校准）
+# 例如：
+# 猛人输入法
+# 青简
+#
+# 用法 2：写固定纠错规则（错词 => 正词，适合中英混杂或读音差较多的词）
+# 例如：
+# 猛仁 => 猛人
+# 扣得 => Claude
+";
+
+/// 首次创建 `voice-learned.tsv` 时写入的表头。
+pub const VOICE_LEARNED_HEADER: &str =
+    "# 猛人输入法自动学习的语音纠错：错词\\t正词\\t次数\\t最近使用日";
+
+/// 一条自学习纠错记录（供设置界面展示与管理）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoiceLearnedEntry {
+    pub wrong: String,
+    pub right: String,
+    pub count: u32,
+    pub last_used_day: u64,
+    pub active: bool,
+}
+
+pub fn voice_lexicon_path(user_dir: &Path) -> PathBuf {
+    user_dir.join(VOICE_LEXICON_FILE)
+}
+
+pub fn voice_learned_path(user_dir: &Path) -> PathBuf {
+    user_dir.join(VOICE_LEARNED_FILE)
+}
+
+/// 确保 `voice-lexicon.txt` 存在（不存在则原子写入说明模板），返回文件路径。
+pub fn ensure_voice_lexicon_file(user_dir: &Path) -> Result<PathBuf, LearningError> {
+    let path = voice_lexicon_path(user_dir);
+    if !path.exists() {
+        write_atomic_str(&path, VOICE_LEXICON_TEMPLATE)?;
+    }
+    Ok(path)
+}
+
+/// 确保 `voice-learned.tsv` 存在（不存在则写入表头），返回文件路径。
+pub fn ensure_voice_learned_file(user_dir: &Path) -> Result<PathBuf, LearningError> {
+    let path = voice_learned_path(user_dir);
+    if !path.exists() {
+        let mut content = String::from(VOICE_LEARNED_HEADER);
+        content.push('\n');
+        write_atomic_str(&path, &content)?;
+    }
+    Ok(path)
+}
+
+/// 读取 `voice-lexicon.txt` 原文（不存在时返回空串）。
+pub fn read_voice_lexicon_text(user_dir: &Path) -> Result<String, LearningError> {
+    Ok(read_text_lossy(&voice_lexicon_path(user_dir))?.unwrap_or_default())
+}
+
+/// 原子写入 `voice-lexicon.txt` 原文。
+pub fn write_voice_lexicon_text(user_dir: &Path, text: &str) -> Result<(), LearningError> {
+    write_atomic_str(&voice_lexicon_path(user_dir), text)?;
+    Ok(())
+}
+
+/// 读取并解析语音专属词库；文件不存在或读取失败时返回空词库并记警告。
+pub fn load_voice_lexicon(user_dir: &Path) -> VoiceLexicon {
+    let path = voice_lexicon_path(user_dir);
+    match read_text_lossy(&path) {
+        Ok(Some(text)) => VoiceLexicon::parse(&text),
+        Ok(None) => VoiceLexicon::default(),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "语音专属词库读取失败");
+            VoiceLexicon::default()
+        }
+    }
+}
+
+/// 返回 `(热词数, 显式替换规则数)`。
+pub fn voice_lexicon_counts(user_dir: &Path) -> (usize, usize) {
+    let lex = load_voice_lexicon(user_dir);
+    (lex.hotwords.len(), lex.replacements.len())
+}
+
+/// 合并统计自定义短语（含跨设备同步短语）与本地 `voice-lexicon.txt` 中的 `(热词数, 规则数)`。
+pub fn count_voice_phrases(
+    phrases: &[qingjian_core::CustomPhrase],
+    user_dir: Option<&Path>,
+) -> (usize, usize) {
+    let mut lex = user_dir.map(load_voice_lexicon).unwrap_or_default();
+    for phrase in phrases {
+        if phrase.enabled {
+            lex.extend_from_phrase_text(&phrase.text);
+        }
+    }
+    (lex.hotwords.len(), lex.replacements.len())
+}
+
+/// 语音改错自学习存储（实现 `qingjian_core::VoiceLearner`）。
+#[derive(Debug, Default)]
+pub struct VoiceCorrectionStore {
+    entries: Vec<VoiceLearnedEntry>,
+    path: Option<PathBuf>,
+    dirty: bool,
+}
+
+impl VoiceCorrectionStore {
+    /// 从用户目录加载 `voice-learned.tsv`；不存在则为空表，IO 失败退回只在内存里记录。
+    pub fn open(user_dir: &Path) -> Self {
+        let path = voice_learned_path(user_dir);
+        match read_text_lossy(&path) {
+            Ok(None) => Self {
+                entries: Vec::new(),
+                path: Some(path),
+                dirty: false,
+            },
+            Ok(Some(source)) => {
+                let entries = parse_learned(&source);
+                Self {
+                    entries,
+                    path: Some(path),
+                    dirty: false,
+                }
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "语音自学习文件读不了，本次只在内存里记");
+                Self::default()
+            }
+        }
+    }
+
+    pub fn entries(&self) -> &[VoiceLearnedEntry] {
+        &self.entries
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.entries.iter().filter(|e| e.active).count()
+    }
+
+    /// 删除指定条目并落盘。
+    pub fn remove(&mut self, wrong: &str, right: &str) -> Result<bool, LearningError> {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| !(e.wrong == wrong && e.right == right));
+        let changed = self.entries.len() != before;
+        if changed {
+            self.dirty = true;
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    /// 清空全部自动学习记录并落盘。
+    pub fn clear(&mut self) -> Result<(), LearningError> {
+        self.entries.clear();
+        self.dirty = true;
+        self.save()
+    }
+
+    /// 把一条已学习的规则提升到永久语音词库 `voice-lexicon.txt`，并从学习表移除。
+    pub fn promote_to_lexicon(
+        &mut self,
+        user_dir: &Path,
+        wrong: &str,
+        right: &str,
+    ) -> Result<(), LearningError> {
+        let wrong = wrong.trim();
+        let right = right.trim();
+        if wrong.is_empty() || right.is_empty() || wrong == right {
+            return Ok(());
+        }
+        let mut text = read_voice_lexicon_text(user_dir)?;
+        if text.is_empty() {
+            text = VOICE_LEXICON_TEMPLATE.to_owned();
+        }
+        let lex = VoiceLexicon::parse(&text);
+        let already = lex
+            .replacements
+            .iter()
+            .any(|(w, r)| w == wrong && r == right);
+        if !already {
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(&format!("{wrong} => {right}\n"));
+            write_voice_lexicon_text(user_dir, &text)?;
+        }
+        let _ = self.remove(wrong, right)?;
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<(), LearningError> {
+        let Some(path) = &self.path else {
+            self.dirty = false;
+            return Ok(());
+        };
+        let mut content = String::from(VOICE_LEARNED_HEADER);
+        content.push('\n');
+        for entry in &self.entries {
+            content.push_str(&format!(
+                "{}\t{}\t{}\t{}\n",
+                entry.wrong, entry.right, entry.count, entry.last_used_day
+            ));
+        }
+        write_atomic_str(path, &content)?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+impl VoiceLearner for VoiceCorrectionStore {
+    fn record_correction(&mut self, wrong: &str, right: &str) -> u32 {
+        let wrong = wrong.trim();
+        let right = right.trim();
+        if wrong.is_empty() || right.is_empty() || wrong == right {
+            return 0;
+        }
+        let today = current_unix_day();
+        let count = if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.wrong == wrong && e.right == right)
+        {
+            entry.count = entry.count.saturating_add(1);
+            entry.last_used_day = today;
+            entry.active = entry.count >= VOICE_LEARNED_THRESHOLD;
+            entry.count
+        } else {
+            if self.entries.len() >= MAX_VOICE_LEARNED_ENTRIES
+                && let Some((idx, _)) = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, e)| (e.count, e.last_used_day))
+            {
+                self.entries.remove(idx);
+            }
+            self.entries.push(VoiceLearnedEntry {
+                wrong: wrong.to_owned(),
+                right: right.to_owned(),
+                count: 1,
+                last_used_day: today,
+                active: VOICE_LEARNED_THRESHOLD <= 1,
+            });
+            1
+        };
+        self.entries.sort_by(|a, b| {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| b.last_used_day.cmp(&a.last_used_day))
+                .then_with(|| a.wrong.cmp(&b.wrong))
+        });
+        self.dirty = true;
+        if let Err(error) = self.save() {
+            tracing::warn!(%error, "语音自学习记录保存失败");
+        }
+        count
+    }
+
+    fn active_rules(&self) -> Vec<(String, String)> {
+        self.entries
+            .iter()
+            .filter(|e| e.active)
+            .map(|e| (e.wrong.clone(), e.right.clone()))
+            .collect()
+    }
+
+    fn flush(&mut self) {
+        if self.dirty
+            && let Err(error) = self.save()
+        {
+            tracing::warn!(%error, "语音自学习记录落盘失败");
+        }
+    }
+}
+
+fn parse_learned(source: &str) -> Vec<VoiceLearnedEntry> {
+    let today = current_unix_day();
+    let mut entries = Vec::new();
+    for raw in source.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let (Some(wrong), Some(right), Some(count_str)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let wrong = wrong.trim();
+        let right = right.trim();
+        let Ok(count) = count_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if wrong.is_empty() || right.is_empty() || wrong == right || count == 0 {
+            continue;
+        }
+        let last_used_day = fields
+            .next()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(today);
+        entries.push(VoiceLearnedEntry {
+            wrong: wrong.to_owned(),
+            right: right.to_owned(),
+            count,
+            last_used_day,
+            active: count >= VOICE_LEARNED_THRESHOLD,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| b.last_used_day.cmp(&a.last_used_day))
+            .then_with(|| a.wrong.cmp(&b.wrong))
+    });
+    entries
+}
+
+fn current_unix_day() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() / 86_400)
+}

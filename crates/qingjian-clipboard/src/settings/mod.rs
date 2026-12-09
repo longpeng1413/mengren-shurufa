@@ -36,6 +36,8 @@ pub struct ClipSettings {
 
     pub private_auto_fill: bool,
 
+    pub private_compat_paste: bool,
+
     pub private_send_mode: String,
 
     pub private_send_hotkey: Hotkey,
@@ -94,6 +96,7 @@ impl Default for ClipSettings {
             file_enabled: false,
             private_receive: true,
             private_auto_fill: false,
+            private_compat_paste: false,
             private_send_mode: "auto".into(),
             private_send_hotkey: Hotkey {
                 shift: true,
@@ -209,6 +212,12 @@ impl ClipSettings {
                 .as_ref()
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(defaults.private_auto_fill),
+            private_compat_paste: file
+                .clipboard
+                .private_compat_paste
+                .as_ref()
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(defaults.private_compat_paste),
             private_send_hotkey: text_of(&file.shortcut.private_send)
                 .and_then(|key| Hotkey::parse(&key))
                 .unwrap_or(defaults.private_send_hotkey),

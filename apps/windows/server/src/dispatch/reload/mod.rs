@@ -160,6 +160,16 @@ impl Router {
                 ]
             })
             .unwrap_or_default();
+        let voice_lexicon_mtimes = dirs
+            .user_root
+            .as_deref()
+            .map(|dir| {
+                [
+                    mtime(&qingjian_learning::voice_lexicon_path(dir)),
+                    mtime(&qingjian_learning::voice_learned_path(dir)),
+                ]
+            })
+            .unwrap_or_default();
         let updates = dirs.user_root.as_deref().map(|dir| {
             qingjian_update::Checker::new(dir.join(UPDATE_STATE_FILE), env!("CARGO_PKG_VERSION"))
         });
@@ -172,6 +182,7 @@ impl Router {
             code_word_files,
             last_mtime,
             phrase_mtimes,
+            voice_lexicon_mtimes,
             applied_predict: config.predict.clone(),
             applied_dictionaries: config.dictionaries.clone(),
             applied_aux_code: config.aux_code.clone(),
@@ -209,6 +220,24 @@ impl Router {
             if stamp != self.config.themes_stamp {
                 self.config.themes_stamp = stamp;
                 self.candidates.configure(self.config.render_settings());
+            }
+        }
+        let Some(reload) = &mut self.reload else {
+            return;
+        };
+        if let Some(dir) = reload.dirs.user_root.as_deref() {
+            let voice_files = [
+                mtime(&qingjian_learning::voice_lexicon_path(dir)),
+                mtime(&qingjian_learning::voice_learned_path(dir)),
+            ];
+            if voice_files != reload.voice_lexicon_mtimes {
+                reload.voice_lexicon_mtimes = voice_files;
+                self.engine
+                    .set_voice_lexicon(qingjian_learning::load_voice_lexicon(dir));
+                self.engine.set_voice_learner(Box::new(
+                    qingjian_learning::VoiceCorrectionStore::open(dir),
+                ));
+                tracing::info!("语音专属词库与自学习表已热加载");
             }
         }
         let Some(reload) = &mut self.reload else {
@@ -316,6 +345,12 @@ impl Router {
             .set_hold_selections(config.general.hold_selections);
         self.engine
             .set_context_memory(config.model.context_memory_seconds);
+        self.engine
+            .set_voice_calibration(qingjian_core::VoiceCalibrationConfig {
+                enabled: config.voice.calibration_enabled,
+                use_user_words: config.voice.use_user_words,
+                auto_learn: config.voice.auto_learn,
+            });
         let previous = self.config.render_settings();
         let next = RouterConfig::from(config);
         self.reload_mode(&next);

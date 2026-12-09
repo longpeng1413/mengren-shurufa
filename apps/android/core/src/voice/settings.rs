@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use qingjian_core::{NoTranscriber, Transcriber};
+use qingjian_core::{NoTranscriber, Transcriber, VoiceCalibrationConfig};
 use qingjian_voice::{VolcengineConfig, VolcengineTranscriber};
 use qingjian_voice_offline::{OfflineConfig, OfflineTranscriber, SpeechModel};
 use serde::Deserialize;
@@ -27,6 +27,19 @@ pub struct VoiceSettings {
     /// App 的原生库目录；离线引擎按名字找不到时按这个目录找。
     #[serde(default)]
     pub library_dir: String,
+
+    #[serde(default = "default_true")]
+    pub calibration_enabled: bool,
+
+    #[serde(default = "default_true")]
+    pub use_user_words: bool,
+
+    #[serde(default = "default_true")]
+    pub auto_learn: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl VoiceSettings {
@@ -53,6 +66,15 @@ impl VoiceSettings {
             SpeechModel::new(&self.model_root),
             library,
         ))
+    }
+
+    /// 导出核心校准开关。
+    pub fn calibration_config(&self) -> VoiceCalibrationConfig {
+        VoiceCalibrationConfig {
+            enabled: self.calibration_enabled,
+            use_user_words: self.use_user_words,
+            auto_learn: self.auto_learn,
+        }
     }
 
     /// 这份配置对应的识别方；没选服务是 `NoTranscriber`（没填密钥、没下模型的 `available()` 为假，入口照样提示还不能用）。

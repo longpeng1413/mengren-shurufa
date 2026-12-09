@@ -154,3 +154,169 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceTest<'loca
         .map(JString::into_raw)
         .unwrap_or(std::ptr::null_mut())
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_noteBackspace<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = with_session(handle, |session| session.note_backspace());
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_reloadVoiceLexicon<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+) {
+    let _ = with_session(handle, |session| session.reload_voice_lexicon());
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceLexiconRead<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    user_dir: JString<'local>,
+) -> jstring {
+    let Ok(dir) = env.get_string(&user_dir).map(String::from) else {
+        return std::ptr::null_mut();
+    };
+    let book = qingjian_learning::PhraseBook::open(std::path::Path::new(&dir));
+    let mut text = book.voice_group_text();
+    if text.is_empty() {
+        text = "\
+# 语音词库已与「自定义短语」融合，支持与电脑端同步
+# 每行写一个正确词（同音校准），或「错词 => 正词」固定替换：
+"
+        .to_owned();
+    }
+    env.new_string(text)
+        .map(JString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceLexiconSave<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    user_dir: JString<'local>,
+    content: JString<'local>,
+) -> jboolean {
+    let Ok(dir) = env.get_string(&user_dir).map(String::from) else {
+        return JNI_FALSE;
+    };
+    let Ok(text) = env.get_string(&content).map(String::from) else {
+        return JNI_FALSE;
+    };
+    let mut book = qingjian_learning::PhraseBook::open(std::path::Path::new(&dir));
+    if book.replace_voice_group(&text).is_ok() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceLexiconSummary<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    user_dir: JString<'local>,
+) -> jstring {
+    let Ok(dir) = env.get_string(&user_dir).map(String::from) else {
+        return std::ptr::null_mut();
+    };
+    let dir = std::path::Path::new(&dir);
+    let book = qingjian_learning::PhraseBook::open(dir);
+    let (hotwords, replacements) =
+        qingjian_learning::count_voice_phrases(&book.custom_phrases(), Some(dir));
+    let store = qingjian_learning::VoiceCorrectionStore::open(dir);
+    let learned: Vec<serde_json::Value> = store
+        .entries()
+        .iter()
+        .map(|entry| {
+            serde_json::json!({
+                "wrong": entry.wrong,
+                "right": entry.right,
+                "count": entry.count,
+                "active": entry.active,
+            })
+        })
+        .collect();
+    let json = serde_json::json!({
+        "hotwords": hotwords,
+        "replacements": replacements,
+        "learned": learned,
+    })
+    .to_string();
+    env.new_string(json)
+        .map(JString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceLearnedDelete<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    user_dir: JString<'local>,
+    wrong: JString<'local>,
+    right: JString<'local>,
+) -> jboolean {
+    let (Ok(dir), Ok(wrong), Ok(right)) = (
+        env.get_string(&user_dir).map(String::from),
+        env.get_string(&wrong).map(String::from),
+        env.get_string(&right).map(String::from),
+    ) else {
+        return JNI_FALSE;
+    };
+    let mut store = qingjian_learning::VoiceCorrectionStore::open(std::path::Path::new(&dir));
+    if store.remove(&wrong, &right).unwrap_or(false) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceLearnedPromote<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    user_dir: JString<'local>,
+    wrong: JString<'local>,
+    right: JString<'local>,
+) -> jboolean {
+    let (Ok(dir), Ok(wrong), Ok(right)) = (
+        env.get_string(&user_dir).map(String::from),
+        env.get_string(&wrong).map(String::from),
+        env.get_string(&right).map(String::from),
+    ) else {
+        return JNI_FALSE;
+    };
+    let dir_path = std::path::Path::new(&dir);
+    let mut book = qingjian_learning::PhraseBook::open(dir_path);
+    let rule = format!("{wrong} => {right}");
+    if book.add_voice_rule(&rule).is_ok() {
+        let mut store = qingjian_learning::VoiceCorrectionStore::open(dir_path);
+        let _ = store.remove(&wrong, &right);
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceLearnedClear<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    user_dir: JString<'local>,
+) -> jboolean {
+    let Ok(dir) = env.get_string(&user_dir).map(String::from) else {
+        return JNI_FALSE;
+    };
+    let mut store = qingjian_learning::VoiceCorrectionStore::open(std::path::Path::new(&dir));
+    if store.clear().is_ok() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}

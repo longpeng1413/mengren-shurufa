@@ -154,7 +154,7 @@ fn weight_error() -> String {
 pub fn validate_phrases(phrases: &[CustomPhrase]) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     for phrase in phrases {
-        if !valid_code(&phrase.code) {
+        if !phrase.code.is_empty() && !valid_code(&phrase.code) {
             return Err(tr_args("phrases.code", &[("max", &MAX_CODE_LEN)]));
         }
         if !WEIGHTS.contains(&phrase.weight) {

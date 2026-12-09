@@ -397,6 +397,21 @@ pub struct Engine {
 
     /// 繁体输出：候选出 Core 时换成繁体、上屏时换回简体，缺省不转（见 [`crate::traditional`]）。
     traditional: Traditional,
+
+    /// 语音校准配置（默认全开）。
+    voice_calib_config: crate::voice_calib::VoiceCalibrationConfig,
+
+    /// 语音专属词库（热词 + 显式替换）。
+    voice_lexicon: crate::voice_calib::VoiceLexicon,
+
+    /// 语音改错自学习持久化方。
+    voice_learner: Box<dyn crate::voice_calib::VoiceLearner>,
+
+    /// 懒加载的单字拼音反查索引（用于语音同音校准与改错自学习）。
+    char_pinyin: std::cell::RefCell<Option<crate::voice_calib::CharPinyinMap>>,
+
+    /// 最近一次语音上屏追踪：捕捉用户删掉句尾并改打同音词。
+    voice_trace: Option<crate::voice_calib::VoiceCommitTrace>,
 }
 
 /// 英文补全最多几条（`compa` → company / compare / …）。
@@ -609,6 +624,11 @@ impl Engine {
             aux_keep_empty: true,
             aux_codes: Vec::new(),
             traditional: Traditional::default(),
+            voice_calib_config: crate::voice_calib::VoiceCalibrationConfig::default(),
+            voice_lexicon: crate::voice_calib::VoiceLexicon::default(),
+            voice_learner: Box::new(crate::voice_calib::NoVoiceLearner),
+            char_pinyin: std::cell::RefCell::new(None),
+            voice_trace: None,
         }
     }
 }

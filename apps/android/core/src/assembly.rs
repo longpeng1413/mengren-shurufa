@@ -8,7 +8,10 @@ use std::time::Instant;
 
 use qingjian_core::{EmojiTable, Engine, Language, Translator};
 use qingjian_dictionary::{Dictionary, WordList};
-use qingjian_learning::{FrequencyLearner, PhraseBook, UsageStats, VocabularyBook};
+use qingjian_learning::{
+    FrequencyLearner, PhraseBook, UsageStats, VocabularyBook, VoiceCorrectionStore,
+    load_voice_lexicon,
+};
 use qingjian_lm::BigramModel;
 use qingjian_translate::{Glossary, LayeredTranslator, PersonalGlossary};
 
@@ -26,10 +29,12 @@ pub fn assemble(data_dir: &Path, user_dir: &Path) -> Result<Engine, AndroidError
     );
     let mut engine = Engine::new(dictionary)
         .with_learner(Box::new(learner))
+        .with_voice_learner(Box::new(VoiceCorrectionStore::open(user_dir)))
         .with_usage_meter(Box::new(UsageStats::open(user_dir)))
         .with_vocabulary_tracker(Box::new(VocabularyBook::open(
             user_dir.join("user-vocab.tsv"),
         )));
+    engine.set_voice_lexicon(load_voice_lexicon(user_dir));
     // 学习语言的释义表不在这里装：壳接着交设置（`Session::set_options`），按那里的学习语言装
     let english_glossary = data_dir.join("glossary-zh.qj");
     if english_glossary.is_file() {

@@ -288,6 +288,7 @@ fn clipboard_process_reads_the_same_keys() {
             file_enabled: true,
             private_receive: true,
             private_auto_fill: false,
+            private_compat_paste: false,
             private_send_mode: "auto".into(),
             private_send_hotkey: Hotkey {
                 shift: true,

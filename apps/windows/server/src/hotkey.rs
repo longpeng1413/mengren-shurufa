@@ -71,9 +71,7 @@ fn combo(value: Option<KeyCombo>) -> Option<Combo> {
 impl State {
     fn configure(&mut self, voice: &VoiceConfig, translator: TranslatorKeys) {
         self.pending = None;
-        if self.held_voice.take().is_some() {
-            let _ = self.work.send(Work::VoiceCancel);
-        }
+        self.cancel_hold();
         self.voice = voice.trigger();
         self.hold = Duration::from_millis(voice.hold_ms);
         self.speak = combo(voice.shortcut);
@@ -116,6 +114,11 @@ impl State {
                 if !tap_key {
                     self.last_tap = None;
                 }
+                // 说话用的键已经按住（右 Alt / Win）时又按了别的修饰键（如 Win 后接 Shift 准备截图）：
+                // 这是组合键，不是说话；已经开录的也收掉，免得把键盘噪声识别成「Okay.」上屏。
+                if self.held_voice.is_some_and(|held| held != vk) {
+                    self.cancel_hold();
+                }
             }
             if !down && tap_key {
                 self.tap_released(vk, now);
@@ -152,6 +155,12 @@ impl State {
         self.pending = None;
         self.tap_press = None;
         self.last_tap = None;
+        // 按住说话期间敲了别的键（Ctrl+Alt+V 呼出剪贴板、Alt+Tab、随手打字）：不是说话。
+        // 只清 pending 不够——长按阈值很短时语音可能已经开录，那一段会把按键和底噪识别成
+        // 「Okay.」这类词写进输入框（2026-11-29 用 1Password 粘密码时实测）。
+        if self.held_voice.is_some_and(|held| held != vk) {
+            self.cancel_hold();
+        }
         let mods = (0..4).fold(0, |mask, i| {
             mask | (u32::from(self.modifiers & (3 << (2 * i)) != 0) << i)
         });
@@ -175,10 +184,14 @@ impl State {
         true
     }
     /// 按住触发键期间点了鼠标或滚了滚轮（右 Ctrl + 点击多选、Ctrl + 滚轮缩放）：不是说话。
+    /// 已经开录的也收掉，免得点完别的窗口后把这段静音识别结果写进去。
     fn mouse(&mut self) {
         self.pending = None;
         self.tap_press = None;
         self.last_tap = None;
+        if self.held_voice.is_some() {
+            self.cancel_hold();
+        }
     }
     /// 右 Ctrl / 右 Shift 松开：单独、快速、没触发语音的算一次轻点，同一个键两次轻点挨得够近就触发
     /// （右 Ctrl 开翻译窗口，右 Shift 原地翻译）。这两个键本身照常放行。
@@ -211,6 +224,14 @@ impl State {
         if self.held_voice == Some(vk) {
             self.held_voice = None;
             let _ = self.work.send(Work::VoiceKey { down: false });
+        }
+    }
+    /// 收掉已经开始的按住说话：这次按键是别的快捷键 / 普通打字，不是听写。
+    /// 只发取消、不补发抬键——物理松开触发键时 `held_voice` 已经空了，不会再多发一次结束。
+    fn cancel_hold(&mut self) {
+        if self.held_voice.take().is_some() {
+            tracing::info!("voice hold cancelled by another key or click");
+            let _ = self.work.send(Work::VoiceCancel);
         }
     }
     fn tick(&mut self, now: Instant) -> bool {
@@ -537,6 +558,53 @@ mod tests {
         assert!(s.key(27, false, false, now));
         assert!(matches!(rx.try_recv(), Ok(Work::VoiceCancel)));
         LISTENING.store(false, Ordering::Release);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn another_key_during_the_hold_cancels_the_recording() {
+        let (work, rx) = channel();
+        let mut s = State {
+            work,
+            voice: VoiceHotkey::RightAlt,
+            hold: Duration::from_millis(150),
+            speak: None,
+            translate: None,
+            modifiers: 0,
+            pending: None,
+            held_voice: None,
+            swallowed: vec![],
+            mask: false,
+            double_ctrl: false,
+            double_shift: false,
+            tap_press: None,
+            last_tap: None,
+        };
+        let now = Instant::now();
+        // 按住右 Alt 到阈值开录；随后按 V（Ctrl+Alt+V 呼出剪贴板）——这段不是听写
+        s.key(0xa5, true, false, now);
+        assert!(s.tick(now + s.hold));
+        assert!(matches!(rx.try_recv(), Ok(Work::VoiceKey { down: true })));
+        assert!(!s.key(0x56, true, false, now));
+        assert!(matches!(rx.try_recv(), Ok(Work::VoiceCancel)));
+        s.key(0xa5, false, false, now);
+        assert!(rx.try_recv().is_err(), "松开时不该再发一次结束");
+        // 开录后再按别的修饰键（右 Alt 后接 Shift）同样作废
+        s.key(0xa5, true, false, now);
+        assert!(s.tick(now + s.hold));
+        assert!(matches!(rx.try_recv(), Ok(Work::VoiceKey { down: true })));
+        assert!(!s.key(0xa0, true, false, now));
+        assert!(matches!(rx.try_recv(), Ok(Work::VoiceCancel)));
+        s.key(0xa0, false, false, now);
+        s.key(0xa5, false, false, now);
+        assert!(rx.try_recv().is_err());
+        // 开录后点鼠标（右 Alt 没松开）同样作废
+        s.key(0xa5, true, false, now);
+        assert!(s.tick(now + s.hold));
+        assert!(matches!(rx.try_recv(), Ok(Work::VoiceKey { down: true })));
+        s.mouse();
+        assert!(matches!(rx.try_recv(), Ok(Work::VoiceCancel)));
+        s.key(0xa5, false, false, now);
         assert!(rx.try_recv().is_err());
     }
 

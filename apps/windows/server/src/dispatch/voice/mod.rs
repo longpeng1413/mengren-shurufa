@@ -52,6 +52,28 @@ const SILENT_PEAK: f32 = 0.003;
 /// 2026-11-20 笔记本日志：英特尔智音数字麦克风被挡住时整段峰值只有 1 个最小刻度，模型猜出「ㄱ.」。
 const DEAD_PEAK: f32 = 0.0005;
 
+/// 整段原始峰值低于它（约 -34 dBFS）就按「没说话」处理，模型给的字一律不写。
+/// SenseVoice 对近乎无声的片段会猜出完整单词：2026-11-29 用 0.5 秒轻碰麦克风的录音实测为
+/// 「Yeah.」，同等底噪的 1.3 秒录音为「그.」；用户日志里粘密码时被追加的「Okay.」也是这类
+/// 0.3～1.3 秒、峰值 -44～-40 dBFS 的片段。之前只挡 -66 dBFS 的数字静音，挡不住这些。
+const SPEECH_PEAK: f32 = 0.02;
+
+/// 录音线程大约每 20 ms 报一次整段原始峰值（见 `audio::POLL_INTERVAL`）。
+const LEVEL_BLOCK: Duration = Duration::from_millis(20);
+
+/// 20 ms 电平块里峰值不低于整段峰值这个比例的算「有声音」：真人说话是连续几百毫秒，
+/// 敲一下键、碰一下麦克风只有一个脉冲（20～40 ms），后者不是听写。
+const VOICED_RATIO: f32 = 0.1;
+
+/// 「有声音」的时长至少要有这么多：低于它的整段都是按键 / 碰撞的脉冲。
+const MIN_VOICED: Duration = Duration::from_millis(120);
+
+/// 电平块少于这么久就不判「没说话」：松手过快的极短录音样本太少，不据此丢字。
+const MIN_SPEECH_CHECK: Duration = Duration::from_millis(300);
+
+/// 最多留多少块电平（10 分钟）；再长的会话早已不是普通听写，超出后不再增长。
+const MAX_LEVELS: usize = 30_000;
+
 /// 一次录音会话里，录音线程 -> Router 的东西。
 pub struct Capture {
     /// 单声道 16 位 PCM 块。
@@ -106,6 +128,9 @@ struct Active {
 
     /// 这段录音的原始峰值（0..1），判断是不是整段没声音。
     peak: f32,
+
+    /// 录音线程报的每 20 ms 原始峰值，用来数真正有声音的时长（按键脉冲与说话的区别）。
+    levels: Vec<f32>,
 
     /// 收到过电平：录音线程收到包就报，纯静音也报 0。测试里的假录音源没有电平通道。
     level_seen: bool,
@@ -315,6 +340,7 @@ impl Router {
             finished_at: None,
             started: Instant::now(),
             peak: 0.0,
+            levels: Vec::new(),
             level_seen: false,
             finish_sent: false,
         });
@@ -375,6 +401,31 @@ impl Router {
             .is_some_and(|a| a.session == session)
         {
             self.voice.cancel_active("取消");
+            self.reconcile_status();
+        }
+    }
+
+    /// 输入框刚变成密码框：正在录的、在等上屏的都作废。
+    /// 听写结果是冲着原来的输入框来的；焦点换到密码框后不能再落进去（用户粘密码时曾把
+    /// 一句误识别的「Okay.」跟到密码尾部）。
+    pub(super) fn voice_field_became_private(&mut self, session: SessionId) {
+        if self
+            .voice
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.session == session)
+        {
+            self.voice.pending = None;
+            tracing::info!(?session, "voice final dropped: field became private");
+        }
+        if self
+            .voice
+            .active
+            .as_ref()
+            .is_some_and(|active| active.session == session)
+        {
+            tracing::info!(?session, "voice cancelled: field became private");
+            self.voice.cancel_active("输入框变成私密");
             self.reconcile_status();
         }
     }
@@ -494,6 +545,9 @@ impl Router {
         if let Some(receiver) = &active.capture.level {
             while let Ok(value) = receiver.try_recv() {
                 level = value.clamp(0.0, 1.0);
+                if active.levels.len() < MAX_LEVELS {
+                    active.levels.push(level);
+                }
                 active.peak = active.peak.max(level);
                 active.level_seen = true;
             }
@@ -537,6 +591,16 @@ impl Router {
         let peak = active.peak;
         // 整段几乎是数字静音（隐私设置挡住、静音键、输入音量为 0）：模型给出的任何文字都是瞎猜
         let dead_silence = active.level_seen && peak < DEAD_PEAK;
+        // 有波形通道时再看「真的说过话没有」：峰值太低或只有一两个 20 ms 脉冲（按键、碰麦）
+        // 都算没说话，模型对这类片段会猜出「Okay.」「Yeah.」或假名这类完整的词。
+        // 峰值检查对任何长度都做：0.26 秒、峰值 −63 dBFS 的一段曾猜出「う。」写进 ChatGPT；
+        // 「有声音」的时长检查只在电平块够多时才做，免得松手过快的极短录音被误丢。
+        let (peak, voiced) = speech_level(&active.levels);
+        let observed = LEVEL_BLOCK * u32::try_from(active.levels.len()).unwrap_or(u32::MAX);
+        let checked = active.level_seen && observed >= MIN_SPEECH_CHECK;
+        let no_speech =
+            (active.level_seen && peak < SPEECH_PEAK) || (checked && voiced < MIN_VOICED);
+        let peak = if active.level_seen { peak } else { active.peak };
         let spoken = active
             .finished_at
             .unwrap_or_else(Instant::now)
@@ -545,8 +609,9 @@ impl Router {
         for event in events {
             match event {
                 TranscriptEvent::Partial(text) => {
+                    let preview = self.engine.preview_voice(&text);
                     if let Some(active) = self.voice.active.as_mut() {
-                        active.partial = text;
+                        active.partial = preview;
                     }
                 }
                 TranscriptEvent::Final(text) => {
@@ -555,14 +620,18 @@ impl Router {
                         provider = self.voice.provider,
                         chars = text.chars().count(),
                         peak = format!("{peak:.4}"),
+                        voiced_ms = voiced.as_millis() as u64,
                         seconds = format!("{:.2}", spoken.as_secs_f32()),
                         "voice final"
                     );
-                    if dead_silence || !meaningful(&text) {
+                    if dead_silence || no_speech || !meaningful(&text) {
                         if !text.is_empty() {
                             tracing::info!(
                                 chars = text.chars().count(),
                                 dead_silence,
+                                no_speech,
+                                peak = format!("{peak:.4}"),
+                                voiced_ms = voiced.as_millis() as u64,
                                 "voice final discarded as noise"
                             );
                         }
@@ -619,6 +688,21 @@ impl Router {
         }
         true
     }
+}
+
+/// 这一段的原始峰值，以及「有声音」的时长：20 ms 电平块里峰值不低于整段峰值
+/// [`VOICED_RATIO`] 的算有声音。敲一下键只有一个脉冲，连续说话有几百毫秒。
+fn speech_level(levels: &[f32]) -> (f32, Duration) {
+    let peak = levels.iter().copied().fold(0.0, f32::max);
+    if peak <= 0.0 {
+        return (0.0, Duration::ZERO);
+    }
+    let floor = peak * VOICED_RATIO;
+    let blocks = levels.iter().filter(|level| **level >= floor).count();
+    (
+        peak,
+        LEVEL_BLOCK * u32::try_from(blocks).unwrap_or(u32::MAX),
+    )
 }
 
 /// 识别结果里有没有真正的文字：汉字、假名、完整的韩文音节、字母或数字。

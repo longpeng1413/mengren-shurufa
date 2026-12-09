@@ -18,6 +18,7 @@ mod phrase_book;
 mod phrase_sync;
 mod usage_stats;
 mod vocabulary_book;
+mod voice_lexicon;
 
 pub use clipboard::{
     CLIPBOARD_FILE, CLIPBOARD_IMAGE_DIR, ClipboardEntry, ClipboardHistory, DEFAULT_CLIPBOARD_LIMIT,
@@ -28,7 +29,16 @@ pub use error::LearningError;
 pub use frequency_learner::FrequencyLearner;
 pub use input_log::InputLog;
 pub use panel_usage::{PANEL_USAGE_FILE, PanelUsage};
-pub use phrase_book::{DEFAULT_GROUP, MAX_CODE_CHARS, PHRASE_BOOK_FILE, Phrase, PhraseBook};
+pub use phrase_book::{
+    DEFAULT_GROUP, MAX_CODE_CHARS, PHRASE_BOOK_FILE, Phrase, PhraseBook, VOICE_CALIB_GROUP,
+};
 pub use phrase_sync::{SyncedPhrases, merged_custom_phrases};
 pub use usage_stats::{USAGE_FILE, UsageStats, figures};
 pub use vocabulary_book::{VocabularyBook, VocabularyEntry};
+pub use voice_lexicon::{
+    MAX_VOICE_LEARNED_ENTRIES, VOICE_LEARNED_FILE, VOICE_LEARNED_THRESHOLD, VOICE_LEXICON_FILE,
+    VOICE_LEXICON_TEMPLATE, VoiceCorrectionStore, VoiceLearnedEntry, count_voice_phrases,
+    ensure_voice_learned_file, ensure_voice_lexicon_file, load_voice_lexicon,
+    read_voice_lexicon_text, voice_learned_path, voice_lexicon_counts, voice_lexicon_path,
+    write_voice_lexicon_text,
+};

@@ -37,6 +37,7 @@ pub mod traditional;
 pub mod verification_code;
 pub mod vietnamese;
 pub mod voice;
+pub mod voice_calib;
 pub mod zhuyin;
 
 pub use custom_phrase::CustomPhrase;
@@ -80,3 +81,6 @@ pub use vietnamese::{
     TelexComposer, complete as complete_vietnamese, suggest as suggest_vietnamese,
 };
 pub use voice::{NoTranscriber, Transcriber, TranscriptEvent};
+pub use voice_calib::{
+    NoVoiceLearner, VoiceCalibrationConfig, VoiceLearnedRule, VoiceLearner, VoiceLexicon,
+};

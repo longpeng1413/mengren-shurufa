@@ -46,8 +46,9 @@ fn round(a: &Arc<Shared>, b: &Arc<Shared>) -> Result<(), SyncError> {
     let remote = b.clone();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.set_nodelay(true);
         stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .set_read_timeout(Some(std::time::Duration::from_secs(8)))
             .unwrap();
         assert_eq!(
             crate::channel::read_opening(&mut stream).unwrap(),
@@ -61,8 +62,9 @@ fn round(a: &Arc<Shared>, b: &Arc<Shared>) -> Result<(), SyncError> {
         result
     });
     let mut stream = TcpStream::connect(address).unwrap();
+    let _ = stream.set_nodelay(true);
     stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .set_read_timeout(Some(std::time::Duration::from_secs(8)))
         .unwrap();
     let peer = Peer {
         device_id: b.identity.device_id(),

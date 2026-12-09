@@ -1,13 +1,20 @@
 package app.qingjian.inputmethod.settings.page
 
+import android.app.AlertDialog
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
+import android.view.Gravity
 import android.view.View
+import android.widget.EditText
 import app.qingjian.inputmethod.R
+import app.qingjian.inputmethod.clipboard.sync.ClipboardSync
+import app.qingjian.inputmethod.core.Engine
 import app.qingjian.inputmethod.core.Native
 import app.qingjian.inputmethod.voice.VoiceConfig
 import app.qingjian.inputmethod.voice.VoiceModel
 import kotlin.concurrent.thread
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -68,7 +75,156 @@ class VoiceSettingsActivity : PageActivity() {
             }
             else -> R.string.voice_none_note
         }
-        return listOf(ui.group(null, rows, getString(note)))
+        return listOf(
+            ui.group(null, rows, getString(note)),
+            calibrationGroup(config),
+        )
+    }
+
+    private fun calibrationGroup(config: VoiceConfig): View {
+        val userDir = Engine.userDir(this).path
+        val summary = runCatching {
+            Native.voiceLexiconSummary(userDir)?.let(::JSONObject)
+        }.getOrNull()
+        val hotwords = summary?.optInt("hotwords", 0) ?: 0
+        val replacements = summary?.optInt("replacements", 0) ?: 0
+        val learnedArray = summary?.optJSONArray("learned") ?: JSONArray()
+        var activeCount = 0
+        for (i in 0 until learnedArray.length()) {
+            if (learnedArray.getJSONObject(i).optBoolean("active", false)) activeCount++
+        }
+
+        val rows = listOf(
+            ui.toggle(
+                R.string.voice_calib_enabled,
+                R.string.voice_calib_enabled_note,
+                config.calibrationEnabled,
+            ) { on ->
+                VoiceConfig.setBool(this, VoiceConfig.KEY_CALIBRATION_ENABLED, on)
+                Engine.setVoiceAll(this)
+                rebuild()
+            },
+            ui.toggle(
+                R.string.voice_calib_user_words,
+                R.string.voice_calib_user_words_note,
+                config.useUserWords,
+            ) { on ->
+                VoiceConfig.setBool(this, VoiceConfig.KEY_USE_USER_WORDS, on)
+                Engine.setVoiceAll(this)
+                rebuild()
+            },
+            ui.toggle(
+                R.string.voice_calib_auto_learn,
+                R.string.voice_calib_auto_learn_note,
+                config.autoLearn,
+            ) { on ->
+                VoiceConfig.setBool(this, VoiceConfig.KEY_AUTO_LEARN, on)
+                Engine.setVoiceAll(this)
+                rebuild()
+            },
+            ui.action(
+                R.string.voice_lexicon_edit,
+                getString(R.string.voice_lexicon_summary, hotwords, replacements),
+            ) {
+                openLexiconEditor(userDir)
+            },
+            ui.action(
+                R.string.voice_learned_manage,
+                getString(R.string.voice_learned_summary, learnedArray.length(), activeCount),
+            ) {
+                openLearnedDialog(userDir, learnedArray)
+            },
+        )
+        return ui.group(
+            getString(R.string.voice_calib_section),
+            rows,
+            getString(R.string.voice_calib_note),
+        )
+    }
+
+    private fun openLexiconEditor(userDir: String) {
+        val initial = Native.voiceLexiconRead(userDir).orEmpty()
+        val pad = (16 * resources.displayMetrics.density).toInt()
+        val input = EditText(this).apply {
+            setText(initial)
+            setSelection(text.length)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            isSingleLine = false
+            minLines = 8
+            maxLines = 14
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(pad, pad, pad, pad)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.voice_lexicon_edit)
+            .setView(input)
+            .setPositiveButton(android.R.string.ok) { _, _ ->
+                if (Native.voiceLexiconSave(userDir, input.text.toString())) {
+                    Engine.reloadPhrasesAll(this)
+                    Engine.reloadVoiceLexiconAll()
+                    ClipboardSync.changed()
+                    toast(getString(R.string.voice_saved))
+                    rebuild()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun openLearnedDialog(userDir: String, learnedArray: JSONArray) {
+        if (learnedArray.length() == 0) {
+            AlertDialog.Builder(this)
+                .setTitle(R.string.voice_learned_manage)
+                .setMessage(R.string.voice_learned_empty)
+                .setPositiveButton(android.R.string.ok, null)
+                .show()
+            return
+        }
+        val items = Array(learnedArray.length()) { i ->
+            val obj = learnedArray.getJSONObject(i)
+            val wrong = obj.getString("wrong")
+            val right = obj.getString("right")
+            val count = obj.getInt("count")
+            val active = obj.optBoolean("active", false)
+            val state = if (active) "已生效" else "学习中 $count/2"
+            "$wrong → $right（$state）"
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.voice_learned_manage)
+            .setItems(items) { _, index ->
+                val obj = learnedArray.getJSONObject(index)
+                val wrong = obj.getString("wrong")
+                val right = obj.getString("right")
+                AlertDialog.Builder(this)
+                    .setTitle("$wrong → $right")
+                    .setItems(
+                        arrayOf(
+                            getString(R.string.voice_learned_promote),
+                            getString(R.string.voice_learned_delete),
+                        ),
+                    ) { _, action ->
+                        val ok = if (action == 0) {
+                            Native.voiceLearnedPromote(userDir, wrong, right)
+                        } else {
+                            Native.voiceLearnedDelete(userDir, wrong, right)
+                        }
+                        if (ok) {
+                            Engine.reloadPhrasesAll(this)
+                            Engine.reloadVoiceLexiconAll()
+                            ClipboardSync.changed()
+                            rebuild()
+                        }
+                    }
+                    .show()
+            }
+            .setNeutralButton(R.string.voice_learned_clear) { _, _ ->
+                if (Native.voiceLearnedClear(userDir)) {
+                    Engine.reloadVoiceLexiconAll()
+                    rebuild()
+                }
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun volcengineRows(config: VoiceConfig): List<View> {

@@ -6,7 +6,7 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
 pub(super) struct Focus {
     automation: IUIAutomation,
@@ -54,13 +54,22 @@ impl Focus {
         if unsafe { GetForegroundWindow() } != self.window {
             return false;
         }
+        let browser = is_browser_window(self.window);
+        // 手动触发时，浏览器内部 DOM 局部刷新极易导致 UIA 节点句柄变动，只要窗口没切走就允许注入
+        if !self.password && browser {
+            return true;
+        }
         let Ok(focused) = (unsafe { self.automation.GetFocusedElement() }) else {
             return false;
         };
-        if self.password
-            && !unsafe { focused.CurrentIsPassword() }.is_ok_and(|value| value.as_bool())
-        {
-            return false;
+        if self.password {
+            let is_pw = unsafe { focused.CurrentIsPassword() }.is_ok_and(|value| value.as_bool());
+            if !is_pw {
+                return false;
+            }
+            if browser && unsafe { focused.CurrentIsEnabled() }.is_ok_and(|value| value.as_bool()) {
+                return true;
+            }
         }
         unsafe { self.automation.CompareElements(&self.element, &focused) }
             .is_ok_and(|value| value.as_bool())
@@ -69,4 +78,16 @@ impl Focus {
     pub fn password(&self) -> bool {
         self.password
     }
+}
+
+pub(super) fn is_browser_window(window: HWND) -> bool {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(window, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    class.contains("Chrome_WidgetWin")
+        || class.contains("MozillaWindowClass")
+        || class.contains("ApplicationFrameWindow")
 }

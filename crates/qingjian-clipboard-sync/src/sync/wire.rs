@@ -16,7 +16,7 @@ struct Header {
     extension: String,
 }
 
-pub(super) fn encode_record(record: &Record) -> Result<Vec<u8>, SyncError> {
+pub(crate) fn encode_record(record: &Record) -> Result<Vec<u8>, SyncError> {
     let header = serde_json::to_vec(&Header {
         stamp: record.stamp.clone(),
         kind: record.kind,
@@ -32,7 +32,7 @@ pub(super) fn encode_record(record: &Record) -> Result<Vec<u8>, SyncError> {
     Ok(message)
 }
 
-pub(super) fn decode_record(mut message: Vec<u8>) -> Result<Record, SyncError> {
+pub(crate) fn decode_record(mut message: Vec<u8>) -> Result<Record, SyncError> {
     let truncated = || SyncError::Protocol("truncated record".to_owned());
     let (length, rest) = message.split_first_chunk::<4>().ok_or_else(truncated)?;
     let length = u32::from_be_bytes(*length) as usize;

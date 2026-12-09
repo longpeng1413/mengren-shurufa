@@ -46,6 +46,22 @@ pub struct VoiceConfig {
     /// 离线模型的根目录（相对用户数据目录）；空串用默认的 `<用户目录>/voice-model`。
     /// 一般不用手填，留给了测试与自定义布局。
     pub model_root: String,
+
+    /// 语音词库与同音校准总开关（缺省开）。
+    #[serde(default = "default_true")]
+    pub calibration_enabled: bool,
+
+    /// 是否自动联动输入法用户造词与纯汉字自定义短语（缺省开）。
+    #[serde(default = "default_true")]
+    pub use_user_words: bool,
+
+    /// 是否开启语音改错无感自学习（缺省开）。
+    #[serde(default = "default_true")]
+    pub auto_learn: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for VoiceConfig {
@@ -59,6 +75,9 @@ impl Default for VoiceConfig {
             hold_ms: 400,
             shortcut: None,
             model_root: String::new(),
+            calibration_enabled: true,
+            use_user_words: true,
+            auto_learn: true,
         }
     }
 }
@@ -136,6 +155,9 @@ mod tests {
         let unknown: VoiceConfig =
             serde_json::from_str(r#"{"provider":"something-else"}"#).unwrap();
         assert!(!unknown.enabled());
+        assert!(unknown.calibration_enabled);
+        assert!(unknown.use_user_words);
+        assert!(unknown.auto_learn);
     }
 
     #[test]

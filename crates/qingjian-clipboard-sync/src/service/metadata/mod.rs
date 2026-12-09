@@ -4,17 +4,14 @@ mod hello;
 #[cfg(test)]
 mod tests;
 
-use super::{CONNECT_TIMEOUT, IO_TIMEOUT, SyncEvent, device_id_of, lock, state::Shared};
+use super::{IO_TIMEOUT, SyncEvent, device_id_of, lock, state::Shared};
 use crate::channel::{Opening, SecureChannel, accept, connect_mode};
 use crate::{Peer, SyncError};
 use hello::DeviceHello;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-fn exchange<S: Read + Write>(
-    channel: &mut SecureChannel<S>,
-    shared: &Shared,
-) -> Result<(), SyncError> {
+pub(in crate::service) fn local_hello(shared: &Shared) -> Result<Vec<u8>, SyncError> {
     let own = DeviceHello {
         version: 1,
         name: shared.name.clone(),
@@ -22,16 +19,34 @@ fn exchange<S: Read + Write>(
     if !own.valid() {
         return Err(SyncError::Protocol("invalid local device name".into()));
     }
-    channel.send(&serde_json::to_vec(&own)?)?;
-    let remote: DeviceHello = serde_json::from_slice(&channel.receive_limited(2048)?)?;
+    Ok(serde_json::to_vec(&own)?)
+}
+
+pub(in crate::service) fn apply_remote_hello(
+    remote_key: &[u8; 32],
+    bytes: &[u8],
+    shared: &Shared,
+) -> Result<(), SyncError> {
+    let remote: DeviceHello = serde_json::from_slice(bytes)?;
     if !remote.valid() {
         return Err(SyncError::Protocol("invalid remote device name".into()));
     }
     // 只更新仍在名单中的已认证公钥；发现广播或中转路由信息不能改配对显示名。
-    let changed = lock(&shared.book).rename(channel.remote(), &remote.name)?;
+    let changed = lock(&shared.book).rename(remote_key, &remote.name)?;
     if changed {
         shared.emit(SyncEvent::NearbyChanged);
     }
+    Ok(())
+}
+
+fn exchange<S: Read + Write>(
+    channel: &mut SecureChannel<S>,
+    shared: &Shared,
+) -> Result<(), SyncError> {
+    channel.send(&local_hello(shared)?)?;
+    let remote_key = *channel.remote();
+    let bytes = channel.receive_limited(2048)?;
+    apply_remote_hello(&remote_key, &bytes, shared)?;
     // 双方确认读完名称后再关连接，避免 Windows 最后一帧被 close 重置。
     channel.send(&[1])?;
     if channel.receive_limited(1)? != [1] {
@@ -69,7 +84,11 @@ pub(in crate::service) fn sync_peer(shared: &Shared, peer: &Peer) {
         .or_else(|| peer.last_address.as_deref()?.parse().ok());
     let lan = || -> Result<(), SyncError> {
         let address = address.ok_or(SyncError::Handshake)?;
-        let stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+        if super::local_ip::is_self_endpoint(address, shared.port) {
+            return Err(SyncError::Handshake);
+        }
+        let stream = TcpStream::connect_timeout(&address, super::LAN_CONNECT_TIMEOUT)?;
+        let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         initiate(stream, shared, peer)

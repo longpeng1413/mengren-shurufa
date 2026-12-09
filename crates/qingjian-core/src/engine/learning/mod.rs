@@ -284,6 +284,7 @@ impl Engine {
     /// 落盘不改学习状态，所以不像 [`Self::learner_mut`] 那样作废格子缓存。
     pub fn flush_learning(&mut self) {
         self.learner.flush();
+        self.voice_learner.flush();
         self.logger.flush();
         self.meter.flush();
         self.vocabulary.flush();

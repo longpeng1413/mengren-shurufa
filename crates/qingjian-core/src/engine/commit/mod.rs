@@ -297,6 +297,17 @@ impl Engine {
         };
         self.punctuation.note_committed(&candidate.text);
         self.note_text(&candidate.text);
+        if matches!(
+            candidate.kind,
+            CandidateKind::Chinese
+                | CandidateKind::Sentence
+                | CandidateKind::Cloud
+                | CandidateKind::Code
+        ) {
+            self.maybe_learn_voice_correction(&candidate.text);
+        } else {
+            self.voice_trace = None;
+        }
         let learned = matches!(
             candidate.kind,
             CandidateKind::Chinese

@@ -39,6 +39,10 @@ impl MutedLearner {
         self.private || self.disabled
     }
 
+    pub(in crate::engine) fn is_muted(&self) -> bool {
+        self.muted()
+    }
+
     pub(in crate::engine) fn replace(&mut self, inner: Box<dyn Learner>) {
         self.inner = inner;
     }

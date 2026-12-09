@@ -1,0 +1,320 @@
+use std::sync::{Arc, Mutex};
+
+use qingjian_dictionary::Dictionary;
+
+use super::*;
+use crate::sentence::LanguageModel;
+use crate::{CustomPhrase, Engine, EngineSession};
+
+struct MockLm;
+
+impl LanguageModel for MockLm {
+    fn log_prob(&self, previous: Option<&str>, word: &str) -> Option<f64> {
+        let base = match word {
+            "打开" => -4.5,
+            "输入法" => -5.0,
+            "别" => -5.2,
+            "蒙人" => -8.0,
+            "了" => -3.5,
+            "猛" | "梦" | "仁" | "人" | "蒙" => -9.0,
+            _ => return None,
+        };
+        let bonus = match (previous, word) {
+            (Some("别"), "蒙人") => 2.5,
+            (Some("蒙人"), "了") => 1.5,
+            _ => 0.0,
+        };
+        Some(base + bonus)
+    }
+
+    fn is_empty(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+struct MemoryVoiceLearner {
+    rules: Arc<Mutex<Vec<(String, String, u32)>>>,
+}
+
+impl VoiceLearner for MemoryVoiceLearner {
+    fn record_correction(&mut self, wrong: &str, right: &str) -> u32 {
+        let mut rules = self.rules.lock().unwrap();
+        if let Some(entry) = rules.iter_mut().find(|(w, r, _)| w == wrong && r == right) {
+            entry.2 += 1;
+            entry.2
+        } else {
+            rules.push((wrong.to_owned(), right.to_owned(), 1));
+            1
+        }
+    }
+
+    fn active_rules(&self) -> Vec<(String, String)> {
+        self.rules
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, _, c)| *c >= 2)
+            .map(|(w, r, _)| (w.clone(), r.clone()))
+            .collect()
+    }
+}
+
+fn test_dict() -> Dictionary {
+    Dictionary::parse(
+        "猛\tmeng\t500\n\
+         梦\tmeng\t500\n\
+         蒙\tmeng\t400\n\
+         人\tren\t900\n\
+         仁\tren\t300\n\
+         输\tshu\t600\n\
+         入\tru\t600\n\
+         法\tfa\t600\n\
+         青\tqing\t600\n\
+         简\tjian\t600\n\
+         清\tqing\t600\n\
+         减\tjian\t400\n\
+         张\tzhang\t700\n\
+         脏\tzang\t300\n\
+         三\tsan\t800\n\
+         山\tshan\t800\n\
+         长\tchang\t700\n\
+         长\tzhang\t500\n\
+         常\tchang\t700\n\
+         安\tan\t600\n\
+         暗\tan\t300\n\
+         打\tda\t800\n\
+         开\tkai\t800\n\
+         别\tbie\t800\n\
+         了\tle\t900\n\
+         克\tke\t500\n\
+         劳\tlao\t500\n\
+         德\tde\t500\n\
+         客\tke\t500\n\
+         老\tlao\t600\n\
+         得\tde\t800\n",
+    )
+    .unwrap()
+}
+
+#[test]
+fn lexicon_parses_hotwords_and_replacements() {
+    let lex = VoiceLexicon::parse(
+        "# 注释\n\
+         猛人输入法\n\
+         青简\n\
+         扣得 => Claude\n\
+         鸡屁踢 -> GPT\n\
+         ai\tAI\n\
+         太长的一句话超过十二个字不应该作为热词\n\
+         单\n",
+    );
+    assert_eq!(lex.hotwords, vec!["猛人输入法", "青简"]);
+    assert_eq!(
+        lex.replacements,
+        vec![
+            ("鸡屁踢".to_owned(), "GPT".to_owned()),
+            ("ai".to_owned(), "AI".to_owned()),
+            ("扣得".to_owned(), "Claude".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn exact_and_fuzzy_homophone_and_anti_false_positive() {
+    let dict = test_dict();
+    let pinyin = CharPinyinMap::from_dictionary(&dict);
+    let lex = VoiceLexicon::parse("猛人输入法\n猛人\n张三\n克劳德\n扣得 => Claude\n");
+
+    // 精确同音长热词替换
+    let out = calibrate_text(
+        "今天打开梦人输入法测试一下",
+        VoiceCalibrationConfig::default(),
+        &lex,
+        &[],
+        &[],
+        &pinyin,
+        &dict,
+        &MockLm,
+    );
+    assert_eq!(out, "今天打开猛人输入法测试一下");
+
+    // 3字模糊音替换（脏山 -> 张三，z/zh 与 s/sh）
+    let out = calibrate_text(
+        "请问客老得在吗，找脏山",
+        VoiceCalibrationConfig::default(),
+        &lex,
+        &[],
+        &[],
+        &pinyin,
+        &dict,
+        &MockLm,
+    );
+    assert_eq!(out, "请问克劳德在吗，找张三");
+
+    // 2字常用词上下文防误杀：「别蒙人了」在 LM 下非常通顺，不应被「猛人」替换
+    let out = calibrate_text(
+        "别蒙人了",
+        VoiceCalibrationConfig::default(),
+        &lex,
+        &[],
+        &[],
+        &pinyin,
+        &dict,
+        &MockLm,
+    );
+    assert_eq!(out, "别蒙人了");
+
+    // 显式规则优先且不套娃
+    let out = calibrate_text(
+        "用扣得写代码",
+        VoiceCalibrationConfig::default(),
+        &lex,
+        &[],
+        &[],
+        &pinyin,
+        &dict,
+        &MockLm,
+    );
+    assert_eq!(out, "用Claude写代码");
+}
+
+#[test]
+fn user_words_and_custom_phrases_link_into_voice_calibration() {
+    let mut engine = Engine::new(test_dict()).with_language_model(Box::new(MockLm));
+    engine
+        .set_custom_phrases(vec![CustomPhrase {
+            code: "qj".to_owned(),
+            text: "青简".to_owned(),
+            weight: 10,
+            enabled: true,
+        }])
+        .unwrap();
+    // 「清减」不在 MockLm 整词里，开启联动后会被自动校准为短语「青简」
+    assert_eq!(engine.preview_voice("打开清减"), "打开青简");
+
+    // 关掉联动后，带码短语不再参与语音校准；但空码短语（专属语音词/固定规则）仍然生效，且不干扰打字
+    engine.set_voice_calibration(VoiceCalibrationConfig {
+        enabled: true,
+        use_user_words: false,
+        auto_learn: true,
+    });
+    engine
+        .set_custom_phrases(vec![
+            CustomPhrase {
+                code: "qj".to_owned(),
+                text: "青简".to_owned(),
+                weight: 10,
+                enabled: true,
+            },
+            CustomPhrase {
+                code: String::new(),
+                text: "猛人输入法".to_owned(),
+                weight: 10,
+                enabled: true,
+            },
+            CustomPhrase {
+                code: String::new(),
+                text: "扣得 => Claude".to_owned(),
+                weight: 10,
+                enabled: true,
+            },
+        ])
+        .unwrap();
+    assert_eq!(engine.preview_voice("打开清减"), "打开清减");
+    assert_eq!(
+        engine.preview_voice("用扣得打开梦人输入法"),
+        "用Claude打开猛人输入法"
+    );
+
+    // 空码短语不会出现在打字候选中
+    engine.push('a');
+    let q = engine.query().unwrap();
+    assert!(
+        !q.candidates
+            .items
+            .iter()
+            .any(|c| c.text == "扣得 => Claude")
+    );
+}
+
+#[test]
+fn auto_learn_captures_backspace_and_homophone_retype() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    // 第 1 次：语音上屏「打开梦人」，退格删掉「梦人」两个字，再手打「猛人」
+    assert_eq!(engine.commit_voice("打开梦人。"), "打开梦人。");
+    engine.note_backspace(); // 删「。」
+    engine.note_backspace(); // 删「人」
+    engine.note_backspace(); // 删「梦」
+    engine.push('m');
+    engine.push('e');
+    engine.push('n');
+    engine.push('g');
+    engine.push('r');
+    engine.push('e');
+    engine.push('n');
+    let cand = crate::Candidate {
+        text: "猛人".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["meng".to_owned(), "ren".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    engine.commit(&cand);
+    assert_eq!(rules_ref.lock().unwrap().len(), 1);
+    assert_eq!(rules_ref.lock().unwrap()[0].2, 1);
+
+    // 第 2 次：达到阈值 2 后，再次语音上屏「打开梦人」会自动校准成「打开猛人」
+    assert_eq!(engine.commit_voice("打开梦人"), "打开梦人");
+    engine.note_backspace();
+    engine.note_backspace();
+    engine.push('m');
+    engine.push('e');
+    engine.push('n');
+    engine.push('g');
+    engine.push('r');
+    engine.push('e');
+    engine.push('n');
+    engine.commit(&cand);
+    assert_eq!(rules_ref.lock().unwrap()[0].2, 2);
+
+    assert_eq!(engine.commit_voice("打开梦人"), "打开猛人");
+}
+
+#[test]
+fn private_mode_never_learns_voice_corrections() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict()).with_voice_learner(Box::new(learner));
+    engine.set_private(true);
+
+    engine.commit_voice("打开梦人");
+    engine.note_backspace();
+    engine.note_backspace();
+    let cand = crate::Candidate {
+        text: "猛人".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["meng".to_owned(), "ren".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    engine.commit(&cand);
+    assert!(rules_ref.lock().unwrap().is_empty());
+
+    // swap_session 不跨会话泄漏 voice_trace
+    engine.set_private(false);
+    engine.commit_voice("打开梦人");
+    let mut other = EngineSession::default();
+    engine.swap_session(&mut other);
+    engine.note_backspace();
+    engine.note_backspace();
+    engine.commit(&cand);
+    assert!(rules_ref.lock().unwrap().is_empty());
+}

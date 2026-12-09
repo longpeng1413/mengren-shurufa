@@ -46,6 +46,7 @@ pub enum Opening {
     Phrases,
     Metadata,
     LanFile,
+    Persistent,
 }
 
 pub(crate) fn noise_params(with_psk: bool) -> NoiseParams {
@@ -89,6 +90,7 @@ pub(crate) fn connect_mode<S: Read + Write>(
         Opening::Phrases => 6,
         Opening::Metadata => 7,
         Opening::LanFile => 8,
+        Opening::Persistent => 9,
         _ => MODE_SYNC,
     }])?;
     let channel = SecureChannel::handshake(stream, identity, None, true)?;
@@ -112,6 +114,7 @@ pub fn read_opening<S: Read>(stream: &mut S) -> Result<Opening, SyncError> {
         6 => Ok(Opening::Phrases),
         7 => Ok(Opening::Metadata),
         8 => Ok(Opening::LanFile),
+        9 => Ok(Opening::Persistent),
         other => Err(SyncError::Protocol(format!("unknown mode {other}"))),
     }
 }

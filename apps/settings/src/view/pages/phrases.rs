@@ -102,7 +102,12 @@ fn phrase_row(
     phrase: &qingjian_core::CustomPhrase,
 ) -> Result<NodeId, RenderError> {
     let theme = &page.theme;
-    let toggle = Checkbox::new(phrase.enabled, &phrase.code).build(
+    let code_label = if phrase.code.is_empty() {
+        tr("phrases.voice_only_badge")
+    } else {
+        phrase.code.as_str()
+    };
+    let toggle = Checkbox::new(phrase.enabled, code_label).build(
         ui,
         theme,
         ("phrase-on", index),
@@ -193,7 +198,7 @@ fn editor(ui: &mut Ui<Message>, page: &Page) -> Result<(), RenderError> {
         &[],
     )?;
     let code = TextField::new(code)
-        .placeholder(tr("phrases.code_placeholder"))
+        .placeholder(tr("phrases.code_placeholder_optional"))
         .width(200.0)
         .build(
             ui,

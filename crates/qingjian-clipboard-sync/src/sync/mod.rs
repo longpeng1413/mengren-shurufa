@@ -6,7 +6,7 @@ mod tests;
 
 mod progress;
 mod replica;
-mod wire;
+pub(crate) mod wire;
 
 pub use progress::Progress;
 pub use replica::Replica;
@@ -59,7 +59,7 @@ pub fn run_responder<S: Read + Write>(
 }
 
 /// `remote` 里比本机新或本机没有的 id。本机没有的删除标记也要：别处删了的以后不该再被别的设备带回来。
-fn wanted(local: &[Stamp], remote: &[Stamp]) -> Vec<String> {
+pub(crate) fn wanted(local: &[Stamp], remote: &[Stamp]) -> Vec<String> {
     let local: HashMap<&str, &Stamp> = local
         .iter()
         .map(|stamp| (stamp.id.as_str(), stamp))
