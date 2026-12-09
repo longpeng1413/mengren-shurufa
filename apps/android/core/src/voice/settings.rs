@@ -36,6 +36,9 @@ pub struct VoiceSettings {
 
     #[serde(default = "default_true")]
     pub auto_learn: bool,
+
+    #[serde(default)]
+    pub smooth_colloquial: bool,
 }
 
 fn default_true() -> bool {
@@ -74,6 +77,7 @@ impl VoiceSettings {
             enabled: self.calibration_enabled,
             use_user_words: self.use_user_words,
             auto_learn: self.auto_learn,
+            smooth_colloquial: self.smooth_colloquial,
         }
     }
 

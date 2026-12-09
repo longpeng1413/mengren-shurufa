@@ -417,6 +417,8 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncDe
                     "name": state.peer.name,
                     "status": status,
                     "relay": state.via_relay,
+                    "persistent": state.persistent,
+                    "rtt_ms": state.rtt_ms,
                     "file_selected": service.file_peer_selected(&state.peer.device_id),
                     "last_seen": state.peer.last_seen,
                 })

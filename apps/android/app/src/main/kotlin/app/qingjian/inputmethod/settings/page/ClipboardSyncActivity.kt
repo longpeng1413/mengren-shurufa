@@ -214,7 +214,18 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
     }
 
     private fun peerState(peer: JSONObject): String = when (peer.optString("status")) {
-        "connected" -> getString(R.string.sync_connected) + if (peer.optBoolean("relay")) " · " + getString(R.string.sync_relay_title) else ""
+        "connected" -> {
+            val parts = mutableListOf(getString(R.string.sync_connected))
+            when {
+                peer.optBoolean("relay") -> parts += getString(R.string.sync_relay_title)
+                peer.optBoolean("persistent") -> parts += getString(R.string.sync_lan_persistent)
+            }
+            if (!peer.isNull("rtt_ms")) {
+                val rtt = peer.optInt("rtt_ms", -1)
+                if (rtt >= 0) parts += "${rtt} ms"
+            }
+            parts.joinToString(" · ")
+        }
         "unreachable" -> {
             val seen = peer.optLong("last_seen", 0L)
             if (seen > 0L) {

@@ -92,7 +92,18 @@ fn test_dict() -> Dictionary {
          德\tde\t500\n\
          客\tke\t500\n\
          老\tlao\t600\n\
-         得\tde\t800\n",
+         得\tde\t800\n\
+         交\tjiao\t700\n\
+         易\tyi\t700\n\
+         时\tshi\t800\n\
+         是\tshi\t900\n\
+         最\tzui\t800\n\
+         牛\tniu\t600\n\
+         逼\tbi\t400\n\
+         的\tde\t900\n\
+         软\truan\t700\n\
+         件\tjian\t700\n\
+         间\tjian\t700\n",
     )
     .unwrap()
 }
@@ -198,6 +209,7 @@ fn user_words_and_custom_phrases_link_into_voice_calibration() {
         enabled: true,
         use_user_words: false,
         auto_learn: true,
+        smooth_colloquial: false,
     });
     engine
         .set_custom_phrases(vec![
@@ -317,4 +329,82 @@ fn private_mode_never_learns_voice_corrections() {
     engine.note_backspace();
     engine.commit(&cand);
     assert!(rules_ref.lock().unwrap().is_empty());
+}
+
+#[test]
+fn auto_learn_single_char_in_middle_builds_contextual_rule() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    let cand_shi = crate::Candidate {
+        text: "是".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["shi".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+
+    // 第 1 次：整句上屏「猛人交易时最牛逼的交易软件」，句中只退格删 1 个字「时」并重打「是」
+    assert_eq!(
+        engine.commit_voice("猛人交易时最牛逼的交易软件"),
+        "猛人交易时最牛逼的交易软件"
+    );
+    engine.note_backspace();
+    engine.commit(&cand_shi);
+    assert_eq!(rules_ref.lock().unwrap().len(), 1);
+    assert_eq!(rules_ref.lock().unwrap()[0].0, "交易时");
+    assert_eq!(rules_ref.lock().unwrap()[0].1, "交易是");
+    assert_eq!(rules_ref.lock().unwrap()[0].2, 1);
+
+    // 第 2 次：累计到 2 次生效，之后再说自动校准，且不影响「时间」
+    assert_eq!(
+        engine.commit_voice("猛人交易时最牛逼的交易软件"),
+        "猛人交易时最牛逼的交易软件"
+    );
+    engine.note_backspace();
+    engine.commit(&cand_shi);
+    assert_eq!(rules_ref.lock().unwrap()[0].2, 2);
+
+    assert_eq!(
+        engine.commit_voice("猛人交易时最牛逼的交易软件"),
+        "猛人交易是最牛逼的交易软件"
+    );
+    assert_eq!(engine.commit_voice("现在时间还早"), "现在时间还早");
+}
+
+#[test]
+fn fullwidth_arrow_ascii_hotwords_and_colloquial_smoothing() {
+    let lex = VoiceLexicon::parse("交易时 ＝＞ 交易是\nDocker\nAntigravity\ndocker\n");
+    assert_eq!(
+        lex.replacements,
+        vec![("交易时".to_owned(), "交易是".to_owned())]
+    );
+    assert_eq!(
+        lex.ascii_hotwords,
+        vec!["Docker".to_owned(), "Antigravity".to_owned()]
+    );
+
+    let dict = test_dict();
+    let pinyin = CharPinyinMap::from_dictionary(&dict);
+    let cfg = VoiceCalibrationConfig {
+        enabled: true,
+        use_user_words: true,
+        auto_learn: true,
+        smooth_colloquial: true,
+    };
+    let out = calibrate_text(
+        "嗯，那个，用docker和antigravity做交易时测试，那个时候很快",
+        cfg,
+        &lex,
+        &[],
+        &[],
+        &pinyin,
+        &dict,
+        &MockLm,
+    );
+    assert_eq!(out, "用Docker和Antigravity做交易是测试，那个时候很快");
 }

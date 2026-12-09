@@ -134,6 +134,8 @@ impl Shared {
                 link.last_ok = Some(now);
             } else {
                 link.last_failure = Some(now);
+                link.rtt_ms = None;
+                link.persistent = false;
             }
             (before, link.status(now))
         };
@@ -141,6 +143,18 @@ impl Shared {
             tracing::warn!(%error, "cannot save last seen");
         }
         if before != after {
+            self.emit(SyncEvent::NearbyChanged);
+        }
+    }
+
+    pub fn record_metrics(&self, device_id: &str, rtt_ms: Option<u32>, persistent: bool) {
+        let mut links = lock(&self.links);
+        let link = links.entry(device_id.to_owned()).or_default();
+        let changed = link.rtt_ms != rtt_ms || link.persistent != persistent;
+        link.rtt_ms = rtt_ms;
+        link.persistent = persistent;
+        drop(links);
+        if changed {
             self.emit(SyncEvent::NearbyChanged);
         }
     }

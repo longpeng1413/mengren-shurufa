@@ -58,6 +58,10 @@ pub struct VoiceConfig {
     /// 是否开启语音改错无感自学习（缺省开）。
     #[serde(default = "default_true")]
     pub auto_learn: bool,
+
+    /// 是否开启口语顺滑（自动清理句首或停顿处的「嗯、啊、那个、就是说」等语气词，缺省关）。
+    #[serde(default)]
+    pub smooth_colloquial: bool,
 }
 
 fn default_true() -> bool {
@@ -78,6 +82,7 @@ impl Default for VoiceConfig {
             calibration_enabled: true,
             use_user_words: true,
             auto_learn: true,
+            smooth_colloquial: false,
         }
     }
 }

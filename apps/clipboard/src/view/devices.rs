@@ -230,11 +230,30 @@ pub(super) fn devices(ui: &mut Ui<Message>, context: &Context) -> Result<Vec<Nod
         .collect();
 
     if !peers.is_empty() {
-        body.push(heading(ui, context, tr("devices.paired"))?);
+        let title = heading(ui, context, tr("devices.paired"))?;
+        let refresh = Button::new(tr("devices.reconnect")).build(
+            ui,
+            theme,
+            "devices-reconnect",
+            Message::ReconnectDevices,
+        )?;
+        body.push(row(ui, context, &[title, refresh], true)?);
     }
     for state in &peers {
         let peer = &state.peer;
         let mut status = status_text(state.status, peer.last_seen);
+        if state.status == PeerStatus::Connected {
+            if state.via_relay {
+                status.push_str(" · ");
+                status.push_str(tr("devices.relay"));
+            } else if state.persistent {
+                status.push_str(" · ");
+                status.push_str(tr("devices.lan_persistent"));
+            }
+            if let Some(rtt) = state.rtt_ms {
+                status.push_str(&format!(" · {rtt} ms"));
+            }
+        }
         if let Some(confirmed) = context.app.private_deliveries.get(&peer.device_id) {
             status.push_str(" · ");
             status.push_str(tr(if *confirmed {
@@ -242,10 +261,6 @@ pub(super) fn devices(ui: &mut Ui<Message>, context: &Context) -> Result<Vec<Nod
             } else {
                 "private.delivery_unconfirmed"
             }));
-        }
-        if state.via_relay && state.status == PeerStatus::Connected {
-            status.push_str(" · ");
-            status.push_str(tr("devices.relay"));
         }
         let button = Button::new(tr("devices.unpair")).build(
             ui,

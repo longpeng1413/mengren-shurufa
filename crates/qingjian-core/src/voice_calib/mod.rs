@@ -19,7 +19,7 @@ pub use pinyin::CharPinyinMap;
 
 use std::time::{Duration, Instant};
 
-/// 语音校准开关配置（各平台共享默认值：全开）。
+/// 语音校准开关配置（各平台共享默认值：全开；口语顺滑默认关）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceCalibrationConfig {
     /// 总开关：是否对语音识别结果做词库与同音校准。
@@ -28,6 +28,8 @@ pub struct VoiceCalibrationConfig {
     pub use_user_words: bool,
     /// 是否开启改错无感自学习（语音上屏后删改重打同音词自动记录）。
     pub auto_learn: bool,
+    /// 是否开启口语顺滑（自动清理句首或停顿处的「嗯、啊、那个、就是说」等独立语气词）。
+    pub smooth_colloquial: bool,
 }
 
 impl Default for VoiceCalibrationConfig {
@@ -36,6 +38,7 @@ impl Default for VoiceCalibrationConfig {
             enabled: true,
             use_user_words: true,
             auto_learn: true,
+            smooth_colloquial: false,
         }
     }
 }
@@ -105,11 +108,33 @@ impl VoiceCommitTrace {
         }
     }
 
-    /// 取出被删掉的句尾片段，剥离尾部常见标点后返回纯汉字字符串（至少 2 个字且全是汉字才返回）。
-    pub(crate) fn erased_wrong_han(&self) -> Option<String> {
-        if self.erased_chars < 2 || self.chars.is_empty() {
+    /// 匹配用户刚改打的纠错词：支持句尾删改与句中单字/词改错，单字自动补 1~2 个上文汉字组成规则。
+    pub(crate) fn match_correction(
+        &mut self,
+        typed_text: &str,
+        pinyin: &CharPinyinMap,
+    ) -> Option<(String, String)> {
+        if self.erased_chars == 0 || self.chars.is_empty() || self.is_expired() {
             return None;
         }
+        let typed_chars: Vec<char> = typed_text.chars().collect();
+        let len = typed_chars.len();
+        if !(1..=6).contains(&len) || !typed_chars.iter().all(|c| crate::sentence::is_han(*c)) {
+            return None;
+        }
+
+        let matched_pos = self
+            .match_tail(&typed_chars, pinyin)
+            .or_else(|| self.match_unique_in_sentence(&typed_chars, pinyin))?;
+
+        let (wrong, right) = build_contextual_rule(&self.chars, matched_pos, len, &typed_chars)?;
+        self.chars
+            .splice(matched_pos..matched_pos + len, typed_chars);
+        self.erased_chars = 0;
+        Some((wrong, right))
+    }
+
+    fn match_tail(&self, typed_chars: &[char], pinyin: &CharPinyinMap) -> Option<usize> {
         let start = self.chars.len().saturating_sub(self.erased_chars);
         let mut slice = &self.chars[start..];
         while let Some(&last) = slice.last() {
@@ -119,12 +144,84 @@ impl VoiceCommitTrace {
                 break;
             }
         }
-        if slice.len() < 2 || slice.len() > 6 || !slice.iter().all(|c| crate::sentence::is_han(*c))
+        if slice.len() == typed_chars.len()
+            && slice != typed_chars
+            && slice.iter().all(|c| crate::sentence::is_han(*c))
+            && pinyin.is_homophone(slice, typed_chars, true)
         {
+            Some(start)
+        } else {
+            None
+        }
+    }
+
+    fn match_unique_in_sentence(
+        &self,
+        typed_chars: &[char],
+        pinyin: &CharPinyinMap,
+    ) -> Option<usize> {
+        let len = typed_chars.len();
+        if self.chars.len() < len {
             return None;
         }
-        Some(slice.iter().collect())
+        let mut found = None;
+        for pos in 0..=(self.chars.len() - len) {
+            let window = &self.chars[pos..pos + len];
+            if window != typed_chars
+                && window.iter().all(|c| crate::sentence::is_han(*c))
+                && pinyin.is_homophone(window, typed_chars, true)
+            {
+                if found.is_some() {
+                    // 全句多处同音，无法唯一确定用户删了哪一处
+                    return None;
+                }
+                found = Some(pos);
+            }
+        }
+        found
     }
+}
+
+fn build_contextual_rule(
+    chars: &[char],
+    pos: usize,
+    len: usize,
+    typed_chars: &[char],
+) -> Option<(String, String)> {
+    if len >= 2 {
+        let wrong: String = chars[pos..pos + len].iter().collect();
+        let right: String = typed_chars.iter().collect();
+        return Some((wrong, right));
+    }
+    // 单字纠错：优先取左侧最多 2 个连续汉字作为上下文（如 交易时 => 交易是）
+    let mut left = pos;
+    while left > 0 && pos - left < 2 && crate::sentence::is_han(chars[left - 1]) {
+        left -= 1;
+    }
+    let mut right_end = pos + len;
+    if left == pos {
+        while right_end < chars.len()
+            && right_end - (pos + len) < 2
+            && crate::sentence::is_han(chars[right_end])
+        {
+            right_end += 1;
+        }
+    }
+    if right_end - left < 2 {
+        return None;
+    }
+    let wrong: String = chars[left..right_end].iter().collect();
+    let mut right = String::new();
+    for ch in &chars[left..pos] {
+        right.push(*ch);
+    }
+    for ch in typed_chars {
+        right.push(*ch);
+    }
+    for ch in &chars[pos + len..right_end] {
+        right.push(*ch);
+    }
+    (wrong != right).then_some((wrong, right))
 }
 
 fn is_trailing_punct(c: char) -> bool {

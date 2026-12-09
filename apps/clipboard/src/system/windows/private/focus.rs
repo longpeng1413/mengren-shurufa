@@ -6,7 +6,9 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationElement, UIA_DocumentControlTypeId,
     UIA_EditControlTypeId,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GUITHREADINFO, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+};
 
 pub(super) struct Focus {
     automation: IUIAutomation,
@@ -80,13 +82,60 @@ impl Focus {
     }
 }
 
-pub(super) fn is_browser_window(window: HWND) -> bool {
+pub(super) fn can_accept_text(window: HWND, captured: Option<&Focus>) -> bool {
+    if window.is_invalid() || is_desktop_or_shell_window(window) {
+        return false;
+    }
+    if captured.is_some() {
+        return true;
+    }
+    has_active_caret(window) || is_terminal_window(window)
+}
+
+fn window_class(window: HWND) -> String {
     let mut buf = [0u16; 128];
     let len = unsafe { GetClassNameW(window, &mut buf) };
     if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn is_desktop_or_shell_window(window: HWND) -> bool {
+    let class = window_class(window);
+    matches!(
+        class.as_str(),
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "DV2ControlHost"
+    )
+}
+
+fn is_terminal_window(window: HWND) -> bool {
+    let class = window_class(window);
+    matches!(
+        class.as_str(),
+        "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty" | "VirtualConsoleClass"
+    )
+}
+
+fn has_active_caret(window: HWND) -> bool {
+    let thread_id = unsafe { GetWindowThreadProcessId(window, None) };
+    if thread_id == 0 {
         return false;
     }
-    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetGUIThreadInfo(thread_id, &mut info) }.is_ok() && !info.hwndCaret.is_invalid()
+}
+
+pub(super) fn is_browser_window(window: HWND) -> bool {
+    let class = window_class(window);
     class.contains("Chrome_WidgetWin")
         || class.contains("MozillaWindowClass")
         || class.contains("ApplicationFrameWindow")

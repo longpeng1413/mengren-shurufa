@@ -201,6 +201,11 @@ impl App for ClipboardApp {
                     }
                 }
             }
+            Message::ReconnectDevices => {
+                if let Some(service) = self.link.service() {
+                    service.reconnect_all();
+                }
+            }
             Message::Unpair(device_id) => {
                 if let Some(service) = self.link.service()
                     && let Err(error) = service.unpair(&device_id)

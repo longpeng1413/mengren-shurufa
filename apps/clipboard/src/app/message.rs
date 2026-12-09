@@ -64,6 +64,7 @@ pub enum Message {
     FilePeer(String),
     #[cfg(windows)]
     FileInbox,
+    ReconnectDevices,
     Unpair(String),
 
     Close,

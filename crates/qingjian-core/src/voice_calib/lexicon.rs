@@ -13,6 +13,8 @@ pub const MAX_HOTWORD_CHARS: usize = 12;
 pub struct VoiceLexicon {
     /// 纯汉字热词（按同音/近音校准），保留写入顺序并去重。
     pub hotwords: Vec<String>,
+    /// 英文专有词热词（含大写字母的专业词，用于大小写规范化）。
+    pub ascii_hotwords: Vec<String>,
     /// 显式替换规则 `(wrong, right)`，按 `wrong` 字符长度降序排列。
     pub replacements: Vec<(String, String)>,
 }
@@ -20,11 +22,13 @@ pub struct VoiceLexicon {
 impl VoiceLexicon {
     /// 从词库文本解析：
     /// - 忽略空行与 `#` 注释行；
-    /// - 含 `=>`、`->`、`→` 或 `\t` 的行按显式替换 `(错词, 正词)` 解析；
-    /// - 其余 2..=12 字的纯汉字行作为同音热词。
+    /// - 含 `=>`、`->`、`→`、`\t` 或中文全角箭头（如 `＝＞`）的行按显式替换 `(错词, 正词)` 解析；
+    /// - 2..=12 字纯汉字行作同音热词；2..=24 字符且含大写字母的英文词作大小写规范热词。
     pub fn parse(source: &str) -> Self {
         let mut hotwords = Vec::new();
         let mut seen_hotwords = HashSet::new();
+        let mut ascii_hotwords = Vec::new();
+        let mut seen_ascii = HashSet::new();
         let mut replacements: Vec<(String, String)> = Vec::new();
         let mut seen_wrong = HashSet::new();
 
@@ -49,6 +53,8 @@ impl VoiceLexicon {
                 && seen_hotwords.insert(line.to_owned())
             {
                 hotwords.push(line.to_owned());
+            } else if is_ascii_proper_noun(line) && seen_ascii.insert(line.to_ascii_lowercase()) {
+                ascii_hotwords.push(line.to_owned());
             }
         }
 
@@ -62,12 +68,13 @@ impl VoiceLexicon {
 
         Self {
             hotwords,
+            ascii_hotwords,
             replacements,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.hotwords.is_empty() && self.replacements.is_empty()
+        self.hotwords.is_empty() && self.ascii_hotwords.is_empty() && self.replacements.is_empty()
     }
 
     /// 把单条自定义短语文本（可包含多行或单行，支持热词与 `错词 => 正词`）并入当前词库。
@@ -79,6 +86,15 @@ impl VoiceLexicon {
         for word in parsed.hotwords {
             if !self.hotwords.contains(&word) {
                 self.hotwords.push(word);
+            }
+        }
+        for word in parsed.ascii_hotwords {
+            if !self
+                .ascii_hotwords
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(&word))
+            {
+                self.ascii_hotwords.push(word);
             }
         }
         let mut changed = false;
@@ -99,8 +115,17 @@ impl VoiceLexicon {
     }
 }
 
+fn is_ascii_proper_noun(word: &str) -> bool {
+    (2..=24).contains(&word.len())
+        && word.is_ascii()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && word.bytes().any(|b| b.is_ascii_uppercase())
+}
+
 fn split_replacement(line: &str) -> Option<(&str, &str)> {
-    for sep in ["=>", "->", "→", "\t"] {
+    for sep in ["=>", "->", "→", "\t", "＝＞", "－＞", "＝>", "=＞"] {
         if let Some((left, right)) = line.split_once(sep) {
             return Some((left.trim(), right.trim()));
         }

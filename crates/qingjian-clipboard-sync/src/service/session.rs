@@ -425,7 +425,16 @@ fn try_connect_persistent(shared: &Shared, peer: &Peer) -> Result<ActiveConn, (S
             Err(err) => {
                 // 已经 TCP 建连成功但 Noise/Opening 阶段被对端断开，多半是旧版设备不认 Opening::Persistent
                 if matches!(err, SyncError::Protocol(_) | SyncError::Handshake)
-                    || matches!(&err, SyncError::Io(io) if io.kind() == std::io::ErrorKind::UnexpectedEof || io.kind() == std::io::ErrorKind::ConnectionReset)
+                    || matches!(
+                        &err,
+                        SyncError::Io(io)
+                            if matches!(
+                                io.kind(),
+                                std::io::ErrorKind::UnexpectedEof
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                            )
+                    )
                 {
                     lan_handshake_rejected = true;
                 }
@@ -454,16 +463,19 @@ fn try_connect_persistent(shared: &Shared, peer: &Peer) -> Result<ActiveConn, (S
         channel,
         pushed: HashMap::new(),
     };
+    let t0 = Instant::now();
     if let Err(err) = send_metadata(shared, &mut conn) {
         let rejected = matches!(err, SyncError::Protocol(_) | SyncError::Handshake);
         return Err((err, rejected));
     }
+    let rtt = (t0.elapsed().as_millis() as u32).clamp(1, 9999);
     if let Err(err) = send_full_sync(shared, &mut conn) {
         return Err((err, false));
     }
     let _ = send_phrases(shared, &mut conn);
     lock(&shared.routes).insert(peer.device_id.clone(), relay);
     shared.record_link(&peer.device_id, true);
+    shared.record_metrics(&peer.device_id, Some(rtt), true);
     Ok(conn)
 }
 
@@ -617,20 +629,25 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
         }
 
         if let Some(active) = conn.as_mut() {
+            let mut measured_rtt = None;
             let result = (|| -> Result<(), SyncError> {
                 if need_resync {
                     send_full_sync(&shared, active)?;
                 } else if need_clip {
+                    let t0 = Instant::now();
                     push_incremental(&shared, active)?;
+                    measured_rtt = Some((t0.elapsed().as_millis() as u32).clamp(1, 9999));
                 }
                 if need_phrases {
                     send_phrases(&shared, active)?;
                 }
                 if cmd.is_none() {
+                    let t0 = Instant::now();
                     active.channel.send(&[FRAME_PING])?;
                     if active.channel.receive_limited(8)?.as_slice() != [FRAME_PONG] {
                         return Err(SyncError::Protocol("bad pong".into()));
                     }
+                    measured_rtt = Some((t0.elapsed().as_millis() as u32).clamp(1, 9999));
                 }
                 Ok(())
             })();
@@ -640,6 +657,7 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
                     break;
                 }
                 tracing::debug!(peer = %peer.name, %err, "persistent session lost, reconnecting");
+                shared.record_metrics(&peer.device_id, None, false);
                 conn = None;
                 // 如果推剪贴板时刚好旧连接断开，立刻重连一次补发，做到不丢消息
                 if (need_clip || need_resync || need_phrases)
@@ -655,6 +673,9 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
                 }
             } else {
                 shared.record_link(&peer.device_id, true);
+                if let Some(rtt) = measured_rtt {
+                    shared.record_metrics(&peer.device_id, Some(rtt), true);
+                }
             }
         }
     }
@@ -677,6 +698,7 @@ pub(super) fn respond<S: Read + Write>(
     }
     lock(&shared.routes).insert(device_id.clone(), address.is_none());
     shared.record_link(&device_id, true);
+    shared.record_metrics(&device_id, None, true);
 
     let mut replica = shared.replica.clone();
     while !shared.stop.load(Ordering::Relaxed) {

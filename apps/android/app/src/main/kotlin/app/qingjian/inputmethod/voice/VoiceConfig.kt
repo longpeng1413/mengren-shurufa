@@ -19,6 +19,7 @@ class VoiceConfig(
     val calibrationEnabled: Boolean = true,
     val useUserWords: Boolean = true,
     val autoLearn: Boolean = true,
+    val smoothColloquial: Boolean = false,
 ) {
     /** 豆包选了服务且填了密钥、离线选上了，才算配好。 */
     val ready get() = provider == PROVIDER_OFFLINE || (provider == PROVIDER_VOLCENGINE && !apiKey.isNullOrBlank())
@@ -35,6 +36,7 @@ class VoiceConfig(
         .put("calibration_enabled", calibrationEnabled)
         .put("use_user_words", useUserWords)
         .put("auto_learn", autoLearn)
+        .put("smooth_colloquial", smoothColloquial)
         .toString()
 
     companion object {
@@ -52,6 +54,7 @@ class VoiceConfig(
         const val KEY_CALIBRATION_ENABLED = "calibration_enabled"
         const val KEY_USE_USER_WORDS = "use_user_words"
         const val KEY_AUTO_LEARN = "auto_learn"
+        const val KEY_SMOOTH_COLLOQUIAL = "smooth_colloquial"
         private const val KEY_CIPHER = "api_key_cipher"
 
         /** 离线模型的根目录（App 私有，卸载时随 App 删除）；模型按版本放在它下面的文件夹里。 */
@@ -68,6 +71,7 @@ class VoiceConfig(
                 prefs.getBoolean(KEY_CALIBRATION_ENABLED, true),
                 prefs.getBoolean(KEY_USE_USER_WORDS, true),
                 prefs.getBoolean(KEY_AUTO_LEARN, true),
+                prefs.getBoolean(KEY_SMOOTH_COLLOQUIAL, false),
             )
         }
 

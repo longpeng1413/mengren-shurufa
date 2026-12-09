@@ -122,6 +122,15 @@ class VoiceSettingsActivity : PageActivity() {
                 Engine.setVoiceAll(this)
                 rebuild()
             },
+            ui.toggle(
+                R.string.voice_calib_smooth_colloquial,
+                R.string.voice_calib_smooth_colloquial_note,
+                config.smoothColloquial,
+            ) { on ->
+                VoiceConfig.setBool(this, VoiceConfig.KEY_SMOOTH_COLLOQUIAL, on)
+                Engine.setVoiceAll(this)
+                rebuild()
+            },
             ui.action(
                 R.string.voice_lexicon_edit,
                 getString(R.string.voice_lexicon_summary, hotwords, replacements),
@@ -148,6 +157,7 @@ class VoiceSettingsActivity : PageActivity() {
         val input = EditText(this).apply {
             setText(initial)
             setSelection(text.length)
+            setHint(R.string.voice_lexicon_hint)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
             isSingleLine = false
             minLines = 8

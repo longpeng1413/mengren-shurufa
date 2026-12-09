@@ -265,6 +265,7 @@ fn main() -> ExitCode {
         enabled: config.voice.calibration_enabled,
         use_user_words: config.voice.use_user_words,
         auto_learn: config.voice.auto_learn,
+        smooth_colloquial: config.voice.smooth_colloquial,
     });
     engine.log_session(env!("CARGO_PKG_VERSION"), "windows");
     let usage_path = user_dir().map(|dir| dir.join(qingjian_predict::API_USAGE_FILE));

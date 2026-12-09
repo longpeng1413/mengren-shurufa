@@ -6,12 +6,16 @@ mod status;
 pub use state::PeerState;
 pub use status::PeerStatus;
 
-/// 最近一次成功和失败的时刻（毫秒）。
+/// 最近一次成功和失败的时刻（毫秒）以及长连接指标。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Link {
     pub last_ok: Option<i64>,
 
     pub last_failure: Option<i64>,
+
+    pub rtt_ms: Option<u32>,
+
+    pub persistent: bool,
 }
 
 /// 连上过多久之内算已连接，要比后台对账的间隔长。
@@ -35,6 +39,8 @@ mod tests {
         Link {
             last_ok,
             last_failure,
+            rtt_ms: None,
+            persistent: false,
         }
     }
 

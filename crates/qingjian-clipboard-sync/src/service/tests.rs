@@ -329,6 +329,46 @@ fn offline_and_self_ip_peers_do_not_block_online_peer() {
 }
 
 #[test]
+fn peer_states_report_persistent_channel_and_rtt() {
+    let host = device("metrics", "电脑");
+    let phone = device("metrics", "手机");
+    pair_two(&host, &phone);
+
+    let rec = Record::text("metrics-probe".to_owned(), 100);
+    add(&phone, rec.clone());
+    wait_for(
+        &host,
+        |e| matches!(e, SyncEvent::ReceiveFinished { newest: Some(n), .. } if n.id == rec.stamp.id),
+    );
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let states = loop {
+        let s = phone.service.peer_states();
+        if s.len() == 1
+            && s[0].status == PeerStatus::Connected
+            && s[0].persistent
+            && s[0].rtt_ms.is_some()
+        {
+            break s;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "metrics not ready: {s:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!states[0].via_relay);
+
+    phone.service.reconnect_all();
+
+    let dirs = [host.directory.clone(), phone.directory.clone()];
+    drop((host, phone));
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
 fn legacy_peer_without_persistent_mode_falls_back_to_sync() {
     use std::net::TcpListener;
 

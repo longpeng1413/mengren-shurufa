@@ -215,19 +215,28 @@ impl SyncService {
         let links = lock(&self.shared.links).clone();
         self.peers()
             .into_iter()
-            .map(|peer| PeerState {
-                via_relay: lock(&self.shared.routes)
-                    .get(&peer.device_id)
-                    .copied()
-                    .unwrap_or(false),
-                status: links
-                    .get(&peer.device_id)
-                    .copied()
-                    .unwrap_or_default()
-                    .status(now),
-                peer,
+            .map(|peer| {
+                let link = links.get(&peer.device_id).copied().unwrap_or_default();
+                PeerState {
+                    via_relay: lock(&self.shared.routes)
+                        .get(&peer.device_id)
+                        .copied()
+                        .unwrap_or(false),
+                    status: link.status(now),
+                    rtt_ms: link.rtt_ms,
+                    persistent: link.persistent,
+                    peer,
+                }
             })
             .collect()
+    }
+
+    /// 主动刷新并重连所有已配对设备，同时触发一次局域网重扫。
+    pub fn reconnect_all(&self) {
+        self.shared
+            .sessions
+            .broadcast(&self.shared, || session::PeerCmd::AddressUpdated);
+        scan::start(self.shared.clone(), self.commands.clone());
     }
 
     /// 设备页开了或关了。开着时马上探一次、扫一遍，之后勤一些。

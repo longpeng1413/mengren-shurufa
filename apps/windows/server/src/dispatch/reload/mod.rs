@@ -350,6 +350,7 @@ impl Router {
                 enabled: config.voice.calibration_enabled,
                 use_user_words: config.voice.use_user_words,
                 auto_learn: config.voice.auto_learn,
+                smooth_colloquial: config.voice.smooth_colloquial,
             });
         let previous = self.config.render_settings();
         let next = RouterConfig::from(config);

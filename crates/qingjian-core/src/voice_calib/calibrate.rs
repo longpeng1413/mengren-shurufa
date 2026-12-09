@@ -49,18 +49,112 @@ pub fn calibrate_text(
         return text.to_owned();
     }
 
+    let prepared = if config.smooth_colloquial {
+        strip_colloquial_fillers(text)
+    } else {
+        text.to_owned()
+    };
+
     // 阶段 A：显式替换（lexicon.replacements 优先于 learned_rules）。
     let rules = collect_replacements(&lexicon.replacements, learned_rules);
-    let (after_explicit, locked_ranges) = apply_explicit_replacements(text, &rules);
+    let (after_explicit, mut locked_ranges) = apply_explicit_replacements(&prepared, &rules);
+    let after_ascii = if lexicon.ascii_hotwords.is_empty() {
+        after_explicit
+    } else {
+        apply_ascii_hotwords(&after_explicit, &lexicon.ascii_hotwords, &mut locked_ranges)
+    };
 
     // 收集同音热词（显式热词 + 联动用户词/短语）。
     let hotwords = collect_hotwords(lexicon, extra_hotwords, config.use_user_words);
     if hotwords.is_empty() {
-        return after_explicit;
+        return after_ascii;
     }
 
     // 阶段 B：对未被锁定的连续纯汉字片段执行同音热词校准。
-    apply_homophone_hotwords(&after_explicit, &locked_ranges, &hotwords, pinyin, lm)
+    apply_homophone_hotwords(&after_ascii, &locked_ranges, &hotwords, pinyin, lm)
+}
+
+/// 清理句首或停顿标点后紧跟的独立口头禅（如「嗯，」「那个，」「就是说，」），不误删正常词语。
+fn strip_colloquial_fillers(text: &str) -> String {
+    const FILLERS: [&str; 6] = ["就是说", "然后呢", "那个", "嗯", "啊", "呃"];
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut at_boundary = true;
+    while i < bytes.len() {
+        if at_boundary {
+            let rest = &text[i..];
+            let mut stripped = None;
+            for filler in FILLERS {
+                if let Some(after_filler) = rest.strip_prefix(filler) {
+                    let pause = ["，", "、", ",", "。", "？", "！", " "]
+                        .iter()
+                        .find(|p| after_filler.starts_with(*p));
+                    if let Some(p) = pause {
+                        stripped = Some(filler.len() + p.len());
+                        break;
+                    }
+                }
+            }
+            if let Some(advance) = stripped {
+                i += advance;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+        at_boundary = matches!(
+            ch,
+            '，' | '、' | '。' | '！' | '？' | '；' | ',' | '.' | '!' | '?' | ';' | '\n'
+        );
+    }
+    out
+}
+
+fn apply_ascii_hotwords(
+    text: &str,
+    hotwords: &[String],
+    locked_ranges: &mut Vec<(usize, usize)>,
+) -> String {
+    let mut out = text.to_owned();
+    for target in hotwords {
+        let tlen = target.len();
+        let mut idx = 0;
+        while idx + tlen <= out.len() {
+            if !out.is_char_boundary(idx) || !out.is_char_boundary(idx + tlen) {
+                idx += 1;
+                continue;
+            }
+            let slice = &out[idx..idx + tlen];
+            let locked = locked_ranges
+                .iter()
+                .any(|&(s, e)| idx < e && idx + tlen > s);
+            let left_ok = idx == 0
+                || !out[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            let right_ok = idx + tlen == out.len()
+                || !out[idx + tlen..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            if !locked
+                && left_ok
+                && right_ok
+                && slice.eq_ignore_ascii_case(target)
+                && slice != target
+            {
+                out.replace_range(idx..idx + tlen, target);
+                locked_ranges.push((idx, idx + tlen));
+                idx += tlen;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+    out
 }
 
 fn collect_replacements(

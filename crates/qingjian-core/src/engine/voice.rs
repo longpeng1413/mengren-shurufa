@@ -136,39 +136,35 @@ impl Engine {
         words
     }
 
-    /// 检查用户是否刚删掉了语音上屏的句尾错词，并手打了同音/近音词来纠正。
+    /// 检查用户是否刚删掉了语音上屏的错词/单字，并手打了同音/近音词来纠正。
     pub(super) fn maybe_learn_voice_correction(&mut self, typed_text: &str) {
-        let Some(trace) = self.voice_trace.take() else {
-            return;
-        };
-        if self.learner.is_muted() || !self.voice_calib_config.auto_learn || trace.is_expired() {
+        if self.learner.is_muted() || !self.voice_calib_config.auto_learn {
+            self.voice_trace = None;
             return;
         }
-        let Some(wrong) = trace.erased_wrong_han() else {
+        let Some(mut trace) = self.voice_trace.take() else {
             return;
         };
-        let typed_chars: Vec<char> = typed_text.chars().collect();
-        let wrong_chars: Vec<char> = wrong.chars().collect();
-        if typed_chars.len() != wrong_chars.len()
-            || !typed_chars.iter().all(|c| is_han(*c))
-            || wrong_chars == typed_chars
-        {
+        if trace.is_expired() {
             return;
         }
         self.ensure_char_pinyin();
-        let is_homophone = self
-            .char_pinyin
-            .borrow()
-            .as_ref()
-            .is_some_and(|map| map.is_homophone(&wrong_chars, &typed_chars, true));
-        if is_homophone {
-            let count = self.voice_learner.record_correction(&wrong, typed_text);
+        let learned = {
+            let pinyin_ref = self.char_pinyin.borrow();
+            pinyin_ref
+                .as_ref()
+                .and_then(|pinyin| trace.match_correction(typed_text, pinyin))
+        };
+        if let Some((wrong, right)) = learned {
+            let count = self.voice_learner.record_correction(&wrong, &right);
             tracing::info!(
                 wrong = %wrong,
-                right = %typed_text,
+                right = %right,
                 count,
                 "语音改错已自动学习"
             );
         }
+        // 保留 60 秒窗口内的追踪状态，支持同一句话中连续改多个地方
+        self.voice_trace = Some(trace);
     }
 }

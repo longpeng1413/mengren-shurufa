@@ -11,4 +11,8 @@ pub struct PeerState {
     pub status: PeerStatus,
 
     pub via_relay: bool,
+
+    pub rtt_ms: Option<u32>,
+
+    pub persistent: bool,
 }

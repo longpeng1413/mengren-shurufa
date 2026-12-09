@@ -186,6 +186,11 @@ fn input_at(target: Option<isize>) -> bool {
             super::listener::notice("private.failed");
             return;
         }
+        let hwnd = windows::Win32::Foundation::HWND(target as *mut _);
+        if !focus::can_accept_text(hwnd, focus.as_ref()) {
+            super::listener::notice("private.no_input_focus");
+            return;
+        }
         let committed = inject(&secret, false);
         tracing::info!(committed, "Private input completed");
         if committed {

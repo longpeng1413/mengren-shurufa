@@ -220,6 +220,15 @@ fn calibration(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderE
             config.auto_learn,
             false,
         )?,
+        toggle_info(
+            ui,
+            page,
+            tr("voice.smooth_colloquial"),
+            Some(tr("voice.smooth_colloquial_info")),
+            ("voice", "smooth_colloquial"),
+            config.smooth_colloquial,
+            false,
+        )?,
         SettingRow::new(tr("voice.lexicon_files"))
             .detail(&summary)
             .control(buttons)

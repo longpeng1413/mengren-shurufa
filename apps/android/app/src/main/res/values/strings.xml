@@ -120,6 +120,7 @@
     <string name="sync_nearby">附近的设备（点一下配对）</string>
     <string name="sync_none_nearby">还没有发现设备。对方也要打开局域网同步，并连在同一个网络</string>
     <string name="sync_connected">已连接</string>
+    <string name="sync_lan_persistent">局域网长连接</string>
     <string name="sync_connecting">正在连接…</string>
     <string name="sync_unreachable">连不上</string>
     <string name="sync_just_now">刚刚</string>
@@ -307,7 +308,10 @@
     <string name="voice_calib_user_words">联动打字词库与常用短语</string>
     <string name="voice_calib_user_words_note">平时打字积累的新词与纯汉字短语也会自动参与语音校准</string>
     <string name="voice_calib_auto_learn">改错自动学习</string>
-    <string name="voice_calib_auto_learn_note">删掉语音错字并重打同音词时，累计两次自动记住并生效</string>
+    <string name="voice_calib_auto_learn_note">删掉语音错字（含句中单字）并重打同音词时，累计两次自动记住并生效</string>
+    <string name="voice_calib_smooth_colloquial">口语顺滑（去语气词）</string>
+    <string name="voice_calib_smooth_colloquial_note">自动清理句首或停顿处的「嗯、啊、呃、那个、就是说」等语气词</string>
+    <string name="voice_lexicon_hint">每行一条，支持：\n猛人输入法\nDocker\n交易时 =&gt; 交易是</string>
     <string name="voice_lexicon_edit">编辑语音词库</string>
     <string name="voice_lexicon_summary">%1$d 个热词 · %2$d 条规则</string>
     <string name="voice_learned_manage">已自动学习的纠错</string>
