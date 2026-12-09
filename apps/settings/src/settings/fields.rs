@@ -30,7 +30,11 @@ impl Settings {
             FieldId::RelayUrl => self.config.clipboard.relay_url.clone(),
             FieldId::VoiceApiKey => String::new(), // 密钥框总是空的，不显示已存的密钥
             FieldId::VocabularySearch => String::new(),
-            FieldId::PhraseCode | FieldId::PhraseWeight | FieldId::PhraseText => return,
+            FieldId::PhraseCode
+            | FieldId::PhraseWeight
+            | FieldId::PhraseText
+            | FieldId::PhraseWrong
+            | FieldId::PhraseRight => return,
         };
         self.fields.insert(id, TextEdit::new(value));
     }
@@ -98,6 +102,8 @@ impl Settings {
             FieldId::PhraseCode
             | FieldId::PhraseWeight
             | FieldId::PhraseText
+            | FieldId::PhraseWrong
+            | FieldId::PhraseRight
             | FieldId::VocabularySearch => return,
             FieldId::VoiceApiKey if text.is_empty() => {}
             // 密码框看不见内容，粘贴多了（带上了终端提示符、命令）用户发现不了

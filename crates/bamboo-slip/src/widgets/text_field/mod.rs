@@ -182,6 +182,22 @@ impl<'a> TextField<'a> {
             Style {
                 flex_direction: FlexDirection::Column,
                 flex_shrink: 0.0,
+                size: Size {
+                    width: if multiline {
+                        taffy::Dimension::percent(1.0)
+                    } else {
+                        taffy::Dimension::auto()
+                    },
+                    height: taffy::Dimension::auto(),
+                },
+                min_size: Size {
+                    width: if multiline {
+                        LengthPercentageAuto::length(0.0)
+                    } else {
+                        LengthPercentageAuto::auto()
+                    },
+                    height: LengthPercentageAuto::auto(),
+                },
                 margin: Rect {
                     top: LengthPercentageAuto::length(-lifted),
                     ..Rect::zero()
@@ -216,6 +232,14 @@ impl<'a> TextField<'a> {
                     AlignItems::STRETCH
                 } else {
                     AlignItems::CENTER
+                },
+                min_size: Size {
+                    width: LengthPercentageAuto::length(0.0),
+                    height: LengthPercentageAuto::length(0.0),
+                },
+                overflow: taffy::Point {
+                    x: taffy::Overflow::Hidden,
+                    y: taffy::Overflow::Hidden,
                 },
                 ..Style::default()
             },

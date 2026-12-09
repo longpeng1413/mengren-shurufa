@@ -8,22 +8,34 @@ use qingjian_platform::{Config, export_phrases, import_phrases};
 use super::Settings;
 use crate::i18n::{tr, tr_args};
 use crate::message::FieldId;
-use crate::phrase_editor::PhraseEditor;
+use crate::phrase_editor::{PhraseEditor, PhraseKind, split_replacement};
 
 impl Settings {
     pub(super) fn open_phrase(&mut self, index: Option<usize>) {
-        let (editor, code, weight, text) =
+        let (editor, code, weight, text, wrong, right) =
             match index.and_then(|i| Some((i, self.config.custom_phrases.get(i)?))) {
-                Some((i, phrase)) => (
-                    PhraseEditor::edit(i, phrase),
-                    phrase.code.clone(),
-                    phrase.weight,
-                    phrase.text.clone(),
-                ),
+                Some((i, phrase)) => {
+                    let editor = PhraseEditor::edit(i, phrase);
+                    let (wrong, right) = if editor.kind == PhraseKind::VoiceReplace {
+                        split_replacement(&phrase.text).unwrap_or_default()
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    (
+                        editor,
+                        phrase.code.clone(),
+                        phrase.weight,
+                        phrase.text.clone(),
+                        wrong,
+                        right,
+                    )
+                }
                 None => (
                     PhraseEditor::new(),
                     String::new(),
                     DEFAULT_WEIGHT,
+                    String::new(),
+                    String::new(),
                     String::new(),
                 ),
             };
@@ -32,6 +44,10 @@ impl Settings {
             .insert(FieldId::PhraseWeight, TextEdit::new(weight.to_string()));
         self.fields
             .insert(FieldId::PhraseText, TextEdit::multiline(text));
+        self.fields
+            .insert(FieldId::PhraseWrong, TextEdit::new(wrong));
+        self.fields
+            .insert(FieldId::PhraseRight, TextEdit::new(right));
         self.phrase = Some(editor);
     }
 
@@ -40,6 +56,8 @@ impl Settings {
         self.fields.remove(&FieldId::PhraseCode);
         self.fields.remove(&FieldId::PhraseWeight);
         self.fields.remove(&FieldId::PhraseText);
+        self.fields.remove(&FieldId::PhraseWrong);
+        self.fields.remove(&FieldId::PhraseRight);
     }
 
     /// 存卡片（`delete` 时删掉这条）：整张表校验写回，失败把原因留在卡片里。
@@ -74,6 +92,24 @@ impl Settings {
                 .map(|edit: &TextEdit| edit.text().to_owned())
                 .unwrap_or_default()
         };
+        if editor.kind == PhraseKind::VoiceReplace {
+            let wrong = field(FieldId::PhraseWrong).trim().to_owned();
+            let right = field(FieldId::PhraseRight).trim().to_owned();
+            if wrong.is_empty()
+                || right.is_empty()
+                || wrong == right
+                || wrong.contains(['\n', '\r'])
+                || right.contains(['\n', '\r'])
+            {
+                return Err(tr("phrases.replace_invalid").to_owned());
+            }
+            return Ok(CustomPhrase {
+                code: String::new(),
+                text: format!("{wrong} => {right}"),
+                weight: DEFAULT_WEIGHT,
+                enabled: editor.enabled,
+            });
+        }
         Ok(CustomPhrase {
             code: field(FieldId::PhraseCode).trim().to_owned(),
             text: field(FieldId::PhraseText),

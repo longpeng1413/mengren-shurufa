@@ -163,6 +163,12 @@ impl Engine {
                 count,
                 "语音改错已自动学习"
             );
+        } else {
+            tracing::debug!(
+                typed = %typed_text,
+                erased = trace.erased_chars,
+                "语音改错未匹配到追踪句中的对应词"
+            );
         }
         // 保留 60 秒窗口内的追踪状态，支持同一句话中连续改多个地方
         self.voice_trace = Some(trace);

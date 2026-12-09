@@ -466,3 +466,87 @@ fn break_chain_overwrite_and_near_homophone_correction_all_learn() {
             .any(|(w, r, _)| w == "某人" && r == "猛人")
     );
 }
+
+#[test]
+fn custom_phrase_single_char_and_initial_near_homophone_correction_learn() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    assert_eq!(
+        engine.commit_voice("某人交易时最牛逼的交易软件。"),
+        "某人交易时最牛逼的交易软件。"
+    );
+
+    // 1. 不按退格，先用普通单字候选把句首唯一同声母「某」改打成「猛」
+    let cand_meng = crate::Candidate {
+        text: "猛".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["meng".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    engine.commit(&cand_meng);
+
+    // 2. 不按退格，再通过自定义短语（CandidateKind::Custom）把「时」改打成「是」
+    let cand_shi_custom = crate::Candidate {
+        text: "是".to_owned(),
+        kind: crate::CandidateKind::Custom(1),
+        syllables: Vec::new(),
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    engine.commit(&cand_shi_custom);
+
+    let learned = rules_ref.lock().unwrap();
+    assert!(
+        learned.iter().any(|(w, r, _)| w == "某人" && r == "猛人"),
+        "expected 某人 => 猛人, got {learned:?}"
+    );
+    assert!(
+        learned
+            .iter()
+            .any(|(w, r, _)| w == "交易时" && r == "交易是"),
+        "expected 交易时 => 交易是, got {learned:?}"
+    );
+}
+
+#[test]
+fn explicit_long_hotword_calibrates_single_char_near_homophone() {
+    let dict = test_dict();
+    let pinyin = CharPinyinMap::from_dictionary(&dict);
+    let lm = crate::sentence::NoLanguageModel;
+    let lex = VoiceLexicon::parse("猛人交易\n");
+    let config = VoiceCalibrationConfig::default();
+
+    assert_eq!(
+        calibrate_text(
+            "某人交易时最牛逼的交易软件。",
+            config,
+            &lex,
+            &[],
+            &[],
+            &pinyin,
+            &dict,
+            &lm,
+        ),
+        "猛人交易时最牛逼的交易软件。"
+    );
+    assert_eq!(
+        calibrate_text(
+            "某人说话很好听。",
+            config,
+            &lex,
+            &[],
+            &[],
+            &pinyin,
+            &dict,
+            &lm,
+        ),
+        "某人说话很好听。"
+    );
+}

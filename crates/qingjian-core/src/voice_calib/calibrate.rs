@@ -410,7 +410,13 @@ fn pick_best_candidate<'a>(
 
         let exact_match = pinyin.is_homophone(orig, &entry.chars, false);
         let fuzzy_match = !exact_match && pinyin.is_homophone(orig, &entry.chars, true);
-        if !exact_match && !fuzzy_match {
+        let near_match = !exact_match
+            && !fuzzy_match
+            && entry.tier == Tier::Explicit
+            && len >= 3
+            && !orig_is_lm_word
+            && pinyin.is_near_homophone(orig, &entry.chars);
+        if !exact_match && !fuzzy_match && !near_match {
             continue;
         }
 

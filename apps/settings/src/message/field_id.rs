@@ -16,6 +16,8 @@ pub enum FieldId {
     PhraseCode,
     PhraseWeight,
     PhraseText,
+    PhraseWrong,
+    PhraseRight,
     /// 生词本页的搜索框，不存进配置。
     VocabularySearch,
 }
@@ -49,6 +51,8 @@ impl FieldId {
             Self::PhraseCode => "code",
             Self::PhraseWeight => "weight",
             Self::PhraseText => "text",
+            Self::PhraseWrong => "wrong",
+            Self::PhraseRight => "right",
             Self::VocabularySearch => "vocabulary-search",
         }
     }

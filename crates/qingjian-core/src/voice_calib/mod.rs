@@ -178,6 +178,7 @@ impl VoiceCommitTrace {
             return None;
         }
         let mut found = None;
+        let mut count = 0usize;
         for pos in 0..=(self.chars.len() - len) {
             let window = &self.chars[pos..pos + len];
             let matches = if len >= 2 {
@@ -189,14 +190,33 @@ impl VoiceCommitTrace {
                 && window.iter().all(|c| crate::sentence::is_han(*c))
                 && matches
             {
-                if found.is_some() {
+                count += 1;
+                if count > 1 {
                     // 全句多处同音，无法唯一确定用户删了哪一处
                     return None;
                 }
                 found = Some(pos);
             }
         }
-        found
+        if count == 1 {
+            return found;
+        }
+        // 单字纠错（如 某 -> 猛）：若全句无同音匹配，再放宽为全句唯一同声母汉字
+        if len == 1 {
+            let target = typed_chars[0];
+            let mut initial_found = None;
+            for (pos, &ch) in self.chars.iter().enumerate() {
+                if ch != target && crate::sentence::is_han(ch) && pinyin.shares_initial(ch, target)
+                {
+                    if initial_found.is_some() {
+                        return None;
+                    }
+                    initial_found = Some(pos);
+                }
+            }
+            return initial_found;
+        }
+        None
     }
 }
 
@@ -211,7 +231,8 @@ fn build_contextual_rule(
         let right: String = typed_chars.iter().collect();
         return Some((wrong, right));
     }
-    // 单字纠错：优先取左侧最多 2 个连续汉字作为上下文（如 交易时 => 交易是）
+    // 单字纠错：优先取左侧最多 2 个连续汉字作为上下文（如 交易时 => 交易是）；
+    // 句首单字取右侧 1 个汉字作为上下文（如 某人 => 猛人）。
     let mut left = pos;
     while left > 0 && pos - left < 2 && crate::sentence::is_han(chars[left - 1]) {
         left -= 1;
@@ -219,7 +240,7 @@ fn build_contextual_rule(
     let mut right_end = pos + len;
     if left == pos {
         while right_end < chars.len()
-            && right_end - (pos + len) < 2
+            && right_end - (pos + len) < 1
             && crate::sentence::is_han(chars[right_end])
         {
             right_end += 1;

@@ -82,6 +82,19 @@ impl CharPinyinMap {
             .all(|(&ca, &cb)| self.char_matches(ca, cb, fuzzy))
     }
 
+    /// 两个不同汉字是否共享同一声母（用于单字近音改错，如 `某` vs `猛`）。
+    pub fn shares_initial(&self, a: char, b: char) -> bool {
+        if a == b {
+            return false;
+        }
+        let ra = self.exact_readings(a);
+        let rb = self.exact_readings(b);
+        ra.iter().any(|sa| {
+            let ia = initial_of(sa);
+            !ia.is_empty() && rb.iter().any(|sb| initial_of(sb) == ia)
+        })
+    }
+
     /// 宽松近音匹配：除精确/模糊同音外，允许 `>=2` 字词在其余字相同且仅 1 字不同时，该字共享声母（如 `某人` vs `猛人`）。
     pub fn is_near_homophone(&self, a: &[char], b: &[char]) -> bool {
         if self.is_homophone(a, b, true) {
@@ -103,15 +116,7 @@ impl CharPinyinMap {
             return false;
         };
         let (ca, cb) = (a[idx], b[idx]);
-        if self.char_matches(ca, cb, true) {
-            return true;
-        }
-        let ra = self.exact_readings(ca);
-        let rb = self.exact_readings(cb);
-        ra.iter().any(|sa| {
-            let ia = initial_of(sa);
-            !ia.is_empty() && rb.iter().any(|sb| initial_of(sb) == ia)
-        })
+        self.char_matches(ca, cb, true) || self.shares_initial(ca, cb)
     }
 
     fn char_matches(&self, a: char, b: char, fuzzy: bool) -> bool {

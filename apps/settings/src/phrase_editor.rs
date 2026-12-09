@@ -5,6 +5,30 @@ use qingjian_core::CustomPhrase;
 
 use crate::i18n::tr;
 
+/// 弹窗模式：普通短语/热词，或语音纠错（错词 => 正词）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhraseKind {
+    Normal,
+    VoiceReplace,
+}
+
+/// 若文本符合 `错词 => 正词` 格式，拆出 `(错词, 正词)`。
+pub fn split_replacement(text: &str) -> Option<(String, String)> {
+    if text.contains('\n') || text.contains('\r') {
+        return None;
+    }
+    for arrow in ["=>", "＝＞", "->", "→"] {
+        if let Some((left, right)) = text.split_once(arrow) {
+            let wrong = left.trim();
+            let right = right.trim();
+            if !wrong.is_empty() && !right.is_empty() && wrong != right {
+                return Some((wrong.to_owned(), right.to_owned()));
+            }
+        }
+    }
+    None
+}
+
 /// 编辑中的一条。
 #[derive(Debug, Clone)]
 pub struct PhraseEditor {
@@ -13,6 +37,8 @@ pub struct PhraseEditor {
 
     /// 打开时那一条的样子，保存前比一下有没有被别处改过。
     pub original: Option<CustomPhrase>,
+
+    pub kind: PhraseKind,
 
     pub enabled: bool,
 
@@ -28,6 +54,7 @@ impl PhraseEditor {
         Self {
             index: None,
             original: None,
+            kind: PhraseKind::Normal,
             enabled: true,
             error: None,
             confirm_delete: false,
@@ -35,9 +62,15 @@ impl PhraseEditor {
     }
 
     pub fn edit(index: usize, phrase: &CustomPhrase) -> Self {
+        let kind = if phrase.code.trim().is_empty() && split_replacement(&phrase.text).is_some() {
+            PhraseKind::VoiceReplace
+        } else {
+            PhraseKind::Normal
+        };
         Self {
             index: Some(index),
             original: Some(phrase.clone()),
+            kind,
             enabled: phrase.enabled,
             error: None,
             confirm_delete: false,
@@ -94,6 +127,32 @@ mod tests {
                 .unwrap()
                 .len(),
             3
+        );
+    }
+
+    #[test]
+    fn voice_replacement_detection_and_edit_mode() {
+        assert_eq!(
+            split_replacement("交易时 => 交易是"),
+            Some(("交易时".to_owned(), "交易是".to_owned()))
+        );
+        assert_eq!(
+            split_replacement("某人＝＞猛人"),
+            Some(("某人".to_owned(), "猛人".to_owned()))
+        );
+        assert_eq!(split_replacement("猛人交易"), None);
+        assert_eq!(split_replacement("同词 => 同词"), None);
+
+        let voice_rule = CustomPhrase::new("", "交易时 => 交易是");
+        assert_eq!(
+            PhraseEditor::edit(0, &voice_rule).kind,
+            PhraseKind::VoiceReplace
+        );
+
+        let normal_phrase = CustomPhrase::new("ui", "是");
+        assert_eq!(
+            PhraseEditor::edit(1, &normal_phrase).kind,
+            PhraseKind::Normal
         );
     }
 }

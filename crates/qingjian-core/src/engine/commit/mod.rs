@@ -303,6 +303,7 @@ impl Engine {
                 | CandidateKind::Sentence
                 | CandidateKind::Cloud
                 | CandidateKind::Code
+                | CandidateKind::Custom(_)
         ) {
             self.maybe_learn_voice_correction(&candidate.text);
         } else {

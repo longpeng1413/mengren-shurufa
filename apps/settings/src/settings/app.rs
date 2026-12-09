@@ -96,6 +96,12 @@ impl App for Settings {
             },
             Message::ResetShortcuts => self.reset_shortcuts(),
             Message::OpenPhrase(index) => self.open_phrase(index),
+            Message::SetPhraseKind(kind) => {
+                if let Some(editor) = self.phrase.as_mut() {
+                    editor.kind = kind;
+                    editor.error = None;
+                }
+            }
             Message::SavePhrase => self.save_phrase(false),
             Message::DeletePhrase => {
                 let confirmed = self

@@ -94,6 +94,22 @@ impl TextFlow<'_> {
             targets: Vec::new(),
         };
         if self.text.is_empty() && self.preedit.is_empty() {
+            if self.multiline && !self.placeholder.is_empty() {
+                for (row, line) in self.placeholder.split('\n').enumerate() {
+                    let mut pieces = Vec::new();
+                    if row == 0 && self.focused {
+                        let caret = self.caret(scene)?;
+                        pieces.push(caret);
+                        flow.caret = Some(caret);
+                        flow.targets.push(FlowTarget::Caret(caret));
+                    }
+                    for token in tokens(line) {
+                        pieces.push(self.segment(scene, &line[token], &self.placeholder_style)?);
+                    }
+                    flow.lines.push(self.line(scene, &pieces)?);
+                }
+                return Ok(flow);
+            }
             let mut pieces = Vec::new();
             if self.focused {
                 let caret = self.caret(scene)?;

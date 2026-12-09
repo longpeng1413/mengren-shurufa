@@ -6,12 +6,13 @@ use bamboo_slip::taffy::{
     NodeId, Rect, Size, Style,
 };
 use bamboo_slip::{
-    Button, Checkbox, RenderError, SettingRow, TextField, Ui, Visual, dialog, group, paragraph,
-    section_title,
+    Button, Checkbox, RenderError, Segmented, SettingRow, TextField, Ui, Visual, dialog, group,
+    paragraph, section_title,
 };
 
 use crate::i18n::{tr, tr_args};
 use crate::message::{FieldId, Message};
+use crate::phrase_editor::PhraseKind;
 use crate::support::Feature;
 use crate::view::Page;
 use crate::view::parts::actions::with_notice;
@@ -21,7 +22,7 @@ use crate::view::parts::controls::toggle_info;
 const PREVIEW: usize = 24;
 
 /// 对话框宽度（点）。
-const DIALOG_WIDTH: f32 = 440.0;
+const DIALOG_WIDTH: f32 = 460.0;
 
 pub fn phrases(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
     let theme = &page.theme;
@@ -177,10 +178,12 @@ fn editor(ui: &mut Ui<Message>, page: &Page) -> Result<(), RenderError> {
         return Ok(());
     };
     let fields = &page.settings.fields;
-    let (Some(code), Some(weight), Some(text)) = (
+    let (Some(code), Some(weight), Some(text), Some(wrong), Some(right)) = (
         fields.get(&FieldId::PhraseCode),
         fields.get(&FieldId::PhraseWeight),
         fields.get(&FieldId::PhraseText),
+        fields.get(&FieldId::PhraseWrong),
+        fields.get(&FieldId::PhraseRight),
     ) else {
         return Ok(());
     };
@@ -197,49 +200,92 @@ fn editor(ui: &mut Ui<Message>, page: &Page) -> Result<(), RenderError> {
         },
         &[],
     )?;
-    let code = TextField::new(code)
-        .placeholder(tr("phrases.code_placeholder_optional"))
-        .width(200.0)
-        .build(
-            ui,
-            theme,
-            "phrase-code",
-            |edit| Message::Edit(FieldId::PhraseCode, edit),
-            None,
-            Some(Message::ClosePhrase),
-        )?;
-    let code = SettingRow::new(tr("phrases.code"))
-        .control(code)
-        .build(ui, theme)?;
-    let weight = TextField::new(weight)
-        .placeholder("1–999")
-        .width(80.0)
-        .build(
-            ui,
-            theme,
-            "phrase-weight",
-            |edit| Message::Edit(FieldId::PhraseWeight, edit),
-            None,
-            Some(Message::ClosePhrase),
-        )?;
-    let weight = SettingRow::new(tr("phrases.weight"))
-        .info(tr("phrases.weight_info"))
-        .control(weight)
-        .build(ui, theme)?;
-    let content = TextField::new(text)
-        .placeholder(tr("phrases.text_placeholder_time"))
-        .width(DIALOG_WIDTH - 40.0)
-        .rows(4)
-        .max_rows(12)
-        .build(
-            ui,
-            theme,
-            "phrase-text",
-            |edit| Message::Edit(FieldId::PhraseText, edit),
-            None,
-            Some(Message::ClosePhrase),
-        )?;
-    let mut children = vec![title, code, weight, content];
+    let modes = [tr("phrases.mode_normal"), tr("phrases.mode_replace")];
+    let mode_index = usize::from(editor.kind == PhraseKind::VoiceReplace);
+    let mode = Segmented::new(&modes, mode_index).build(ui, theme, "phrase-kind", |idx| {
+        Message::SetPhraseKind(if idx == 1 {
+            PhraseKind::VoiceReplace
+        } else {
+            PhraseKind::Normal
+        })
+    })?;
+    let mut children = vec![title, mode];
+    if editor.kind == PhraseKind::VoiceReplace {
+        let wrong_field = TextField::new(wrong)
+            .placeholder(tr("phrases.wrong_word_placeholder"))
+            .width(260.0)
+            .build(
+                ui,
+                theme,
+                "phrase-wrong",
+                |edit| Message::Edit(FieldId::PhraseWrong, edit),
+                None,
+                Some(Message::ClosePhrase),
+            )?;
+        let wrong_row = SettingRow::new(tr("phrases.wrong_word"))
+            .control(wrong_field)
+            .build(ui, theme)?;
+        let right_field = TextField::new(right)
+            .placeholder(tr("phrases.right_word_placeholder"))
+            .width(260.0)
+            .build(
+                ui,
+                theme,
+                "phrase-right",
+                |edit| Message::Edit(FieldId::PhraseRight, edit),
+                None,
+                Some(Message::ClosePhrase),
+            )?;
+        let right_row = SettingRow::new(tr("phrases.right_word"))
+            .control(right_field)
+            .build(ui, theme)?;
+        let hint = paragraph(ui, theme, tr("phrases.replace_hint"), None)?;
+        children.extend([wrong_row, right_row, hint]);
+    } else {
+        let code = TextField::new(code)
+            .placeholder(tr("phrases.code_placeholder_optional"))
+            .width(220.0)
+            .build(
+                ui,
+                theme,
+                "phrase-code",
+                |edit| Message::Edit(FieldId::PhraseCode, edit),
+                None,
+                Some(Message::ClosePhrase),
+            )?;
+        let code = SettingRow::new(tr("phrases.code"))
+            .control(code)
+            .build(ui, theme)?;
+        let weight = TextField::new(weight)
+            .placeholder("1–999")
+            .width(80.0)
+            .build(
+                ui,
+                theme,
+                "phrase-weight",
+                |edit| Message::Edit(FieldId::PhraseWeight, edit),
+                None,
+                Some(Message::ClosePhrase),
+            )?;
+        let weight = SettingRow::new(tr("phrases.weight"))
+            .info(tr("phrases.weight_info"))
+            .control(weight)
+            .build(ui, theme)?;
+        let content = TextField::new(text)
+            .placeholder(tr("phrases.text_placeholder_time"))
+            .width(DIALOG_WIDTH - 40.0)
+            .rows(4)
+            .max_rows(12)
+            .build(
+                ui,
+                theme,
+                "phrase-text",
+                |edit| Message::Edit(FieldId::PhraseText, edit),
+                None,
+                Some(Message::ClosePhrase),
+            )?;
+        children.extend([code, weight, content]);
+    }
     if let Some(error) = &editor.error {
         children.push(paragraph(ui, theme, error, None)?);
     }

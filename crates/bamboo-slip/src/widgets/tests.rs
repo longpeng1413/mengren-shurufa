@@ -190,6 +190,58 @@ fn multiline_field_wraps_to_its_width() {
     assert!(capped < line * 4.0, "{capped}");
 }
 
+/// 占位提示文字同样受输入框宽度约束：多行折行、单行不撑破外框。
+#[test]
+fn placeholders_stay_within_field_width() {
+    let interaction = Interaction::<Message>::new();
+    let mut text = TextPainter::new(FontLibrary::system("en").unwrap());
+    let theme = WidgetTheme::new(WidgetColors::LIGHT, 1.0);
+    let mut ui = Ui::new(&interaction);
+    let single_edit = TextEdit::new("");
+    let multi_edit = TextEdit::multiline("");
+    let long_hint = "placeholder word ".repeat(15);
+    let single = TextField::new(&single_edit)
+        .placeholder(&long_hint)
+        .width(160.0)
+        .build(
+            &mut ui,
+            &theme,
+            "single-ph",
+            |_| Message::Toggle,
+            None,
+            None,
+        )
+        .unwrap();
+    let multi = TextField::new(&multi_edit)
+        .placeholder(&long_hint)
+        .width(160.0)
+        .rows(1)
+        .build(&mut ui, &theme, "multi-ph", |_| Message::Toggle, None, None)
+        .unwrap();
+    let root = ui
+        .scene()
+        .node(
+            Style {
+                flex_direction: FlexDirection::Column,
+                align_items: taffy::AlignItems::FLEX_START,
+                ..Style::default()
+            },
+            Visual::Group,
+            &[single, multi],
+        )
+        .unwrap();
+    let (mut scene, _) = ui.finish();
+    layout(&mut scene, root, &mut text);
+    let line = theme
+        .text(theme.font.size - 1.0, 400, theme.colors.text)
+        .line_height;
+    let (_, _, sw, _) = scene.rect_in(single, root).unwrap();
+    let (_, _, mw, mh) = scene.rect_in(multi, root).unwrap();
+    assert!(sw <= 160.5, "single placeholder overflowed: {sw}");
+    assert!(mw <= 160.5, "multi placeholder overflowed: {mw}");
+    assert!(mh > line * 3.0, "multi placeholder did not wrap: {mh}");
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Field {
     Edit(Edit),
