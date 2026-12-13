@@ -48,6 +48,10 @@ pub enum Signal {
     #[cfg(windows)]
     Reconnect,
 
+    /// 跨端语音直输：把本地识别好的句子发往在线设备。
+    #[cfg(windows)]
+    VoiceCast(String),
+
     /// 按了呼出快捷键。
     Hotkey {
         /// 粘贴回去的目标：Windows 是当时的前台窗口（`HWND` 的值），macOS 是前台程序的进程号。

@@ -24,6 +24,7 @@ object ClipboardSync {
     const val KEY_ENABLED = "clipboard_sync"
     const val KEY_NEON = "clipboard_sync_neon"
     const val KEY_DEVICE_NAME = "clipboard_device_name"
+    const val KEY_VOICE_CAST = "clipboard_voice_cast"
 
     private const val POLL_MILLIS = 200
 
@@ -56,6 +57,13 @@ object ClipboardSync {
     fun enabled(context: Context) = Settings.preferences(context).getBoolean(KEY_ENABLED, false)
 
     fun neonEnabled(context: Context) = Settings.preferences(context).getBoolean(KEY_NEON, true)
+
+    fun voiceCastEnabled(context: Context) =
+        enabled(context) && Settings.preferences(context).getBoolean(KEY_VOICE_CAST, false)
+
+    fun setVoiceCastEnabled(context: Context, on: Boolean) {
+        Settings.preferences(context).edit().putBoolean(KEY_VOICE_CAST, on).apply()
+    }
 
     fun addListener(listener: Listener) {
         listeners.add(listener)
@@ -133,6 +141,19 @@ object ClipboardSync {
     fun poke(context: Context) {
         apply(context)
         if (running) runCatching { Native.clipboardSyncPoke() }
+    }
+
+    /** 将语音文字直输到在线设备（后台执行，主线程返回送达设备数）。 */
+    fun sendVoiceText(context: Context, text: String, onResult: (Int) -> Unit) {
+        apply(context)
+        if (!running || text.isBlank()) {
+            main.post { onResult(0) }
+            return
+        }
+        thread(name = "qingjian-voice-cast") {
+            val count = runCatching { Native.clipboardSyncVoiceSend(text) }.getOrDefault(0)
+            main.post { onResult(count) }
+        }
     }
 
     private fun poll(context: Context) {

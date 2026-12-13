@@ -2,6 +2,7 @@ package app.qingjian.inputmethod.voice
 
 import android.content.Context
 import app.qingjian.inputmethod.R
+import app.qingjian.inputmethod.clipboard.sync.ClipboardSync
 import app.qingjian.inputmethod.core.Engine
 import app.qingjian.inputmethod.panel.VoicePanel
 
@@ -26,6 +27,9 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
 
         /** 最终结果上屏（经 Core），替换掉编辑中的那段。 */
         fun commitVoice(text: String)
+
+        /** 仅做词库校准，不上屏到手机输入框（用于语音直输到电脑）。 */
+        fun calibrateVoice(text: String): String
 
         /** 执行输入框的回车动作（发送、搜索）；没有动作时什么都不做。 */
         fun performVoiceAction()
@@ -71,6 +75,9 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
         host.prepareVoice()
         val panel = host.openVoicePanel(this) ?: return false
         panel.holding = holding
+        panel.castAvailable = ClipboardSync.enabled(context)
+        panel.castEnabled = ClipboardSync.voiceCastEnabled(context)
+        panel.castPreview = ""
         this.panel = panel
         after = After.NOTHING
         recognizer = picked
@@ -115,15 +122,38 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
     /** 外面要停（返回键、换输入框、键盘重建）：同撤回。 */
     fun cancel() = onCancel()
 
+    override fun onToggleCast() {
+        val next = !ClipboardSync.voiceCastEnabled(context)
+        ClipboardSync.setVoiceCastEnabled(context, next)
+        panel?.castEnabled = next
+        if (next) host.composeVoice("") else panel?.castPreview = ""
+    }
+
     override fun onPartial(text: String) {
-        if (active) host.composeVoice(text)
+        if (!active) return
+        if (ClipboardSync.voiceCastEnabled(context)) {
+            panel?.castPreview = text
+        } else {
+            host.composeVoice(text)
+        }
     }
 
     override fun onFinal(text: String) {
         val then = after
+        val casting = ClipboardSync.voiceCastEnabled(context)
         end()
         if (text.isBlank()) {
-            host.composeVoice("")
+            if (!casting) host.composeVoice("")
+        } else if (casting) {
+            val calibrated = host.calibrateVoice(text)
+            ClipboardSync.sendVoiceText(context, calibrated) { count ->
+                val msg = if (count > 0) {
+                    context.getString(R.string.voice_cast_sent)
+                } else {
+                    context.getString(R.string.voice_cast_no_peer)
+                }
+                host.toast(msg)
+            }
         } else {
             host.commitVoice(text)
             if (then == After.ACTION) host.performVoiceAction()

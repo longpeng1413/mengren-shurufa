@@ -368,16 +368,22 @@ fn offline(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError
     let status = match &stage {
         Some(Stage::Downloading { .. }) => {
             let (done, total) = settings.voice_download.progress();
+            let speed = settings.voice_download.speed_bps();
             if total > 0 {
                 let percent = done.saturating_mul(100).checked_div(total).unwrap_or(0);
-                tr_args(
+                let base = tr_args(
                     "voice.offline_downloading",
                     &[
                         ("percent", &percent),
                         ("done", &megabytes(done)),
                         ("total", &megabytes(total)),
                     ],
-                )
+                );
+                if speed > 0 {
+                    format!("{base} · {}", format_speed(speed))
+                } else {
+                    base
+                }
             } else {
                 tr("voice.offline_connecting").to_owned()
             }
@@ -473,4 +479,12 @@ fn offline(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError
 
 fn megabytes(bytes: u64) -> String {
     format!("{} MB", (bytes + 524_288) / 1_048_576)
+}
+
+fn format_speed(bps: u64) -> String {
+    if bps >= 1_048_576 {
+        format!("{:.1} MB/s", bps as f64 / 1_048_576.0)
+    } else {
+        format!("{} KB/s", (bps / 1024).max(1))
+    }
 }

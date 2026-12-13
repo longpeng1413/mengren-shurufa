@@ -14,7 +14,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
 };
-use windows::Win32::System::DataExchange::AddClipboardFormatListener;
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, COPYDATASTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -25,8 +25,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW,
     GetWindowThreadProcessId, HWND_MESSAGE, IsWindowVisible, MSG, RegisterClassW,
     RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLIPBOARDUPDATE, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
+    WM_CLIPBOARDUPDATE, WM_COPYDATA, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -42,6 +42,8 @@ const HOTKEY_ID: i32 = 1;
 const PRIVATE_HOTKEY_ID: i32 = 2;
 
 const SEND_HOTKEY_ID: i32 = 3;
+
+const VOICE_CAST_MAGIC: usize = 0x514A_5643;
 
 const WATCH_TIMER: usize = 1;
 
@@ -403,6 +405,25 @@ unsafe extern "system" fn procedure(
                 WM_LBUTTONUP => open_from_tray(),
                 WM_RBUTTONUP => tray_menu(window),
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COPYDATA => {
+            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
+            if cds.dwData == VOICE_CAST_MAGIC
+                && cds.cbData > 0
+                && cds.cbData <= 16 * 1024
+                && !cds.lpData.is_null()
+            {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
+                };
+                if let Ok(text) = std::str::from_utf8(bytes)
+                    && !text.trim().is_empty()
+                {
+                    send(Signal::VoiceCast(text.to_owned()));
+                    return LRESULT(1);
+                }
             }
             LRESULT(0)
         }

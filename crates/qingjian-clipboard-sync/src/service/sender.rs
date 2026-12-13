@@ -14,3 +14,14 @@ impl PrivateSender {
             .is_some_and(|shared| super::private::send_once(shared, secret))
     }
 }
+
+#[derive(Clone)]
+pub struct VoiceTextSender(pub(super) Weak<Shared>);
+
+impl VoiceTextSender {
+    pub fn send(&self, text: String) -> usize {
+        self.0
+            .upgrade()
+            .map_or(0, |shared| super::broadcast_voice_text(&shared, text))
+    }
+}

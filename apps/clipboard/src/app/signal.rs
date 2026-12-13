@@ -36,6 +36,15 @@ impl ClipboardApp {
                     service.reconnect_all();
                 }
             }
+            #[cfg(windows)]
+            Signal::VoiceCast(text) => {
+                if let Some(sender) = self.link.service().map(|s| s.voice_text_sender()) {
+                    std::thread::spawn(move || {
+                        let delivered = sender.send(text);
+                        tracing::info!(delivered, "voice cast sent to peers");
+                    });
+                }
+            }
             Signal::Settings(settings) => {
                 let sync_changed = settings.relay_enabled != self.settings.relay_enabled
                     || settings.private_receive != self.settings.private_receive
@@ -117,6 +126,17 @@ impl ClipboardApp {
     fn handle_sync(&mut self, event: SyncEvent) {
         match event {
             SyncEvent::PhrasesReceived { .. } => self.reload_phrases(),
+            SyncEvent::VoiceTextReceived { peer, text } => {
+                #[cfg(windows)]
+                {
+                    std::thread::spawn(move || {
+                        let ok = crate::system::windows::private::inject_voice_text(&text);
+                        tracing::info!(%peer, chars = text.chars().count(), ok, "remote voice text injected");
+                    });
+                }
+                #[cfg(not(windows))]
+                let _ = (peer, text);
+            }
             SyncEvent::PrivateReceived => {
                 #[cfg(windows)]
                 crate::system::windows::private::received(self.settings.private_auto_fill);

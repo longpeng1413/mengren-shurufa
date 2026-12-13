@@ -15,6 +15,11 @@ pub enum SyncEvent {
     PhrasesReceived {
         count: usize,
     },
+    /// 远端设备发来的实时语音直输文字（不写入剪贴板历史）。
+    VoiceTextReceived {
+        peer: String,
+        text: String,
+    },
     /// 私密事件绝不携带内容。
     PrivateReceived,
 

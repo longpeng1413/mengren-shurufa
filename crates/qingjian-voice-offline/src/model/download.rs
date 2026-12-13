@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -20,6 +20,8 @@ pub struct DownloadProgress {
 
     total: AtomicU64,
 
+    speed_bps: AtomicU64,
+
     cancelled: AtomicBool,
 }
 
@@ -28,6 +30,7 @@ impl DownloadProgress {
         Self {
             received: AtomicU64::new(0),
             total: AtomicU64::new(0),
+            speed_bps: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
         }
     }
@@ -40,6 +43,10 @@ impl DownloadProgress {
         self.total.load(Ordering::Relaxed)
     }
 
+    pub fn speed_bps(&self) -> u64 {
+        self.speed_bps.load(Ordering::Relaxed)
+    }
+
     /// 让正在进行的下载尽快停下（留着半截文件，下次续传）。
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
@@ -49,6 +56,7 @@ impl DownloadProgress {
         self.cancelled.store(false, Ordering::Relaxed);
         self.received.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
+        self.speed_bps.store(0, Ordering::Relaxed);
     }
 
     fn check(&self) -> Result<(), OfflineError> {
@@ -171,19 +179,114 @@ fn download_with_proxy_fallback(
     done: u64,
     progress: &DownloadProgress,
 ) -> Result<(), OfflineError> {
-    let primary = client(proxy)?;
-    match runtime.block_on(fetch(&primary, url, file, partial, done, progress)) {
-        Ok(()) => Ok(()),
-        Err(error)
-            if !proxy.trim().is_empty()
-                && !matches!(error, OfflineError::Cancelled | OfflineError::Integrity) =>
-        {
-            tracing::warn!(%error, "proxy download failed, retrying direct connection");
-            let direct = client("")?;
-            runtime.block_on(fetch(&direct, url, file, partial, done, progress))
+    let routes = candidate_routes(url, proxy);
+    let last_idx = routes.len().saturating_sub(1);
+    let mut last_error = None;
+    for (idx, (target_url, route_proxy)) in routes.into_iter().enumerate() {
+        let http = client(&route_proxy)?;
+        let allow_slow_abort = idx < last_idx;
+        match runtime.block_on(fetch(
+            &http,
+            &target_url,
+            file,
+            partial,
+            done,
+            progress,
+            allow_slow_abort,
+        )) {
+            Ok(()) => return Ok(()),
+            Err(error @ (OfflineError::Cancelled | OfflineError::Integrity)) => return Err(error),
+            Err(error) => {
+                tracing::warn!(%error, url = %target_url, has_proxy = !route_proxy.is_empty(), "model download route failed, trying next");
+                last_error = Some(error);
+            }
         }
-        Err(error) => Err(error),
     }
+    Err(last_error.unwrap_or(OfflineError::Network(
+        "no available download route".to_owned(),
+    )))
+}
+
+fn candidate_routes(url: &str, configured_proxy: &str) -> Vec<(String, String)> {
+    let mut routes = Vec::new();
+    if let Some(proxy) = resolve_proxy(configured_proxy) {
+        routes.push((url.to_owned(), proxy));
+    }
+    if url.starts_with("https://github.com/") {
+        routes.push((format!("https://gh-proxy.com/{url}"), String::new()));
+        routes.push((format!("https://hk.gh-proxy.com/{url}"), String::new()));
+    }
+    routes.push((url.to_owned(), String::new()));
+    routes
+}
+
+fn resolve_proxy(configured: &str) -> Option<String> {
+    if !configured.trim().is_empty() {
+        return Some(normalize_proxy(configured));
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            return Some(normalize_proxy(&val));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(sys) = windows_system_proxy() {
+            return Some(sys);
+        }
+    }
+    None
+}
+
+fn normalize_proxy(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+#[cfg(windows)]
+fn windows_system_proxy() -> Option<String> {
+    let key = windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings")
+        .ok()?;
+    let enabled = key.get_u32("ProxyEnable").ok()?;
+    if enabled != 1 {
+        return None;
+    }
+    let server = key.get_string("ProxyServer").ok()?;
+    parse_windows_proxy_server(&server)
+}
+
+fn parse_windows_proxy_server(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.contains('=') {
+        return Some(normalize_proxy(trimmed));
+    }
+    let mut http = None;
+    for part in trimmed.split(';') {
+        let Some((scheme, addr)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let addr = addr.trim();
+        if addr.is_empty() {
+            continue;
+        }
+        if scheme.eq_ignore_ascii_case("https") {
+            return Some(normalize_proxy(addr));
+        }
+        if scheme.eq_ignore_ascii_case("http") {
+            http = Some(normalize_proxy(addr));
+        }
+    }
+    http
 }
 
 fn extract_tar_bz2(archive: &Path, dest: &Path) -> Result<(), OfflineError> {
@@ -216,6 +319,7 @@ async fn fetch(
     partial: &Path,
     done: u64,
     progress: &DownloadProgress,
+    allow_slow_abort: bool,
 ) -> Result<(), OfflineError> {
     let mut offset = std::fs::metadata(partial).map_or(0, |meta| meta.len());
     if offset > file.size {
@@ -243,10 +347,18 @@ async fn fetch(
         .truncate(offset == 0)
         .open(partial)?;
     let mut received = offset;
+    let started = Instant::now();
+    let mut last_tick = Instant::now();
+    let mut window_bytes: u64 = 0;
+    let mut session_bytes: u64 = 0;
     progress.received.store(done + received, Ordering::Relaxed);
+    progress.speed_bps.store(0, Ordering::Relaxed);
     while let Some(chunk) = response.chunk().await? {
         progress.check()?;
-        received += chunk.len() as u64;
+        let len = chunk.len() as u64;
+        received += len;
+        window_bytes += len;
+        session_bytes += len;
         if received > file.size {
             drop(sink);
             std::fs::remove_file(partial)?;
@@ -254,6 +366,26 @@ async fn fetch(
         }
         sink.write_all(&chunk)?;
         progress.received.store(done + received, Ordering::Relaxed);
+        let tick_elapsed = last_tick.elapsed();
+        if tick_elapsed >= Duration::from_millis(500) {
+            let bps = ((window_bytes as f64) / tick_elapsed.as_secs_f64()) as u64;
+            progress.speed_bps.store(bps, Ordering::Relaxed);
+            window_bytes = 0;
+            last_tick = Instant::now();
+        }
+        if allow_slow_abort {
+            let total_elapsed = started.elapsed();
+            if total_elapsed >= SLOW_CHECK_WINDOW {
+                let avg_bps = ((session_bytes as f64) / total_elapsed.as_secs_f64()) as u64;
+                if avg_bps < MIN_MIRROR_SPEED_BPS {
+                    sink.sync_all()?;
+                    return Err(OfflineError::Network(format!(
+                        "route too slow ({} KB/s), switching",
+                        avg_bps / 1024
+                    )));
+                }
+            }
+        }
     }
     sink.sync_all()?;
     Ok(())
@@ -313,10 +445,35 @@ fn client(proxy: &str) -> Result<reqwest::Client, OfflineError> {
 /// 这么久收不到数据当卡住了。
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// 连续下载这么久仍低于下限速率，自动换下一源断点续传。
+const SLOW_CHECK_WINDOW: Duration = Duration::from_secs(12);
+const MIN_MIRROR_SPEED_BPS: u64 = 150 * 1024;
+
 #[cfg(test)]
 mod tests {
-    use super::verify;
+    use super::{candidate_routes, parse_windows_proxy_server, verify};
     use crate::model::ModelFile;
+
+    #[test]
+    fn candidate_routes_and_proxy_parser() {
+        assert_eq!(
+            parse_windows_proxy_server("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_windows_proxy_server("http=127.0.0.1:8080;https=127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        let url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/a.tar.bz2";
+        let routes = candidate_routes(url, "127.0.0.1:7897");
+        assert_eq!(
+            routes[0],
+            (url.to_owned(), "http://127.0.0.1:7897".to_owned())
+        );
+        assert_eq!(routes[1].0, format!("https://gh-proxy.com/{url}"));
+        assert!(routes[1].1.is_empty());
+        assert_eq!(routes.last().unwrap(), &(url.to_owned(), String::new()));
+    }
 
     #[test]
     fn verify_checks_size_and_hash() {

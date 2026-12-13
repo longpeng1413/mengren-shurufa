@@ -37,6 +37,9 @@ class VoicePanel(
 
         /** 说完了；[act] 是点了右边那块（上屏后执行回车动作），[hide] 是 ⌄（上屏后收起键盘）。 */
         fun onFinish(act: Boolean, hide: Boolean)
+
+        /** 切换「投送到电脑」远程语音直输模式。 */
+        fun onToggleCast()
     }
 
     /** 按着空格说时手指停在哪块上。 */
@@ -64,6 +67,24 @@ class VoicePanel(
 
     var target = Target.NONE
         private set
+
+    var castAvailable = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    var castEnabled = false
+        set(value) {
+            field = value
+            invalidate()
+        }
+
+    var castPreview = ""
+        set(value) {
+            field = value
+            invalidate()
+        }
 
     /** 最近的音量，新的在末尾；波形从右往左流。 */
     private val levels = FloatArray(BARS)
@@ -126,6 +147,12 @@ class VoicePanel(
         canvas.drawRect(0f, 0f, w, h, glow)
 
         drawWave(canvas, h * 0.17f)
+        if (castAvailable) {
+            drawCastPill(canvas, w)
+        }
+        if (castEnabled && castPreview.isNotBlank()) {
+            ink.text(canvas, castPreview.takeLast(22), 13f, palette.text, w / 2, h * 0.30f)
+        }
         drawPad(canvas, Target.CANCEL, "撤回输入")
         drawPad(canvas, Target.ACTION, actionLabel)
         ink.text(canvas, hint(), 13f, palette.gloss, w / 2, arcTop + thickness / 2 + h * 0.09f)
@@ -193,11 +220,36 @@ class VoicePanel(
         }
     }
 
+    private fun drawCastPill(canvas: Canvas, w: Float) {
+        val pillW = ink.dp(124f)
+        val pillH = ink.dp(26f)
+        val top = ink.dp(10f)
+        rect.set(w / 2 - pillW / 2, top, w / 2 + pillW / 2, top + pillH)
+        paint.style = Paint.Style.FILL
+        paint.color = if (castEnabled) palette.brand else withAlpha(palette.surface, 0xCC)
+        canvas.drawRoundRect(rect, pillH / 2, pillH / 2, paint)
+        if (!castEnabled) {
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = ink.dp(1f)
+            paint.color = withAlpha(palette.gloss, 0x55)
+            canvas.drawRoundRect(rect, pillH / 2, pillH / 2, paint)
+            paint.style = Paint.Style.FILL
+        }
+        val label = if (castEnabled) "正在投送到电脑" else "投送到电脑"
+        val color = if (castEnabled) palette.onBrand else palette.text
+        ink.text(canvas, label, 12f, color, w / 2, top + pillH / 2, bold = castEnabled)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.actionMasked != MotionEvent.ACTION_UP || holding || recognizing) return true
         val x = event.x
         val y = event.y
+        if (castAvailable && y in ink.dp(4f)..ink.dp(44f) && abs(x - width / 2f) < ink.dp(72f)) {
+            actions.onToggleCast()
+            Haptics.tap(context)
+            return true
+        }
         val rowY = height - ink.dp(22f)
         val buttonY = height * 0.8f
         val near = ink.dp(32f)

@@ -76,6 +76,9 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
                 ui.toggle(R.string.sync_neon_title, R.string.sync_neon_note, ClipboardSync.neonEnabled(this)) {
                     prefs.edit().putBoolean(ClipboardSync.KEY_NEON, it).apply()
                 },
+                ui.toggle(R.string.sync_voice_cast_title, R.string.sync_voice_cast_note, ClipboardSync.voiceCastEnabled(this)) {
+                    ClipboardSync.setVoiceCastEnabled(this, it)
+                },
             ),
         )
         val files = app.qingjian.inputmethod.clipboard.files.LanFiles

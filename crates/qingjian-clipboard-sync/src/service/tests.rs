@@ -482,3 +482,34 @@ fn poke_pulls_older_timestamp_item_onto_clipboard() {
         let _ = std::fs::remove_dir_all(d);
     }
 }
+
+#[test]
+fn persistent_voice_text_delivers_without_touching_history() {
+    let host = device("voice-cast", "台式机");
+    let phone = device("voice-cast", "笔记本");
+    pair_two(&host, &phone);
+
+    // 等待长连接握手（含 supports_pull 探测）稳定
+    let warmup = Record::text("warmup".to_owned(), 100);
+    add(&phone, warmup.clone());
+    wait_for(
+        &host,
+        |e| matches!(e, SyncEvent::ReceiveFinished { newest: Some(n), .. } if n.id == warmup.stamp.id),
+    );
+
+    let delivered = phone
+        .service
+        .send_voice_text("币安和OKX的BTC合约".to_owned());
+    assert_eq!(delivered, 1);
+    wait_for(
+        &host,
+        |e| matches!(e, SyncEvent::VoiceTextReceived { text, .. } if text == "币安和OKX的BTC合约"),
+    );
+    assert_eq!(host.service.shared.replica.stamps().unwrap().len(), 1);
+
+    let dirs = [host.directory.clone(), phone.directory.clone()];
+    drop((host, phone));
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

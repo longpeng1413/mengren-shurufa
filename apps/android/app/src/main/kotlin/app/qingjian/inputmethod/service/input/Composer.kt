@@ -351,6 +351,10 @@ class Composer(private val engine: Engine, private val host: Host) {
         if (engine.ready && !directInput) apply(engine.commitVoice(text)) else commit(text)
     }
 
+    /** 仅过引擎词库校准，不上屏到手机输入框（用于语音直输到电脑）。 */
+    fun calibrateVoice(text: String): String =
+        if (engine.ready) engine.commitVoice(text).commit.ifEmpty { text } else text
+
     fun select(index: Int) = apply(engine.select(index))
 
     /** 点了拼音行第 [index] 个字之后：光标挪进拼音里，接着敲的字、退格都在那里。 */

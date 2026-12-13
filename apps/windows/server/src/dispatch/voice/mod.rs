@@ -139,6 +139,9 @@ struct Active {
     level_seen: bool,
 
     finish_sent: bool,
+
+    /// 焦点不在本机 TSF 会话时（例如在 UU远程 远控画面内），将识别结果经剪贴板长连接直输给在线设备。
+    remote_cast: bool,
 }
 
 /// 语音运行状态：识别方常驻，一段录音的进行态在其下。
@@ -266,6 +269,8 @@ impl Router {
         let session = self.foreground_session();
         if let Some(session) = session.filter(|id| self.sessions.contains_key(id)) {
             self.handle_voice_start(session);
+        } else if voice_cast_available() && has_paired_sync_peer(dirs::user_dir().as_deref()) {
+            self.handle_remote_voice_start();
         } else {
             tracing::info!(?session, "voice trigger without a Mengren input session");
             self.voice.notice(tr("voice_focus"));
@@ -304,6 +309,62 @@ impl Router {
         self.voice.transcriber.available() && self.voice.capture_factory.is_some()
     }
 
+    fn prepare_offline_hotwords(&mut self) {
+        if self.voice.transcriber_is_offline() {
+            let mut lex = dirs::user_dir()
+                .map(|dir| qingjian_learning::load_voice_lexicon(&dir))
+                .unwrap_or_default();
+            for phrase in self.configured_phrases() {
+                if phrase.enabled {
+                    lex.extend_from_phrase_text(&phrase.text);
+                }
+            }
+            let hotwords = lex.prompt_hotwords(40);
+            self.voice.transcriber.set_hotwords(&hotwords);
+        }
+    }
+
+    fn handle_remote_voice_start(&mut self) {
+        if self.voice.active.is_some() || !self.voice_available() {
+            return;
+        }
+        self.voice.pending = None;
+        let factory = match &self.voice.capture_factory {
+            Some(factory) => Arc::clone(factory),
+            None => return,
+        };
+        let capture = match factory() {
+            Ok(capture) => capture,
+            Err(error) => {
+                tracing::warn!(%error, "remote voice capture could not start");
+                self.voice.notice(&error);
+                return;
+            }
+        };
+        self.end_translation();
+        self.prepare_offline_hotwords();
+        self.voice.transcriber.start(SAMPLE_RATE);
+        self.voice.active = Some(Active {
+            session: SessionId(0),
+            focus: None,
+            capture,
+            partial: String::new(),
+            finished_at: None,
+            started: Instant::now(),
+            peak: 0.0,
+            levels: Vec::new(),
+            level_seen: false,
+            finish_sent: false,
+            remote_cast: true,
+        });
+        self.voice.last_level = 0.0;
+        self.voice.notice_until = None;
+        (self.voice.listening_changed)(true);
+        self.voice.sink.listening("", 0.0, self.voice.hint());
+        self.reconcile_status();
+        tracing::info!(provider = self.voice.provider, "remote voice cast started");
+    }
+
     /// 开始一段语音：开录音、起识别方。已经在听或入口不可用时什么都不做。
     pub(in crate::dispatch) fn handle_voice_start(&mut self, session: SessionId) {
         if self.voice.active.is_some() || !self.voice_available() {
@@ -334,18 +395,7 @@ impl Router {
         };
         self.ensure_focus(session);
         self.end_translation();
-        if self.voice.transcriber_is_offline() {
-            let mut lex = dirs::user_dir()
-                .map(|dir| qingjian_learning::load_voice_lexicon(&dir))
-                .unwrap_or_default();
-            for phrase in self.configured_phrases() {
-                if phrase.enabled {
-                    lex.extend_from_phrase_text(&phrase.text);
-                }
-            }
-            let hotwords = lex.prompt_hotwords(40);
-            self.voice.transcriber.set_hotwords(&hotwords);
-        }
+        self.prepare_offline_hotwords();
         self.voice.transcriber.start(SAMPLE_RATE);
         self.voice.active = Some(Active {
             session,
@@ -358,6 +408,7 @@ impl Router {
             levels: Vec::new(),
             level_seen: false,
             finish_sent: false,
+            remote_cast: false,
         });
         self.voice.last_level = 0.0;
         self.voice.notice_until = None;
@@ -603,6 +654,7 @@ impl Router {
 
         let session = active.session;
         let focus = active.focus;
+        let remote_cast = active.remote_cast;
         let peak = active.peak;
         // 整段几乎是数字静音（隐私设置挡住、静音键、输入音量为 0）：模型给出的任何文字都是瞎猜
         let dead_silence = active.level_seen && peak < DEAD_PEAK;
@@ -657,7 +709,17 @@ impl Router {
                         }));
                     } else {
                         let commit = self.engine.commit_voice(&text);
-                        if self.voice.focus_matches(focus) {
+                        if remote_cast {
+                            let ok = send_voice_cast(&commit);
+                            tracing::info!(
+                                chars = commit.chars().count(),
+                                ok,
+                                "remote voice cast dispatched"
+                            );
+                            if !ok {
+                                self.voice.notice(tr("voice_insert_failed"));
+                            }
+                        } else if self.voice.focus_matches(focus) {
                             tracing::debug!(
                                 ?session,
                                 chars = commit.chars().count(),
@@ -743,6 +805,80 @@ fn exe_dir() -> Option<std::path::PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
+}
+
+fn has_paired_sync_peer(user_dir: Option<&Path>) -> bool {
+    let Some(dir) = user_dir else {
+        return false;
+    };
+    let path = dir.join("clipboard-sync").join("peers.json");
+    std::fs::read_to_string(path).is_ok_and(|raw| raw.contains("\"device_id\""))
+}
+
+#[cfg(windows)]
+fn find_clipboard_listener_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
+    use windows::core::{PCWSTR, w};
+    let hwnd = unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            w!("QingjianClipboardListener"),
+            PCWSTR::null(),
+        )
+    }
+    .ok()?;
+    if hwnd.0.is_null() { None } else { Some(hwnd) }
+}
+
+#[cfg(windows)]
+fn voice_cast_available() -> bool {
+    find_clipboard_listener_window().is_some()
+}
+
+#[cfg(not(windows))]
+fn voice_cast_available() -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn send_voice_cast(text: &str) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
+    };
+    const VOICE_CAST_MAGIC: usize = 0x514A_5643;
+    let Some(hwnd) = find_clipboard_listener_window() else {
+        return false;
+    };
+    let bytes = text.as_bytes();
+    let mut cds = COPYDATASTRUCT {
+        dwData: VOICE_CAST_MAGIC,
+        cbData: u32::try_from(bytes.len()).unwrap_or(0),
+        lpData: bytes.as_ptr() as *mut std::ffi::c_void,
+    };
+    if cds.cbData == 0 {
+        return false;
+    }
+    let mut result = 0usize;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&raw mut cds as isize),
+            SMTO_ABORTIFHUNG,
+            1000,
+            Some(&raw mut result),
+        )
+    };
+    ok.0 != 0 && result == 1
+}
+
+#[cfg(not(windows))]
+fn send_voice_cast(_text: &str) -> bool {
+    false
 }
 
 /// 录音线程报的中途错误；还没松手线程就退了却没留原因（不该发生）时同样按中断处理。

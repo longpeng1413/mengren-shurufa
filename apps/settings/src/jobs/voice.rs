@@ -174,6 +174,17 @@ impl VoiceDownload {
                 }
             })
             .map_err(|error| tr_args("voice.download_no_thread", &[("error", &error)]))?;
+        let ticker = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("qingjian-voice-download-tick".to_owned())
+            .spawn(move || {
+                while !ticker.done.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    if let Some(waker) = &ticker.waker {
+                        waker.wake();
+                    }
+                }
+            });
         self.current = Some(shared);
         Ok(())
     }
@@ -227,6 +238,14 @@ impl VoiceDownload {
             return (0, 0);
         };
         (shared.progress.received(), shared.progress.total())
+    }
+
+    /// 当前实时下载速度（字节/秒）。
+    pub fn speed_bps(&self) -> u64 {
+        let Some(shared) = &self.current else {
+            return 0;
+        };
+        shared.progress.speed_bps()
     }
 }
 

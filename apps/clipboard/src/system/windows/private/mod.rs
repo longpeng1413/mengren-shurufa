@@ -272,6 +272,53 @@ pub(crate) fn input_current() {
     }
 }
 
+/// 把远端语音直输过来的文字通过 Unicode SendInput 打进当前焦点输入框（不碰剪贴板）。
+pub(crate) fn inject_voice_text(text: &str) -> bool {
+    if LOCKED.load(Ordering::SeqCst) || SUSPENDED.load(Ordering::SeqCst) || text.is_empty() {
+        return false;
+    }
+    let until = Instant::now() + Duration::from_millis(250);
+    while [0x10u32, 0x11, 0x12, 0x5B, 0x5C]
+        .iter()
+        .any(|key| super::key_down(*key))
+    {
+        if Instant::now() >= until {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() || focus::is_desktop_or_shell_window(hwnd) {
+        return false;
+    }
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut keys = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            keys.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: flags,
+                        ..KEYBDINPUT::default()
+                    },
+                },
+            });
+        }
+    }
+    for chunk in keys.chunks(64) {
+        let sent = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) } as usize;
+        if sent != chunk.len() {
+            return false;
+        }
+        if keys.len() > 64 {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    true
+}
+
 fn type_into(secret: &qingjian_clipboard_sync::private::Secret, replace: bool) -> bool {
     let units = Zeroizing::new(secret.as_str().encode_utf16().collect::<Vec<_>>());
     let mut keys = Vec::with_capacity(units.len() * 2 + 4);

@@ -20,3 +20,6 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 webpki-roots.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-registry.workspace = true

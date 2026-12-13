@@ -45,6 +45,9 @@ const FRAME_PHRASES_DIGEST: u8 = 10;
 const FRAME_PHRASES_WANT: u8 = 11;
 const FRAME_PHRASES_DATA: u8 = 12;
 const FRAME_PULL_REQ: u8 = 13;
+const FRAME_VOICE_TEXT: u8 = 14;
+const FRAME_VOICE_ACK: u8 = 15;
+const MAX_VOICE_TEXT_BYTES: usize = 16 * 1024;
 
 pub(in crate::service) enum PeerCmd {
     PushClipboard,
@@ -53,6 +56,10 @@ pub(in crate::service) enum PeerCmd {
         generation: u64,
         secret: Arc<Secret>,
         expires: i64,
+        reply: Sender<bool>,
+    },
+    PushVoiceText {
+        text: String,
         reply: Sender<bool>,
     },
     AddressUpdated,
@@ -155,6 +162,23 @@ impl SessionHub {
                 expires,
                 reply: tx,
             })
+            .ok()?;
+        Some(rx)
+    }
+
+    pub fn try_send_voice_text(
+        &self,
+        shared: &Arc<Shared>,
+        device_id: &str,
+        text: String,
+    ) -> Option<Receiver<bool>> {
+        self.sync_peers(shared);
+        let (tx, rx) = channel();
+        let map = lock(&self.peers);
+        let handle = map.get(device_id)?;
+        handle
+            .tx
+            .send(PeerCmd::PushVoiceText { text, reply: tx })
             .ok()?;
         Some(rx)
     }
@@ -411,6 +435,19 @@ fn push_private_frame(
     Ok(ack[1] == 1)
 }
 
+fn push_voice_text_frame(conn: &mut ActiveConn, text: &str) -> Result<bool, SyncError> {
+    if text.is_empty() || text.len() > MAX_VOICE_TEXT_BYTES {
+        return Ok(false);
+    }
+    conn.channel
+        .send(&tagged(FRAME_VOICE_TEXT, text.as_bytes()))?;
+    let ack = conn.channel.receive_limited(8)?;
+    if ack.len() != 2 || ack[0] != FRAME_VOICE_ACK {
+        return Err(SyncError::Protocol("bad voice ack".into()));
+    }
+    Ok(ack[1] == 1)
+}
+
 fn handle_not_paired(shared: &Shared, peer: &Peer) {
     tracing::info!(peer = %peer.name, "peer unpaired this device, forgetting it");
     if let Err(error) = lock(&shared.book).remove(&peer.device_id) {
@@ -591,7 +628,10 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
                         backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
                         match rx.recv_timeout(wait) {
                             Ok(PeerCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                            Ok(PeerCmd::PushPrivate { reply, .. }) => {
+                            Ok(
+                                PeerCmd::PushPrivate { reply, .. }
+                                | PeerCmd::PushVoiceText { reply, .. },
+                            ) => {
                                 // 未建立长连接，通知调用方走快速直连/回退路径
                                 let _ = reply.send(false);
                             }
@@ -648,6 +688,25 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
             continue;
         }
 
+        if let Some(PeerCmd::PushVoiceText { text, reply }) = cmd {
+            if let Some(active) = conn.as_mut()
+                && active.supports_pull
+            {
+                match push_voice_text_frame(active, &text) {
+                    Ok(accepted) => {
+                        let _ = reply.send(accepted);
+                    }
+                    Err(_) => {
+                        conn = None;
+                        let _ = reply.send(false);
+                    }
+                }
+            } else {
+                let _ = reply.send(false);
+            }
+            continue;
+        }
+
         // 合并连续的 PushClipboard，减少重复扫描
         let mut need_clip = matches!(cmd, Some(PeerCmd::PushClipboard));
         let mut need_phrases = matches!(cmd, Some(PeerCmd::PushPhrases));
@@ -670,6 +729,16 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
                         && now_millis() < expires
                         && let Some(active) = conn.as_mut()
                         && let Ok(accepted) = push_private_frame(active, &secret, expires)
+                    {
+                        let _ = reply.send(accepted);
+                    } else {
+                        let _ = reply.send(false);
+                    }
+                }
+                PeerCmd::PushVoiceText { text, reply } => {
+                    if let Some(active) = conn.as_mut()
+                        && active.supports_pull
+                        && let Ok(accepted) = push_voice_text_frame(active, &text)
                     {
                         let _ = reply.send(accepted);
                     } else {
@@ -852,6 +921,27 @@ pub(super) fn respond<S: Read + Write>(
             FRAME_PRIVATE => {
                 let accepted = handle_private_frame(shared, &remote_key, body);
                 channel.send(&[FRAME_PRIVATE_ACK, u8::from(accepted)])?;
+            }
+            FRAME_VOICE_TEXT => {
+                if !lock(&shared.book).contains(&remote_key) {
+                    let _ = channel.send(NOT_PAIRED);
+                    return Err(SyncError::NotPaired);
+                }
+                let accepted = if !body.is_empty()
+                    && body.len() <= MAX_VOICE_TEXT_BYTES
+                    && let Ok(text) = std::str::from_utf8(body)
+                    && !text.trim().is_empty()
+                {
+                    shared.emit(SyncEvent::VoiceTextReceived {
+                        peer: peer.clone(),
+                        text: text.to_owned(),
+                    });
+                    true
+                } else {
+                    false
+                };
+                channel.send(&[FRAME_VOICE_ACK, u8::from(accepted)])?;
+                shared.record_link(&device_id, true);
             }
             FRAME_FULL_SYNC_REQ => {
                 if !lock(&shared.book).contains(&remote_key) {

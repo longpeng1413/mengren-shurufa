@@ -62,6 +62,11 @@ pub fn transcribe(
     text
 }
 
+/// 引擎库报的版本（诊断用）。
+pub fn library_version(config: &OfflineConfig) -> Result<String, OfflineError> {
+    library::api(config.library_dir.as_deref()).map(|api| api.version.clone())
+}
+
 #[cfg(test)]
 mod local_verify {
     use super::*;
@@ -126,9 +131,4 @@ mod local_verify {
         }
         panic!("timeout waiting for Qwen3-ASR Final event");
     }
-}
-
-/// 引擎库报的版本（诊断用）。
-pub fn library_version(config: &OfflineConfig) -> Result<String, OfflineError> {
-    library::api(config.library_dir.as_deref()).map(|api| api.version.clone())
 }

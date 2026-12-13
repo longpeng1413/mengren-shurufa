@@ -28,7 +28,7 @@ pub use event::SyncEvent;
 pub use link::{PeerState, PeerStatus};
 pub use options::SyncOptions;
 pub use received_item::ReceivedItem;
-pub use sender::PrivateSender;
+pub use sender::{PrivateSender, VoiceTextSender};
 pub use state::Nearby;
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -174,6 +174,15 @@ impl SyncService {
             .sessions
             .broadcast(&self.shared, || session::PeerCmd::ForceResync);
         let _ = self.commands.send(Command::SyncAll);
+    }
+
+    pub fn voice_text_sender(&self) -> VoiceTextSender {
+        VoiceTextSender(std::sync::Arc::downgrade(&self.shared))
+    }
+
+    /// 将本地语音识别结果直输到当前在线的已配对设备，不进入剪贴板历史；返回成功送达设备数。
+    pub fn send_voice_text(&self, text: String) -> usize {
+        broadcast_voice_text(&self.shared, text)
     }
 
     /// 这台显示配对码：生成一个新码，旧码作废。
@@ -336,6 +345,37 @@ impl Drop for SyncService {
             let _ = handle.join();
         }
     }
+}
+
+pub(super) fn broadcast_voice_text(shared: &Arc<Shared>, text: String) -> usize {
+    if text.trim().is_empty() {
+        return 0;
+    }
+    let peers = lock(&shared.book).peers().to_vec();
+    if peers.is_empty() {
+        return 0;
+    }
+    std::thread::scope(|scope| {
+        let tasks: Vec<_> = peers
+            .iter()
+            .map(|peer| {
+                let id = peer.device_id.as_str();
+                let body = text.clone();
+                scope.spawn(move || {
+                    shared
+                        .sessions
+                        .try_send_voice_text(shared, id, body)
+                        .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+                        .unwrap_or(false)
+                })
+            })
+            .collect();
+        tasks
+            .into_iter()
+            .map(|t| t.join().unwrap_or(false))
+            .filter(|&ok| ok)
+            .count()
+    })
 }
 
 fn join(shared: &Shared, address: SocketAddr, code: &str) -> Result<String, SyncError> {

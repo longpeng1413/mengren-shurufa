@@ -864,6 +864,8 @@ class QingjianInputMethodService :
 
     override fun commitVoice(text: String) = composer.commitVoice(text)
 
+    override fun calibrateVoice(text: String): String = composer.calibrateVoice(text)
+
     override fun performVoiceAction() {
         if (editor == null && enterLabel != null) performEditorAction()
     }

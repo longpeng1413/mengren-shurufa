@@ -143,6 +143,9 @@ internal object Native {
     /** 切回前台或弹出键盘时主动唤醒双向同步。 */
     external fun clipboardSyncPoke()
 
+    /** 将本机语音文字直输到当前在线的已配对设备，返回送达台数。 */
+    external fun clipboardSyncVoiceSend(text: String): Int
+
     /** 等下一个同步事件（JSON），超时回 null。 */
     external fun clipboardSyncPoll(timeoutMillis: Int): String?
 

@@ -336,9 +336,28 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncPo
     });
 }
 
+/// 将本机语音识别文字直输到当前在线的已配对设备（不写入剪贴板历史）。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncVoiceSend<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    text: JString<'local>,
+) -> jint {
+    let Ok(text) = env.get_string(&text).map(String::from) else {
+        return 0;
+    };
+    catch_unwind(|| {
+        running()
+            .as_ref()
+            .map_or(0, |running| running.service.send_voice_text(text) as jint)
+    })
+    .unwrap_or(0)
+}
+
 fn event_json(event: SyncEvent, reader: Option<&HistoryReplica>) -> serde_json::Value {
     match event {
         SyncEvent::PhrasesReceived { count } => json!({"type":"phrases", "count":count}),
+        SyncEvent::VoiceTextReceived { .. } => json!({"type":"voice_text"}),
         SyncEvent::FileReceived {
             path,
             clipboard_stamp,
