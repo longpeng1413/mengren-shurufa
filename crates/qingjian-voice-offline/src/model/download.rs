@@ -52,6 +52,12 @@ impl DownloadProgress {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
+    #[doc(hidden)]
+    pub fn set_test_progress(&self, received: u64, total: u64) {
+        self.received.store(received, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+
     fn begin(&self, total: u64) {
         self.cancelled.store(false, Ordering::Relaxed);
         self.received.store(0, Ordering::Relaxed);
@@ -183,6 +189,7 @@ fn download_with_proxy_fallback(
     let last_idx = routes.len().saturating_sub(1);
     let mut last_error = None;
     for (idx, (target_url, route_proxy)) in routes.into_iter().enumerate() {
+        progress.check()?;
         let http = client(&route_proxy)?;
         let allow_slow_abort = idx < last_idx;
         match runtime.block_on(fetch(
@@ -213,8 +220,10 @@ fn candidate_routes(url: &str, configured_proxy: &str) -> Vec<(String, String)> 
         routes.push((url.to_owned(), proxy));
     }
     if url.starts_with("https://github.com/") {
-        routes.push((format!("https://gh-proxy.com/{url}"), String::new()));
-        routes.push((format!("https://hk.gh-proxy.com/{url}"), String::new()));
+        routes.push((format!("https://cdn.gh-proxy.org/{url}"), String::new()));
+        routes.push((format!("https://gh-proxy.org/{url}"), String::new()));
+        routes.push((format!("https://hk.gh-proxy.org/{url}"), String::new()));
+        routes.push((format!("https://edgeone.gh-proxy.org/{url}"), String::new()));
     }
     routes.push((url.to_owned(), String::new()));
     routes
@@ -262,6 +271,7 @@ fn windows_system_proxy() -> Option<String> {
     parse_windows_proxy_server(&server)
 }
 
+#[cfg(any(windows, test))]
 fn parse_windows_proxy_server(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -333,7 +343,7 @@ async fn fetch(
     if offset > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
     }
-    let mut response = request.send().await?;
+    let mut response = run_cancellable(progress, request.send()).await?;
     match response.status().as_u16() {
         // 服务器不认 Range：从头来
         200 => offset = 0,
@@ -353,7 +363,7 @@ async fn fetch(
     let mut session_bytes: u64 = 0;
     progress.received.store(done + received, Ordering::Relaxed);
     progress.speed_bps.store(0, Ordering::Relaxed);
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = run_cancellable(progress, response.chunk()).await? {
         progress.check()?;
         let len = chunk.len() as u64;
         received += len;
@@ -389,6 +399,24 @@ async fn fetch(
     }
     sink.sync_all()?;
     Ok(())
+}
+
+async fn run_cancellable<T, F>(progress: &DownloadProgress, fut: F) -> Result<T, OfflineError>
+where
+    F: std::future::Future<Output = Result<T, reqwest::Error>>,
+{
+    let wait_cancel = async {
+        loop {
+            if progress.cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        res = fut => res.map_err(OfflineError::from),
+        _ = wait_cancel => Err(OfflineError::Cancelled),
+    }
 }
 
 fn verify(path: &Path, file: &ModelFile) -> Result<(), OfflineError> {
@@ -431,7 +459,7 @@ fn client(proxy: &str) -> Result<reqwest::Client, OfflineError> {
     let mut builder = reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .https_only(true)
-        .connect_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
         .read_timeout(STALL_TIMEOUT)
         .user_agent("mengren-voice-model");
     if !proxy.trim().is_empty() {
@@ -443,11 +471,11 @@ fn client(proxy: &str) -> Result<reqwest::Client, OfflineError> {
 }
 
 /// 这么久收不到数据当卡住了。
-const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 连续下载这么久仍低于下限速率，自动换下一源断点续传。
-const SLOW_CHECK_WINDOW: Duration = Duration::from_secs(12);
-const MIN_MIRROR_SPEED_BPS: u64 = 150 * 1024;
+const SLOW_CHECK_WINDOW: Duration = Duration::from_secs(10);
+const MIN_MIRROR_SPEED_BPS: u64 = 250 * 1024;
 
 #[cfg(test)]
 mod tests {
@@ -470,7 +498,7 @@ mod tests {
             routes[0],
             (url.to_owned(), "http://127.0.0.1:7897".to_owned())
         );
-        assert_eq!(routes[1].0, format!("https://gh-proxy.com/{url}"));
+        assert_eq!(routes[1].0, format!("https://cdn.gh-proxy.org/{url}"));
         assert!(routes[1].1.is_empty());
         assert_eq!(routes.last().unwrap(), &(url.to_owned(), String::new()));
     }

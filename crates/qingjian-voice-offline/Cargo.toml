@@ -17,7 +17,7 @@ rustls.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros"] }
 tracing.workspace = true
 webpki-roots.workspace = true
 

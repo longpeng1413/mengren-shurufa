@@ -298,6 +298,7 @@ impl App for Settings {
                     );
                     match crate::jobs::voice::remove_model(&root, kind) {
                         Ok(()) => {
+                            self.voice_download.clear_finished();
                             self.notice = Some(("voice", tr("voice.model_removed").to_owned()))
                         }
                         Err(error) => self.notice = Some(("voice", error)),
@@ -314,6 +315,9 @@ impl App for Settings {
             Message::Set(section, key, value) => {
                 self.menu = None;
                 self.write(section, key, value);
+                if section == "voice" && key == "offline_model" {
+                    self.voice_download.clear_finished();
+                }
             }
             Message::SetList(section, key, values) => self.write_list(section, key, &values),
             Message::SetCodeRule(key, value) => {
@@ -431,9 +435,16 @@ impl App for Settings {
         }
         // 离线模型下载：周期性推进进度、结束后收起任务
         changed |= self.voice_download.tick();
-        if self.voice_download.finished() {
-            self.notice = Some(("voice", tr("voice.model_ready").to_owned()));
-            changed = true;
+        match self.voice_download.finished() {
+            crate::jobs::voice::DownloadFinished::Done => {
+                self.notice = Some(("voice", tr("voice.model_ready").to_owned()));
+                changed = true;
+            }
+            crate::jobs::voice::DownloadFinished::Cancelled
+            | crate::jobs::voice::DownloadFinished::Failed => {
+                changed = true;
+            }
+            crate::jobs::voice::DownloadFinished::None => {}
         }
         if let Some(report) = self.import.finish() {
             self.imported(report);

@@ -112,10 +112,20 @@ pub enum Stage {
     Cancelled,
 }
 
+/// 一次下载收尾通知。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadFinished {
+    None,
+    Done,
+    Cancelled,
+    Failed,
+}
+
 struct DownloadShared {
     progress: DownloadProgress,
     stage: Mutex<Stage>,
     done: AtomicBool,
+    settled: AtomicBool,
     waker: Option<Waker>,
 }
 
@@ -152,6 +162,7 @@ impl VoiceDownload {
             progress: DownloadProgress::new(),
             stage: Mutex::new(Stage::Downloading { done: 0, total: 0 }),
             done: AtomicBool::new(false),
+            settled: AtomicBool::new(false),
             waker,
         });
         let worker = Arc::clone(&shared);
@@ -179,7 +190,7 @@ impl VoiceDownload {
             .name("qingjian-voice-download-tick".to_owned())
             .spawn(move || {
                 while !ticker.done.load(Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    std::thread::sleep(std::time::Duration::from_millis(300));
                     if let Some(waker) = &ticker.waker {
                         waker.wake();
                     }
@@ -193,10 +204,13 @@ impl VoiceDownload {
     pub fn cancel(&self) {
         if let Some(shared) = &self.current {
             shared.progress.cancel();
+            if let Some(waker) = &shared.waker {
+                waker.wake();
+            }
         }
     }
 
-    /// 下载中每报一次进度都叫醒窗口：由 `App::wake` 周期性调用。
+    /// 下载中每报一次进度都叫醒窗口：由 `App::wake` 周期性调用（只刷新本帧，绝不自激唤醒）。
     pub fn tick(&mut self) -> bool {
         let Some(shared) = &self.current else {
             return false;
@@ -211,25 +225,47 @@ impl VoiceDownload {
                     total: shared.progress.total(),
                 };
             }
-            if let Some(waker) = &shared.waker {
-                waker.wake();
-            }
             return true;
         }
         false
     }
 
-    /// 收掉结束的任务：`Done` 返回 true（界面切到「已安装」），其余清掉。
-    pub fn finished(&mut self) -> bool {
+    /// 收掉结束的任务：`Done`/`Cancelled` 立即清掉，`Failed` 保留供界面展示错误与重试。
+    pub fn finished(&mut self) -> DownloadFinished {
         let Some(shared) = &self.current else {
-            return false;
+            return DownloadFinished::None;
         };
         if !shared.done.load(Ordering::Relaxed) {
-            return false;
+            return DownloadFinished::None;
         }
-        let done = matches!(self.stage(), Some(Stage::Done));
-        self.current = None;
-        done
+        let stage = shared.stage.lock().ok().map(|guard| guard.clone());
+        match stage {
+            Some(Stage::Done) => {
+                self.current = None;
+                DownloadFinished::Done
+            }
+            Some(Stage::Cancelled) => {
+                self.current = None;
+                DownloadFinished::Cancelled
+            }
+            Some(Stage::Failed(_)) => {
+                if !shared.settled.swap(true, Ordering::Relaxed) {
+                    DownloadFinished::Failed
+                } else {
+                    DownloadFinished::None
+                }
+            }
+            _ => DownloadFinished::None,
+        }
+    }
+
+    /// 切换模型或删除模型时清掉已经结束的旧状态（如上一次失败提示）。
+    pub fn clear_finished(&mut self) {
+        if let Some(shared) = &self.current
+            && shared.done.load(Ordering::Relaxed)
+        {
+            self.current = None;
+        }
     }
 
     /// 下载进度供界面算百分比：返回 `(done, total)`。
@@ -270,4 +306,73 @@ pub fn model_installed(model_root: &std::path::Path, kind: OfflineModelKind) -> 
 /// 要下载的总字节数。
 pub fn model_total_bytes(model_root: &std::path::Path, kind: OfflineModelKind) -> u64 {
     SpeechModel::with_kind(model_root, kind).total_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use bamboo_slip::Waker;
+    use qingjian_voice_offline::DownloadProgress;
+
+    use super::{DownloadFinished, DownloadShared, Stage, VoiceDownload};
+
+    #[test]
+    fn tick_never_reinvokes_waker() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        let progress = DownloadProgress::new();
+        progress.set_test_progress(250, 1000);
+        let mut download = VoiceDownload {
+            current: Some(Arc::new(DownloadShared {
+                progress,
+                stage: Mutex::new(Stage::Downloading { done: 0, total: 0 }),
+                done: AtomicBool::new(false),
+                settled: AtomicBool::new(false),
+                waker: Some(Waker::new(move || {
+                    wakes_clone.fetch_add(1, Ordering::Relaxed);
+                })),
+            })),
+        };
+        for _ in 0..10 {
+            assert!(download.tick());
+        }
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            download.stage(),
+            Some(Stage::Downloading {
+                done: 250,
+                total: 1000
+            })
+        );
+    }
+
+    #[test]
+    fn finished_keeps_failed_and_clears_done_or_cancelled() {
+        let make = |stage: Stage| VoiceDownload {
+            current: Some(Arc::new(DownloadShared {
+                progress: DownloadProgress::new(),
+                stage: Mutex::new(stage),
+                done: AtomicBool::new(true),
+                settled: AtomicBool::new(false),
+                waker: None,
+            })),
+        };
+
+        let mut failed = make(Stage::Failed("timeout".to_owned()));
+        assert_eq!(failed.finished(), DownloadFinished::Failed);
+        assert_eq!(failed.finished(), DownloadFinished::None);
+        assert_eq!(failed.stage(), Some(Stage::Failed("timeout".to_owned())));
+        failed.clear_finished();
+        assert!(failed.stage().is_none());
+
+        let mut done = make(Stage::Done);
+        assert_eq!(done.finished(), DownloadFinished::Done);
+        assert!(done.stage().is_none());
+
+        let mut cancelled = make(Stage::Cancelled);
+        assert_eq!(cancelled.finished(), DownloadFinished::Cancelled);
+        assert!(cancelled.stage().is_none());
+    }
 }
