@@ -27,7 +27,7 @@ impl RelayStream {
         socket
             .get_ref()
             .tcp()
-            .set_read_timeout(Some(super::super::service::IO_TIMEOUT))?;
+            .set_read_timeout(Some(std::time::Duration::from_secs(35)))?;
         Ok(Self {
             socket,
             unread: std::io::Cursor::new(Vec::new()),

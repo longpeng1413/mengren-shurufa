@@ -323,6 +323,19 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncCh
     });
 }
 
+/// 切回前台或弹出键盘时主动唤醒双向同步。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncPoke<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) {
+    let _ = catch_unwind(|| {
+        if let Some(running) = running().as_ref() {
+            running.service.poke();
+        }
+    });
+}
+
 fn event_json(event: SyncEvent, reader: Option<&HistoryReplica>) -> serde_json::Value {
     match event {
         SyncEvent::PhrasesReceived { count } => json!({"type":"phrases", "count":count}),

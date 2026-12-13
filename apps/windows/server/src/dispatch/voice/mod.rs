@@ -334,6 +334,18 @@ impl Router {
         };
         self.ensure_focus(session);
         self.end_translation();
+        if self.voice.transcriber_is_offline() {
+            let mut lex = dirs::user_dir()
+                .map(|dir| qingjian_learning::load_voice_lexicon(&dir))
+                .unwrap_or_default();
+            for phrase in self.configured_phrases() {
+                if phrase.enabled {
+                    lex.extend_from_phrase_text(&phrase.text);
+                }
+            }
+            let hotwords = lex.prompt_hotwords(40);
+            self.voice.transcriber.set_hotwords(&hotwords);
+        }
         self.voice.transcriber.start(SAMPLE_RATE);
         self.voice.active = Some(Active {
             session,
@@ -747,6 +759,7 @@ fn capture_failure(active: &Active) -> Option<String> {
 
 fn old_provider_changed(old: &VoiceConfig, new: &VoiceConfig) -> bool {
     old.provider != new.provider
+        || old.offline_model != new.offline_model
         || old.model_root != new.model_root
         || old.resource_id != new.resource_id
         || old.api_key != new.api_key

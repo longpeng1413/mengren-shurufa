@@ -26,7 +26,8 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
     override fun onStart() {
         super.onStart()
         ClipboardSync.addListener(this)
-        ClipboardSync.apply(this)
+        (application as app.qingjian.inputmethod.QingjianApp).clipboardWatcher.capture()
+        ClipboardSync.poke(this)
         runCatching { Native.clipboardSyncWatch(true) }
         rebuild()
     }
@@ -83,6 +84,20 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
             views += ui.group(null,ui.action(R.string.file_download, file.name) { files.save(this,file) })
         }
         if (!on) return views
+        val power = getSystemService(android.os.PowerManager::class.java)
+        if (power != null && !power.isIgnoringBatteryOptimizations(packageName)) {
+            views += ui.group(null, ui.action(R.string.sync_battery_opt_title, getString(R.string.sync_battery_opt_note)) {
+                val intent = android.content.Intent(
+                    android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    android.net.Uri.parse("package:$packageName"),
+                )
+                runCatching { startActivity(intent) }.onFailure {
+                    runCatching {
+                        startActivity(android.content.Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    }
+                }
+            })
+        }
         views += ui.group(null,ui.toggle(R.string.file_title,R.string.file_limit,Native.lanFileEnabled()) {
             if (!Native.lanFileConfigure("",it)) status=getString(R.string.file_failed)
             rebuild()

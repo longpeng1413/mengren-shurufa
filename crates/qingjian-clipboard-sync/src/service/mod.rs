@@ -168,6 +168,14 @@ impl SyncService {
         let _ = self.commands.send(Command::SyncAll);
     }
 
+    /// 切回前台或弹出键盘时主动唤醒双向同步。
+    pub fn poke(&self) {
+        self.shared
+            .sessions
+            .broadcast(&self.shared, || session::PeerCmd::ForceResync);
+        let _ = self.commands.send(Command::SyncAll);
+    }
+
     /// 这台显示配对码：生成一个新码，旧码作废。
     pub fn begin_pairing(&self) -> Result<String, SyncError> {
         let code = generate_pair_code()?;

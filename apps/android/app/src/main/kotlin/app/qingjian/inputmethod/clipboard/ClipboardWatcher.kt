@@ -48,7 +48,7 @@ class ClipboardWatcher(private val context: Context) {
         if (uri != null) {
             if (uri.authority in setOf("${context.packageName}.clipboard", "${context.packageName}.lanfiles")) return
             if (app.qingjian.inputmethod.clipboard.files.LanFiles.isFile(context, uri)) {
-                if (live && !sensitive(clip.description) && firstSeen(clip.description.timestamp) && app.qingjian.inputmethod.core.Native.lanFileEnabled())
+                if (live && !sensitive(clip.description) && firstSeen(clip.description.timestamp, uri.toString().hashCode()) && app.qingjian.inputmethod.core.Native.lanFileEnabled())
                     app.qingjian.inputmethod.clipboard.files.LanFiles.send(context,uri)
                 return
             }
@@ -67,11 +67,11 @@ class ClipboardWatcher(private val context: Context) {
             return
         }
         if (!settings.recordClipboard) return
-        if (!firstSeen(clip.description.timestamp)) return
         val item = clip.getItemAt(0)
         if (uri?.authority == "${context.packageName}.clipboard") return
         val mime = uri?.let { runCatching { context.contentResolver.getType(it) }.getOrNull() }
         if (uri != null && mime?.startsWith("image/") == true) {
+            if (!firstSeen(clip.description.timestamp, uri.toString().hashCode())) return
             thread(name = "qingjian-clipboard-image") {
                 val directory = java.io.File(ClipboardStore.userDir(context), "clipboard-import").apply { mkdirs() }
                 val stored = ClipboardImports.use(directory) { temporary ->
@@ -98,9 +98,13 @@ class ClipboardWatcher(private val context: Context) {
             }
             return
         }
-        val text = item.text?.toString() ?: return
-        // 同步刚放上来的不再记：记了时刻变新，又传回去，两边来回传
-        if (text != ClipboardSync.lastReceived) {
+        val text = (item.text ?: runCatching { item.coerceToText(context) }.getOrNull())
+            ?.toString()
+            ?.takeIf { it.isNotEmpty() }
+            ?: return
+        if (!firstSeen(clip.description.timestamp, text.hashCode())) return
+        // 3 秒内刚由同步放上来的不再记：防止两边来回传
+        if (!ClipboardSync.isRecentlyReceived(text)) {
             ClipboardStore.add(context, text, settings.clipboardLimit)
             ClipboardSync.changed()
         }
@@ -110,11 +114,14 @@ class ClipboardWatcher(private val context: Context) {
     /** 记进去了一条（剪贴板面板开着时重读）。 */
     var onChanged: (() -> Unit)? = null
 
-    /** 时间戳记在磁盘上：输入法进程会被杀，重起后系统剪贴板里还是那一份。 */
-    private fun firstSeen(timestamp: Long): Boolean {
+    /** 时间戳 + 内容哈希记在磁盘上：兼容部分系统返回 timestamp=0L 的情况。 */
+    private fun firstSeen(timestamp: Long, contentKey: Int): Boolean {
         val prefs = context.getSharedPreferences("clipboard", Context.MODE_PRIVATE)
-        if (prefs.getLong(LAST_SEEN, 0L) == timestamp) return false
-        prefs.edit().putLong(LAST_SEEN, timestamp).apply()
+        val prevTs = prefs.getLong(LAST_SEEN, -1L)
+        val prevHash = prefs.getInt(LAST_SEEN_HASH, 0)
+        val same = prevTs == timestamp && prevHash == contentKey
+        if (same) return false
+        prefs.edit().putLong(LAST_SEEN, timestamp).putInt(LAST_SEEN_HASH, contentKey).apply()
         return true
     }
 
@@ -125,5 +132,6 @@ class ClipboardWatcher(private val context: Context) {
         const val MAX_IMAGE_BYTES = 99_999_999
         const val LAST_PRIVATE = "last_private_timestamp"
         const val LAST_SEEN = "last_seen_timestamp"
+        const val LAST_SEEN_HASH = "last_seen_hash"
     }
 }

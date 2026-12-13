@@ -132,7 +132,12 @@ impl VoiceCommitTrace {
             self.match_tail(&typed_chars, pinyin)
                 .or_else(|| self.match_unique_in_sentence(&typed_chars, pinyin))?
         } else {
-            self.match_unique_in_sentence(&typed_chars, pinyin)?
+            // 未按退格直接重打时，只允许中英混排唯一匹配（如 B安 -> 币安），严禁匹配纯汉字同音或单字
+            if len < 2 {
+                return None;
+            }
+            match_unique_mixed_ascii_han(&self.chars, &typed_chars, pinyin)
+                .or_else(|| match_unique_two_letter_prefix(&self.chars, &typed_chars, pinyin))?
         };
 
         let (wrong, right) =
@@ -226,21 +231,6 @@ impl VoiceCommitTrace {
         }
         if count == 1 {
             return found;
-        }
-        // 单字纠错（如 某 -> 猛）：若全句无同音匹配，再放宽为全句唯一同声母汉字
-        if len == 1 {
-            let target = typed_chars[0];
-            let mut initial_found = None;
-            for (pos, &ch) in self.chars.iter().enumerate() {
-                if ch != target && crate::sentence::is_han(ch) && pinyin.shares_initial(ch, target)
-                {
-                    if initial_found.is_some() {
-                        return None;
-                    }
-                    initial_found = Some((pos, 1));
-                }
-            }
-            return initial_found;
         }
         // 2 字以上纠错：补充中英混排唯一匹配（如 B安 / be安 / B 安 / p安 -> 币安），绝不碰纯英文词如 BTC/OKX
         match_unique_mixed_ascii_han(&self.chars, typed_chars, pinyin)

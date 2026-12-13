@@ -112,6 +112,8 @@
     <string name="page_clipboard_sync">局域网同步</string>
     <string name="sync_enabled_title">局域网同步</string>
     <string name="sync_enabled_note">和同一网络里配对的设备互传复制的文字和图片，不经过服务器。打开后才会被局域网里的设备发现</string>
+    <string name="sync_battery_opt_title">后台实时同步保活</string>
+    <string name="sync_battery_opt_note">魅族/国产系统建议允许忽略电池优化，防止锁屏或切后台断连漏收</string>
     <string name="sync_neon_title">同步时显示霓虹灯</string>
     <string name="sync_neon_note">收到内容时键盘边缘亮一圈光，成功转绿、失败转红后收起</string>
     <string name="sync_this_device">这台设备</string>

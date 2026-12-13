@@ -98,7 +98,41 @@ impl SpeechModel {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let client = client(proxy)?;
+        if let Some(archive) = self.archive {
+            let file = ModelFile {
+                name: archive.file_name,
+                size: archive.size,
+                sha256: archive.sha256,
+            };
+            let partial = dir.join(format!("{}.part", archive.file_name));
+            let archive_path = dir.join(archive.file_name);
+            download_with_proxy_fallback(
+                &runtime,
+                proxy,
+                archive.url,
+                &file,
+                &partial,
+                0,
+                progress,
+            )?;
+            if let Err(error) = verify(&partial, &file) {
+                let _ = std::fs::remove_file(&partial);
+                return Err(error);
+            }
+            if archive_path.exists() {
+                std::fs::remove_file(&archive_path)?;
+            }
+            std::fs::rename(&partial, &archive_path)?;
+            extract_tar_bz2(&archive_path, &dir)?;
+            let _ = std::fs::remove_file(&archive_path);
+            std::fs::write(&marker, b"ok")?;
+            tracing::info!(
+                bytes = archive.size,
+                model = self.kind.id(),
+                "speech archive downloaded and extracted"
+            );
+            return Ok(());
+        }
         let mut done = 0;
         for file in &self.files {
             let target = dir.join(file.name);
@@ -111,7 +145,7 @@ impl SpeechModel {
             }
             let url = format!("{}{}", self.base_url, file.name);
             let partial = dir.join(format!("{}.part", file.name));
-            runtime.block_on(fetch(&client, &url, file, &partial, done, progress))?;
+            download_with_proxy_fallback(&runtime, proxy, &url, file, &partial, done, progress)?;
             if let Err(error) = verify(&partial, file) {
                 let _ = std::fs::remove_file(&partial);
                 return Err(error);
@@ -126,6 +160,53 @@ impl SpeechModel {
         tracing::info!(bytes = done, "speech model downloaded and verified");
         Ok(())
     }
+}
+
+fn download_with_proxy_fallback(
+    runtime: &tokio::runtime::Runtime,
+    proxy: &str,
+    url: &str,
+    file: &ModelFile,
+    partial: &Path,
+    done: u64,
+    progress: &DownloadProgress,
+) -> Result<(), OfflineError> {
+    let primary = client(proxy)?;
+    match runtime.block_on(fetch(&primary, url, file, partial, done, progress)) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if !proxy.trim().is_empty()
+                && !matches!(error, OfflineError::Cancelled | OfflineError::Integrity) =>
+        {
+            tracing::warn!(%error, "proxy download failed, retrying direct connection");
+            let direct = client("")?;
+            runtime.block_on(fetch(&direct, url, file, partial, done, progress))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn extract_tar_bz2(archive: &Path, dest: &Path) -> Result<(), OfflineError> {
+    let mut cmd = std::process::Command::new("tar");
+    cmd.arg("-xjf")
+        .arg(archive)
+        .arg("-C")
+        .arg(dest)
+        .arg("--strip-components=1");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let status = cmd
+        .status()
+        .map_err(|error| OfflineError::Decode(format!("cannot run tar: {error}")))?;
+    if !status.success() {
+        return Err(OfflineError::Decode(format!(
+            "tar extraction failed with status {status}"
+        )));
+    }
+    Ok(())
 }
 
 async fn fetch(

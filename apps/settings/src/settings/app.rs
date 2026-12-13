@@ -270,8 +270,14 @@ impl App for Settings {
             Message::VoiceTest => self.voice_test(),
             Message::VoiceDownloadModel => {
                 let root = self.voice_model_root();
+                let kind = qingjian_voice_offline::OfflineModelKind::from_id(
+                    &self.config.voice.offline_model,
+                );
                 let proxy = self.config.predict.proxy.clone();
-                match self.voice_download.start(&root, &proxy, self.waker.clone()) {
+                match self
+                    .voice_download
+                    .start(&root, kind, &proxy, self.waker.clone())
+                {
                     Ok(()) => {
                         self.notice = Some(("voice", tr("voice.downloading").to_owned()));
                     }
@@ -287,7 +293,10 @@ impl App for Settings {
                     self.voice_remove_armed = true;
                 } else {
                     let root = self.voice_model_root();
-                    match crate::jobs::voice::remove_model(&root) {
+                    let kind = qingjian_voice_offline::OfflineModelKind::from_id(
+                        &self.config.voice.offline_model,
+                    );
+                    match crate::jobs::voice::remove_model(&root, kind) {
                         Ok(()) => {
                             self.notice = Some(("voice", tr("voice.model_removed").to_owned()))
                         }

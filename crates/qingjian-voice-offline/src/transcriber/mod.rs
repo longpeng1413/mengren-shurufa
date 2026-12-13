@@ -5,6 +5,7 @@ mod running;
 mod segmenter;
 mod session;
 
+use std::ffi::CString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
@@ -19,6 +20,8 @@ use running::Running;
 pub struct OfflineTranscriber {
     config: OfflineConfig,
 
+    hotwords_csv: Option<CString>,
+
     current: Option<Running>,
 }
 
@@ -26,6 +29,7 @@ impl OfflineTranscriber {
     pub fn new(config: OfflineConfig) -> Self {
         Self {
             config,
+            hotwords_csv: None,
             current: None,
         }
     }
@@ -43,11 +47,19 @@ impl Transcriber for OfflineTranscriber {
         let (event_sender, events) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let config = self.config.clone();
+        let hotwords_csv = self.hotwords_csv.clone();
         let flag = Arc::clone(&cancelled);
         let spawned = thread::Builder::new()
             .name("mengren-voice-offline".to_owned())
             .spawn(move || {
-                session::run(config, sample_rate, command_receiver, event_sender, flag);
+                session::run(
+                    config,
+                    hotwords_csv,
+                    sample_rate,
+                    command_receiver,
+                    event_sender,
+                    flag,
+                );
             });
         match spawned {
             Ok(_) => {
@@ -97,6 +109,23 @@ impl Transcriber for OfflineTranscriber {
                 ))
             }
         }
+    }
+
+    fn set_hotwords(&mut self, hotwords: &[String]) {
+        if !self.config.model.kind().supports_hotwords() {
+            self.hotwords_csv = None;
+            return;
+        }
+        let cleaned: Vec<String> = hotwords
+            .iter()
+            .map(|w| w.replace([',', '\0', '\r', '\n'], "").trim().to_owned())
+            .filter(|w| !w.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            self.hotwords_csv = None;
+            return;
+        }
+        self.hotwords_csv = CString::new(cleaned.join(",")).ok();
     }
 }
 

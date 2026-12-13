@@ -12,7 +12,7 @@ mod transcriber;
 
 pub use config::OfflineConfig;
 pub use error::OfflineError;
-pub use model::{DownloadProgress, ModelFile, SpeechModel};
+pub use model::{DownloadProgress, ModelFile, OfflineModelKind, SpeechModel};
 pub use transcriber::OfflineTranscriber;
 
 use std::time::{Duration, Instant};
@@ -60,6 +60,72 @@ pub fn transcribe(
     drop(recognizer);
     shared::touch();
     text
+}
+
+#[cfg(test)]
+mod local_verify {
+    use super::*;
+    use qingjian_core::{Transcriber, TranscriptEvent};
+    use std::path::PathBuf;
+
+    #[test]
+    #[ignore = "联网下载 Qwen3-ASR 0.6B (~838 MB) 到本机 %APPDATA% 并实测 sherpa-onnx 加载与热词解码"]
+    fn verify_local_qwen3_asr_load_and_hotwords() {
+        let appdata = std::env::var("APPDATA").expect("APPDATA env");
+        let user_dir = PathBuf::from(&appdata).join("Qingjian");
+        let root = user_dir.join("voice-model");
+        let model = SpeechModel::with_kind(&root, OfflineModelKind::Qwen3Asr0_6B);
+        let progress = DownloadProgress::new();
+        if !model.installed() {
+            model
+                .download("http://127.0.0.1:7897", &progress)
+                .expect("download Qwen3-ASR 0.6B");
+        }
+        assert!(model.installed(), "Qwen3-ASR 0.6B should be installed");
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let sherpa_dir = repo_root.join("target").join("installer").join("sherpa");
+        assert!(
+            sherpa_dir.join("sherpa-onnx-c-api.dll").is_file(),
+            "missing {}",
+            sherpa_dir.display()
+        );
+
+        let config = OfflineConfig::new(model, Some(sherpa_dir));
+        let elapsed = test_recognizer(&config).expect("test_recognizer Qwen3-ASR 0.6B");
+        println!("Qwen3-ASR 0.6B test_recognizer ok in {:?}", elapsed);
+
+        let mut transcriber = OfflineTranscriber::new(config);
+        assert!(transcriber.available());
+        transcriber.set_hotwords(&[
+            "币安".to_owned(),
+            "猛人输入法".to_owned(),
+            "UU远程".to_owned(),
+        ]);
+        transcriber.start(16_000);
+        transcriber.feed(&vec![0i16; 8_000]);
+        transcriber.finish();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while std::time::Instant::now() < deadline {
+            if let Some(ev) = transcriber.poll() {
+                match ev {
+                    TranscriptEvent::Final(text) => {
+                        println!("Qwen3-ASR hotwords decode ok: {text:?}");
+                        return;
+                    }
+                    TranscriptEvent::Error(err) => panic!("transcriber error: {err}"),
+                    TranscriptEvent::Partial(_) => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("timeout waiting for Qwen3-ASR Final event");
+    }
 }
 
 /// 引擎库报的版本（诊断用）。

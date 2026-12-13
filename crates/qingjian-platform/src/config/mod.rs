@@ -88,8 +88,8 @@ pub use third_input_method::ThirdInputMethod;
 pub use transfer::{export_settings, import_settings};
 pub use update::{UpdateChannel, UpdateConfig};
 pub use voice::{
-    DEFAULT_RESOURCE_ID, PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE, VoiceConfig,
-    VoiceHotkey,
+    DEFAULT_RESOURCE_ID, OFFLINE_MODEL_FIRERED, OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE,
+    PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE, VoiceConfig, VoiceHotkey,
 };
 
 /// 用户配置文件（TOML）。所有平台同一份格式，缺省值全部在各分节的 `Default` 里。

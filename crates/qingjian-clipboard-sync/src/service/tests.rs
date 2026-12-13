@@ -450,3 +450,35 @@ fn legacy_peer_without_persistent_mode_falls_back_to_sync() {
     let _ = std::fs::remove_dir_all(pdir);
     let _ = std::fs::remove_dir_all(legacy_dir);
 }
+
+#[test]
+fn poke_pulls_older_timestamp_item_onto_clipboard() {
+    let host = device("clock-skew", "电脑");
+    let phone = device("clock-skew", "手机");
+    pair_two(&host, &phone);
+
+    // 模拟电脑本地已有较新时间戳(2000)的记录，随后手机写入时间戳较旧(1000)的新记录并触发 poke
+    let host_rec = Record::text("host-newer".to_owned(), 2000);
+    add(&host, host_rec.clone());
+    wait_for(
+        &phone,
+        |e| matches!(e, SyncEvent::ReceiveFinished { newest: Some(n), .. } if n.id == host_rec.stamp.id),
+    );
+
+    let phone_rec = Record::text("phone-older-clock".to_owned(), 1000);
+    {
+        let mut r = phone.service.shared.replica.clone();
+        r.apply(phone_rec.clone()).unwrap();
+    }
+    host.service.poke();
+    wait_for(
+        &host,
+        |e| matches!(e, SyncEvent::ReceiveFinished { newest: Some(n), .. } if n.id == phone_rec.stamp.id),
+    );
+
+    let dirs = [host.directory.clone(), phone.directory.clone()];
+    drop((host, phone));
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}

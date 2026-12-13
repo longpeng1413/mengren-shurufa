@@ -113,6 +113,33 @@ impl VoiceLexicon {
             });
         }
     }
+
+    /// 导出供支持原生热词的离线模型（如 Qwen3-ASR）注入的热词列表，自动去重并限制条数。
+    pub fn prompt_hotwords(&self, limit: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |word: &str| {
+            let trimmed = word.trim();
+            if trimmed.chars().count() < 2 || out.len() >= limit {
+                return;
+            }
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_owned());
+            }
+        };
+        for (_, right) in &self.replacements {
+            push_unique(right);
+        }
+        for word in &self.hotwords {
+            push_unique(word);
+        }
+        for word in &self.ascii_hotwords {
+            push_unique(word);
+        }
+        out
+    }
 }
 
 fn is_ascii_proper_noun(word: &str) -> bool {
@@ -124,10 +151,25 @@ fn is_ascii_proper_noun(word: &str) -> bool {
         && word.bytes().any(|b| b.is_ascii_uppercase())
 }
 
+fn trim_rule_edge_punct(text: &str) -> &str {
+    text.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '。' | '，' | '！' | '？' | '；' | '：' | '、' | '.' | ',' | '!' | '?' | ';' | ':'
+            )
+    })
+}
+
 fn split_replacement(line: &str) -> Option<(&str, &str)> {
     for sep in ["=>", "->", "→", "\t", "＝＞", "－＞", "＝>", "=＞"] {
         if let Some((left, right)) = line.split_once(sep) {
-            return Some((left.trim(), right.trim()));
+            let left = trim_rule_edge_punct(left);
+            let right = trim_rule_edge_punct(right);
+            if !left.is_empty() && !right.is_empty() {
+                return Some((left, right));
+            }
+            return None;
         }
     }
     None

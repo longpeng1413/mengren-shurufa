@@ -23,27 +23,87 @@ unsafe impl Send for Recognizer {}
 // SAFETY: 同上，所有经 `&self` 的调用都先拿 `lock`
 unsafe impl Sync for Recognizer {}
 
+/// 传给 [`Recognizer::from_model`] 的模型文件规格。
+pub enum RecognizerModel<'a> {
+    SenseVoice {
+        model: &'a Path,
+        tokens: &'a Path,
+    },
+    Qwen3Asr {
+        conv_frontend: &'a Path,
+        encoder: &'a Path,
+        decoder: &'a Path,
+        tokenizer: &'a Path,
+    },
+    FireRedAsr2Ctc {
+        model: &'a Path,
+        tokens: &'a Path,
+    },
+}
+
 impl Recognizer {
-    /// 按模型文件建识别器；模型约 240 MB，手机上要一两秒，在后台线程调。
-    pub fn new(
+    /// 按指定离线模型规格建识别器。
+    pub fn from_model(
         api: &'static SherpaApi,
-        model: &Path,
-        tokens: &Path,
+        spec: RecognizerModel<'_>,
         threads: i32,
     ) -> Result<Self, OfflineError> {
-        let model = path_string(model)?;
-        let tokens = path_string(tokens)?;
         let mut padded = PaddedConfig::zeroed();
         let config = &mut padded.config;
         config.feat.sample_rate = SAMPLE_RATE as i32;
-        config.feat.feature_dim = 80;
-        config.model.sense_voice.model = model.as_ptr();
-        config.model.sense_voice.language = c"zh".as_ptr();
-        config.model.sense_voice.use_itn = 1;
-        config.model.tokens = tokens.as_ptr();
         config.model.num_threads = threads.max(1);
         config.model.provider = c"cpu".as_ptr();
         config.decoding_method = c"greedy_search".as_ptr();
+
+        // 保持 CString 活着直到 create_recognizer 返回
+        let mut _keep = Vec::<std::ffi::CString>::new();
+        match spec {
+            RecognizerModel::SenseVoice { model, tokens } => {
+                let model = path_string(model)?;
+                let tokens = path_string(tokens)?;
+                config.feat.feature_dim = 80;
+                config.model.sense_voice.model = model.as_ptr();
+                config.model.sense_voice.language = c"zh".as_ptr();
+                config.model.sense_voice.use_itn = 1;
+                config.model.tokens = tokens.as_ptr();
+                _keep.push(model);
+                _keep.push(tokens);
+            }
+            RecognizerModel::Qwen3Asr {
+                conv_frontend,
+                encoder,
+                decoder,
+                tokenizer,
+            } => {
+                let conv_frontend = path_string(conv_frontend)?;
+                let encoder = path_string(encoder)?;
+                let decoder = path_string(decoder)?;
+                let tokenizer = path_string(tokenizer)?;
+                // Qwen3-ASR 内部使用 128 维特征，留 0 让 sherpa-onnx 自行决定
+                config.model.qwen3_asr.conv_frontend = conv_frontend.as_ptr();
+                config.model.qwen3_asr.encoder = encoder.as_ptr();
+                config.model.qwen3_asr.decoder = decoder.as_ptr();
+                config.model.qwen3_asr.tokenizer = tokenizer.as_ptr();
+                config.model.qwen3_asr.max_total_len = 512;
+                config.model.qwen3_asr.max_new_tokens = 160;
+                config.model.qwen3_asr.temperature = 1e-6;
+                config.model.qwen3_asr.top_p = 0.8;
+                config.model.qwen3_asr.seed = 42;
+                _keep.push(conv_frontend);
+                _keep.push(encoder);
+                _keep.push(decoder);
+                _keep.push(tokenizer);
+            }
+            RecognizerModel::FireRedAsr2Ctc { model, tokens } => {
+                let model = path_string(model)?;
+                let tokens = path_string(tokens)?;
+                config.feat.feature_dim = 80;
+                config.model.fire_red_asr_ctc.model = model.as_ptr();
+                config.model.tokens = tokens.as_ptr();
+                _keep.push(model);
+                _keep.push(tokens);
+            }
+        }
         // SAFETY: 配置里的字符串在调用期间活着（库会自己拷一份）；返回空指针表示失败
         let raw = unsafe { (api.create_recognizer)(&padded.config) };
         NonNull::new(raw)
@@ -57,6 +117,16 @@ impl Recognizer {
 
     /// 识别一段（-1..1 的浮点采样）。
     pub fn decode(&self, sample_rate: u32, samples: &[f32]) -> Result<String, OfflineError> {
+        self.decode_with_hotwords(sample_rate, samples, None)
+    }
+
+    /// 识别一段并可选注入逗号分隔的热词（仅支持原生热词的模型如 Qwen3-ASR 生效）。
+    pub fn decode_with_hotwords(
+        &self,
+        sample_rate: u32,
+        samples: &[f32],
+        hotwords_csv: Option<&std::ffi::CStr>,
+    ) -> Result<String, OfflineError> {
         if samples.is_empty() {
             return Ok(String::new());
         }
@@ -73,6 +143,11 @@ impl Recognizer {
                 return Err(OfflineError::Decode("cannot create stream".to_owned()));
             }
             (self.api.accept_waveform)(stream, sample_rate as i32, samples.as_ptr(), length);
+            if let Some(csv) = hotwords_csv
+                && !csv.to_bytes().is_empty()
+            {
+                (self.api.set_stream_option)(stream, c"hotwords".as_ptr(), csv.as_ptr());
+            }
             (self.api.decode)(self.raw.as_ptr(), stream);
             let json = (self.api.result_json)(stream);
             let text = if json.is_null() {

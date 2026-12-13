@@ -18,7 +18,9 @@ impl Settings {
                 .start_volcengine(&config, self.waker.clone())
         } else if config.is_offline() {
             let root = self.voice_model_root();
-            self.voice_test.start_offline(&root, self.waker.clone())
+            let kind = qingjian_voice_offline::OfflineModelKind::from_id(&config.offline_model);
+            self.voice_test
+                .start_offline(&root, kind, self.waker.clone())
         } else {
             Err(tr("voice.not_enabled").to_owned())
         };

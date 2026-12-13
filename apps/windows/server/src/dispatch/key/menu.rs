@@ -180,7 +180,7 @@ impl Router {
     }
 
     /// 配置文件里的自定义短语；没有配置文件（测试）或读不了时为空。
-    pub(super) fn configured_phrases(&self) -> Vec<qingjian_core::CustomPhrase> {
+    pub(in crate::dispatch) fn configured_phrases(&self) -> Vec<qingjian_core::CustomPhrase> {
         self.config_path()
             .and_then(|path| Config::load(path).ok())
             .map(|config| {

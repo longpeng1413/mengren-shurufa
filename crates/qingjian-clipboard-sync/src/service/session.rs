@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 use super::event::SyncEvent;
+use super::received_item::ReceivedItem;
 use super::round::{Watcher, newest_at, peer_name, remember_new_ip, sync_peer as legacy_sync_peer};
 use super::state::{Shared, now_millis};
 use super::{LAN_CONNECT_TIMEOUT, PERSISTENT_IO_TIMEOUT, device_id_of, local_ip, lock};
@@ -27,8 +28,8 @@ use crate::relay::{BoundedReplica, RelayStream};
 use crate::sync::wire::{decode_record, encode_record};
 use crate::sync::{Progress, Replica, wanted};
 
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
-const LEGACY_COOLDOWN: Duration = Duration::from_secs(300);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const LEGACY_COOLDOWN: Duration = Duration::from_secs(30);
 const BACKOFF_MS: [u64; 5] = [300, 800, 2000, 5000, 10000];
 
 const FRAME_PING: u8 = 1;
@@ -43,6 +44,7 @@ const FRAME_METADATA: u8 = 9;
 const FRAME_PHRASES_DIGEST: u8 = 10;
 const FRAME_PHRASES_WANT: u8 = 11;
 const FRAME_PHRASES_DATA: u8 = 12;
+const FRAME_PULL_REQ: u8 = 13;
 
 pub(in crate::service) enum PeerCmd {
     PushClipboard,
@@ -208,6 +210,8 @@ impl Transport {
 struct ActiveConn {
     channel: Transport,
     pushed: HashMap<String, (i64, bool)>,
+    supports_pull: bool,
+    last_remote_newest: Option<i64>,
 }
 
 fn tagged(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -423,19 +427,8 @@ fn try_connect_persistent(shared: &Shared, peer: &Peer) -> Result<ActiveConn, (S
             Ok(ch) => Some(ch),
             Err(SyncError::NotPaired) => return Err((SyncError::NotPaired, false)),
             Err(err) => {
-                // 已经 TCP 建连成功但 Noise/Opening 阶段被对端断开，多半是旧版设备不认 Opening::Persistent
-                if matches!(err, SyncError::Protocol(_) | SyncError::Handshake)
-                    || matches!(
-                        &err,
-                        SyncError::Io(io)
-                            if matches!(
-                                io.kind(),
-                                std::io::ErrorKind::UnexpectedEof
-                                    | std::io::ErrorKind::ConnectionReset
-                                    | std::io::ErrorKind::ConnectionAborted
-                            )
-                    )
-                {
+                // 只有明确收到协议/握手错误才视为旧协议拒连；网络 EOF / ConnectionReset 等断线一律继续走中转与快重连
+                if matches!(err, SyncError::Protocol(_) | SyncError::Handshake) {
                     lan_handshake_rejected = true;
                 }
                 None
@@ -462,6 +455,8 @@ fn try_connect_persistent(shared: &Shared, peer: &Peer) -> Result<ActiveConn, (S
     let mut conn = ActiveConn {
         channel,
         pushed: HashMap::new(),
+        supports_pull: false,
+        last_remote_newest: None,
     };
     let t0 = Instant::now();
     if let Err(err) = send_metadata(shared, &mut conn) {
@@ -472,11 +467,90 @@ fn try_connect_persistent(shared: &Shared, peer: &Peer) -> Result<ActiveConn, (S
     if let Err(err) = send_full_sync(shared, &mut conn) {
         return Err((err, false));
     }
+    // 探测对端是否支持 FRAME_PULL_REQ（旧版仅返回 1 字节 FRAME_PONG，不发送新帧以免断连）
+    if conn.channel.send(&[FRAME_PING]).is_ok()
+        && let Ok(pong) = conn.channel.receive_limited(16)
+        && pong.first().copied() == Some(FRAME_PONG)
+        && pong.len() >= 9
+    {
+        conn.supports_pull = true;
+        let remote_newest = i64::from_le_bytes(pong[1..9].try_into().unwrap());
+        if remote_newest > i64::MIN {
+            conn.last_remote_newest = Some(remote_newest);
+            let _ = pull_missing_from_peer(shared, peer, &mut conn);
+        }
+    }
     let _ = send_phrases(shared, &mut conn);
     lock(&shared.routes).insert(peer.device_id.clone(), relay);
     shared.record_link(&peer.device_id, true);
     shared.record_metrics(&peer.device_id, Some(rtt), true);
     Ok(conn)
+}
+
+/// 主动向对端拉取本地缺失的最新剪贴板记录，实现长连接双向实时同步。
+fn pull_missing_from_peer(
+    shared: &Shared,
+    peer: &Peer,
+    conn: &mut ActiveConn,
+) -> Result<usize, SyncError> {
+    let mut replica = shared.replica.clone();
+    let local_stamps = replica.stamps()?;
+    conn.channel
+        .send(&tagged(FRAME_PULL_REQ, &serde_json::to_vec(&local_stamps)?))?;
+    let first = conn.channel.receive_limited(1 << 20)?;
+    if first.first().copied() != Some(FRAME_FULL_SYNC_WANT) {
+        // 兼容旧版不认 FRAME_PULL_REQ 的对端，静默跳过
+        return Ok(0);
+    }
+    let want: Vec<String> = serde_json::from_slice(&first[1..])?;
+    if want.is_empty() {
+        return Ok(0);
+    }
+    let mut watcher = Watcher::new(shared, peer.name.clone());
+    watcher.observe(Progress::Receiving);
+    let relay = conn.channel.is_relay();
+    let mut filtered = BoundedReplica(&mut replica);
+    let selected: &mut dyn Replica = if relay { &mut filtered } else { filtered.0 };
+    let mut newest_item: Option<(i64, ReceivedItem)> = None;
+    let res: Result<usize, SyncError> = (|| {
+        let mut applied = 0;
+        for id in &want {
+            let msg = conn.channel.receive()?;
+            if msg.first().copied() != Some(FRAME_RECORD) {
+                return Err(SyncError::Protocol("bad pull record".into()));
+            }
+            if msg.len() == 1 {
+                continue;
+            }
+            let record = decode_record(msg[1..].to_vec())?;
+            if &record.stamp.id != id || !record.is_consistent() {
+                return Err(SyncError::Protocol("pull record does not match".into()));
+            }
+            let is_new = selected.record(&record.stamp.id).ok().flatten().is_none();
+            let candidate =
+                (is_new && !record.stamp.deleted && !record.stamp.forgotten).then(|| {
+                    (
+                        record.stamp.at,
+                        ReceivedItem {
+                            id: record.stamp.id.clone(),
+                            kind: record.kind,
+                        },
+                    )
+                });
+            selected.apply(record)?;
+            if let Some((at, item)) = candidate
+                && newest_item
+                    .as_ref()
+                    .is_none_or(|(prev_at, _)| at > *prev_at)
+            {
+                newest_item = Some((at, item));
+            }
+            applied += 1;
+        }
+        Ok(applied)
+    })();
+    watcher.finish_with_item(&res, newest_item.map(|(_, item)| item));
+    res
 }
 
 fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd>) {
@@ -507,6 +581,10 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
                         backoff_idx = 0;
                     } else {
                         shared.record_link(&device_id, false);
+                        // 若未配置中转或中转也失败，顺手尝试一轮旧版短连接同步，但不阻断后续长连接快速重连
+                        if !lock(&shared.relay).enabled {
+                            legacy_sync_peer(&shared, &peer);
+                        }
                         let wait = Duration::from_millis(
                             BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)],
                         );
@@ -617,6 +695,8 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
             let mut switched = ActiveConn {
                 channel: lan_ch,
                 pushed: HashMap::new(),
+                supports_pull: false,
+                last_remote_newest: None,
             };
             if send_metadata(&shared, &mut switched).is_ok()
                 && send_full_sync(&shared, &mut switched).is_ok()
@@ -633,6 +713,9 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
             let result = (|| -> Result<(), SyncError> {
                 if need_resync {
                     send_full_sync(&shared, active)?;
+                    if active.supports_pull {
+                        let _ = pull_missing_from_peer(&shared, &peer, active);
+                    }
                 } else if need_clip {
                     let t0 = Instant::now();
                     push_incremental(&shared, active)?;
@@ -644,10 +727,23 @@ fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd
                 if cmd.is_none() {
                     let t0 = Instant::now();
                     active.channel.send(&[FRAME_PING])?;
-                    if active.channel.receive_limited(8)?.as_slice() != [FRAME_PONG] {
+                    let pong = active.channel.receive_limited(16)?;
+                    if pong.first().copied() != Some(FRAME_PONG) {
                         return Err(SyncError::Protocol("bad pong".into()));
                     }
                     measured_rtt = Some((t0.elapsed().as_millis() as u32).clamp(1, 9999));
+                    if pong.len() >= 9 {
+                        active.supports_pull = true;
+                        let remote_newest = i64::from_le_bytes(pong[1..9].try_into().unwrap());
+                        let local_newest = newest_at(&shared.replica);
+                        if remote_newest > i64::MIN
+                            && (remote_newest > local_newest
+                                || active.last_remote_newest != Some(remote_newest))
+                        {
+                            active.last_remote_newest = Some(remote_newest);
+                            let _ = pull_missing_from_peer(&shared, &peer, active);
+                        }
+                    }
                 }
                 Ok(())
             })();
@@ -717,7 +813,14 @@ pub(super) fn respond<S: Read + Write>(
         let body = &frame[1..];
         match tag {
             FRAME_PING => {
-                channel.send(&[FRAME_PONG])?;
+                if !lock(&shared.book).contains(&remote_key) {
+                    let _ = channel.send(NOT_PAIRED);
+                    return Err(SyncError::NotPaired);
+                }
+                let mut pong = Vec::with_capacity(9);
+                pong.push(FRAME_PONG);
+                pong.extend_from_slice(&newest_at(&replica).to_le_bytes());
+                channel.send(&pong)?;
             }
             FRAME_METADATA => {
                 super::metadata::apply_remote_hello(&remote_key, body, shared)?;
@@ -756,7 +859,6 @@ pub(super) fn respond<S: Read + Write>(
                     return Err(SyncError::NotPaired);
                 }
                 let remote_stamps: Vec<Stamp> = serde_json::from_slice(body)?;
-                let before = newest_at(&replica);
                 let local_stamps = replica.stamps()?;
                 let want = wanted(&local_stamps, &remote_stamps);
                 channel.send(&tagged(FRAME_FULL_SYNC_WANT, &serde_json::to_vec(&want)?))?;
@@ -769,6 +871,7 @@ pub(super) fn respond<S: Read + Write>(
                     } else {
                         filtered.0
                     };
+                    let mut newest_item: Option<(i64, ReceivedItem)> = None;
                     let res: Result<usize, SyncError> = (|| {
                         let mut applied = 0;
                         for id in &want {
@@ -786,14 +889,55 @@ pub(super) fn respond<S: Read + Write>(
                             if &record.stamp.id != id || !announced || !record.is_consistent() {
                                 return Err(SyncError::Protocol("record does not match".into()));
                             }
+                            let is_new = selected.record(&record.stamp.id).ok().flatten().is_none();
+                            let candidate = (is_new
+                                && !record.stamp.deleted
+                                && !record.stamp.forgotten)
+                                .then(|| {
+                                    (
+                                        record.stamp.at,
+                                        ReceivedItem {
+                                            id: record.stamp.id.clone(),
+                                            kind: record.kind,
+                                        },
+                                    )
+                                });
                             selected.apply(record)?;
+                            if let Some((at, item)) = candidate
+                                && newest_item
+                                    .as_ref()
+                                    .is_none_or(|(prev_at, _)| at > *prev_at)
+                            {
+                                newest_item = Some((at, item));
+                            }
                             applied += 1;
                         }
                         Ok(applied)
                     })();
-                    sync_watcher.finish(&res, &replica, before);
+                    sync_watcher.finish_with_item(&res, newest_item.map(|(_, item)| item));
                     res?;
                     channel.send(&[FRAME_ACK])?;
+                }
+                shared.record_link(&device_id, true);
+            }
+            FRAME_PULL_REQ => {
+                if !lock(&shared.book).contains(&remote_key) {
+                    let _ = channel.send(NOT_PAIRED);
+                    return Err(SyncError::NotPaired);
+                }
+                let remote_stamps: Vec<Stamp> = serde_json::from_slice(body)?;
+                let relay = address.is_none();
+                let filtered = BoundedReplica(&mut replica);
+                let selected: &dyn Replica = if relay { &filtered } else { filtered.0 };
+                let local_stamps = selected.stamps()?;
+                let give = wanted(&remote_stamps, &local_stamps);
+                channel.send(&tagged(FRAME_FULL_SYNC_WANT, &serde_json::to_vec(&give)?))?;
+                for id in &give {
+                    if let Ok(Some(record)) = selected.record(id) {
+                        channel.send(&tagged(FRAME_RECORD, &encode_record(&record)?))?;
+                    } else {
+                        channel.send(&[FRAME_RECORD])?;
+                    }
                 }
                 shared.record_link(&device_id, true);
             }
@@ -802,7 +946,6 @@ pub(super) fn respond<S: Read + Write>(
                     let _ = channel.send(NOT_PAIRED);
                     return Err(SyncError::NotPaired);
                 }
-                let before = newest_at(&replica);
                 watcher.observe(Progress::Receiving);
                 let mut filtered = BoundedReplica(&mut replica);
                 let selected: &mut dyn Replica = if address.is_none() {
@@ -810,6 +953,7 @@ pub(super) fn respond<S: Read + Write>(
                 } else {
                     filtered.0
                 };
+                let mut newest_item: Option<ReceivedItem> = None;
                 let res = (|| -> Result<usize, SyncError> {
                     if body.is_empty() {
                         return Ok(0);
@@ -818,10 +962,17 @@ pub(super) fn respond<S: Read + Write>(
                     if !record.is_consistent() {
                         return Err(SyncError::Protocol("inconsistent record".into()));
                     }
+                    let is_new = selected.record(&record.stamp.id).ok().flatten().is_none();
+                    if is_new && !record.stamp.deleted && !record.stamp.forgotten {
+                        newest_item = Some(ReceivedItem {
+                            id: record.stamp.id.clone(),
+                            kind: record.kind,
+                        });
+                    }
                     selected.apply(record)?;
                     Ok(1)
                 })();
-                watcher.finish(&res, &replica, before);
+                watcher.finish_with_item(&res, newest_item);
                 res?;
                 channel.send(&[FRAME_ACK])?;
                 shared.record_link(&device_id, true);

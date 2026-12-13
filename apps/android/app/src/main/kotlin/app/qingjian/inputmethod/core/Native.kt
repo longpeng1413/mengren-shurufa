@@ -140,6 +140,9 @@ internal object Native {
     /** 本机剪贴板内容变了，推给在线的设备。 */
     external fun clipboardSyncChanged()
 
+    /** 切回前台或弹出键盘时主动唤醒双向同步。 */
+    external fun clipboardSyncPoke()
+
     /** 等下一个同步事件（JSON），超时回 null。 */
     external fun clipboardSyncPoll(timeoutMillis: Int): String?
 

@@ -67,3 +67,28 @@ fn correction_store_threshold_promote_and_clear() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sanitize_removes_polluted_tail_and_conflicting_rules() {
+    let dir = temp_dir("sanitize");
+    let path = voice_learned_path(&dir);
+    std::fs::write(
+        &path,
+        format!(
+            "{VOICE_LEARNED_HEADER}\n\
+             不允许\t不允想\t1\t20000\n\
+             个功能\t个功你\t1\t20000\n\
+             某\t猛\t2\t20000\n\
+             交易时\t交易是\t3\t20000\n\
+             交易是\t交易时\t1\t20000\n"
+        ),
+    )
+    .unwrap();
+
+    let store = VoiceCorrectionStore::open(&dir);
+    assert_eq!(
+        store.active_rules(),
+        vec![("交易时".to_owned(), "交易是".to_owned())]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

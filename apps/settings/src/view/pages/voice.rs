@@ -6,7 +6,11 @@ use bamboo_slip::{
     Button, RenderError, Segmented, SettingRow, Stepper, Ui, group, paragraph, section_title,
 };
 
-use qingjian_platform::{PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE};
+use qingjian_platform::{
+    OFFLINE_MODEL_FIRERED, OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE, PROVIDER_NONE,
+    PROVIDER_OFFLINE, PROVIDER_VOLCENGINE,
+};
+use qingjian_voice_offline::OfflineModelKind;
 
 use crate::i18n::{tr, tr_args};
 use crate::jobs::voice::{Stage, model_installed, model_size, model_total_bytes};
@@ -331,14 +335,35 @@ fn volcengine(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderEr
     ])
 }
 
-/// 离线模型：状态、下载 / 取消 / 测试识别 / 删除。
+/// 离线模型：引擎切换、状态、下载 / 取消 / 测试识别 / 删除。
 fn offline(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
     let theme = &page.theme;
     let settings = page.settings;
     let root = settings.voice_model_root();
-    let installed = model_installed(&root);
+    let kind = OfflineModelKind::from_id(&settings.config.voice.offline_model);
+    let installed = model_installed(&root, kind);
     let stage = settings.voice_download.stage();
     let busy = settings.voice_download.busy();
+
+    let kinds = [
+        OFFLINE_MODEL_QWEN3,
+        OFFLINE_MODEL_FIRERED,
+        OFFLINE_MODEL_SENSEVOICE,
+    ];
+    let selected_kind = kinds.iter().position(|id| *id == kind.id()).unwrap_or(0);
+    let kind_choice = choice(
+        ui,
+        page,
+        "voice-offline-kind",
+        &kinds,
+        kinds[selected_kind],
+        |id| match id {
+            OFFLINE_MODEL_QWEN3 => tr("voice.offline_kind_qwen3"),
+            OFFLINE_MODEL_FIRERED => tr("voice.offline_kind_firered"),
+            _ => tr("voice.offline_kind_sensevoice"),
+        },
+        |id| Message::set("voice", "offline_model", id),
+    )?;
 
     let status = match &stage {
         Some(Stage::Downloading { .. }) => {
@@ -360,14 +385,17 @@ fn offline(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError
         Some(Stage::Failed(error)) => error.clone(),
         Some(Stage::Cancelled) | Some(Stage::Done) | None if installed => tr_args(
             "voice.offline_installed",
-            &[("size", &megabytes(model_size(&root)))],
+            &[("size", &megabytes(model_size(&root, kind)))],
         ),
         Some(Stage::Cancelled) | Some(Stage::Done) | None => tr_args(
             "voice.offline_missing",
-            &[("total", &megabytes(model_total_bytes(&root)))],
+            &[("total", &megabytes(model_total_bytes(&root, kind)))],
         ),
     };
     let mut rows = vec![
+        SettingRow::new(tr("voice.offline_kind"))
+            .control(kind_choice)
+            .build(ui, theme)?,
         SettingRow::new(tr("voice.offline_model"))
             .detail(&status)
             .build(ui, theme)?,
@@ -418,7 +446,7 @@ fn offline(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError
         )?);
     }
 
-    if !downloading && (installed || model_size(&root) > 0) {
+    if !downloading && (installed || model_size(&root, kind) > 0) {
         let armed = settings.voice_remove_armed;
         let mut remove = Button::new(if armed {
             tr("voice.offline_delete_confirm")

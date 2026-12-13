@@ -7,7 +7,9 @@ use qingjian_core::{NoTranscriber, Transcriber};
 use qingjian_platform::VoiceConfig;
 use qingjian_platform::windows_text::tr;
 use qingjian_voice::{VolcengineConfig, VolcengineTranscriber};
-use qingjian_voice_offline::{OfflineConfig, OfflineError, OfflineTranscriber, SpeechModel};
+use qingjian_voice_offline::{
+    OfflineConfig, OfflineError, OfflineModelKind, OfflineTranscriber, SpeechModel,
+};
 
 /// 离线引擎库（随 Server exe 同目录）；库名按平台由 qingjian-voice-offline 内部决定。
 /// 传目录而不是文件，让它按 `sherpa-onnx-c-api.dll` / `.so` / `.dylib` 找。
@@ -18,7 +20,11 @@ pub fn build(
 ) -> Box<dyn Transcriber> {
     if config.is_offline() {
         let offline = offline_config(config, user_dir, exe_dir);
-        tracing::info!(root = %offline.model.root().display(), "语音识别：本机离线（SenseVoice）");
+        tracing::info!(
+            root = %offline.model.root().display(),
+            model = offline.model.kind().id(),
+            "语音识别：本机离线"
+        );
         if offline.model.installed() {
             qingjian_voice_offline::warmup_offline(offline.clone());
         }
@@ -68,8 +74,9 @@ fn offline_config(
     user_dir: Option<&Path>,
     exe_dir: Option<&Path>,
 ) -> OfflineConfig {
+    let kind = OfflineModelKind::from_id(&config.offline_model);
     OfflineConfig::new(
-        SpeechModel::new(model_root(config, user_dir)),
+        SpeechModel::with_kind(model_root(config, user_dir), kind),
         exe_dir.map(Path::to_path_buf),
     )
 }

@@ -23,6 +23,9 @@ pub trait Transcriber: Send {
 
     /// 取一件已经发生的事，没有返回 `None`。
     fn poll(&mut self) -> Option<TranscriptEvent>;
+
+    /// 注入本机离线模型的热词列表（不支持热词的实现可忽略）。
+    fn set_hotwords(&mut self, _hotwords: &[String]) {}
 }
 
 /// 不识别：还没有接任何识别方式时用，[`Transcriber::available`] 为 `false`。

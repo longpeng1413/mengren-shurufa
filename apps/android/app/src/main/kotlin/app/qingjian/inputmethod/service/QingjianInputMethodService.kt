@@ -414,9 +414,8 @@ class QingjianInputMethodService :
         // 网络可能换了（「只在 Wi-Fi 下使用」）
         syncCloud()
         clipboardWatcher.capture()
-        // 进程可能刚被系统杀过又拉起，或开关刚改过；顺便补一轮
-        ClipboardSync.apply(this)
-        ClipboardSync.changed()
+        // 进程可能刚被系统杀过又拉起，或开关刚改过；顺便唤醒双向同步
+        ClipboardSync.poke(this)
         privateUiHandler.removeCallbacks(privateHintRefresh)
         privateUiHandler.post(privateHintRefresh)
     }
@@ -434,6 +433,8 @@ class QingjianInputMethodService :
     override fun onWindowShown() {
         super.onWindowShown()
         AppLog.info("window shown")
+        clipboardWatcher.capture()
+        ClipboardSync.poke(this)
         privateUiHandler.removeCallbacks(privateHintRefresh)
         privateUiHandler.post(privateHintRefresh)
     }

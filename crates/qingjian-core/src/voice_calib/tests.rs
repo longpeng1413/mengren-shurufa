@@ -420,7 +420,7 @@ fn break_chain_overwrite_and_near_homophone_correction_all_learn() {
         .with_language_model(Box::new(MockLm))
         .with_voice_learner(Box::new(learner));
 
-    // 1. 鼠标点进句中触发 break_chain 后，不按退格直接选中覆盖改「是」也应学到 交易时 => 交易是
+    // 1. 鼠标点进句中触发 break_chain 后，未按退格直接覆盖纯汉字不再误学（防正常续打污染词库）；按退格后才学到
     assert_eq!(
         engine.commit_voice("猛人交易时最牛逼的交易软件"),
         "猛人交易时最牛逼的交易软件"
@@ -434,6 +434,10 @@ fn break_chain_overwrite_and_near_homophone_correction_all_learn() {
         translation: None,
         aux_code: None,
     };
+    engine.commit(&cand_shi);
+    assert!(rules_ref.lock().unwrap().is_empty());
+
+    engine.note_backspace();
     engine.commit(&cand_shi);
     assert!(
         rules_ref
@@ -482,7 +486,7 @@ fn custom_phrase_single_char_and_initial_near_homophone_correction_learn() {
         "某人交易时最牛逼的交易软件。"
     );
 
-    // 1. 不按退格，先用普通单字候选把句首唯一同声母「某」改打成「猛」
+    // 1. 未按退格直接打单字「猛」或自定义短语「是」，不再靠单字同声母或纯汉字无退格猜词误学
     let cand_meng = crate::Candidate {
         text: "猛".to_owned(),
         kind: crate::CandidateKind::Chinese,
@@ -492,8 +496,11 @@ fn custom_phrase_single_char_and_initial_near_homophone_correction_learn() {
         aux_code: None,
     };
     engine.commit(&cand_meng);
+    assert!(rules_ref.lock().unwrap().is_empty());
 
-    // 2. 不按退格，再通过自定义短语（CandidateKind::Custom）把「时」改打成「是」
+    // 2. 退格删字后，通过自定义短语（CandidateKind::Custom）把「时」改打成「是」可正常学到
+    engine.commit_voice("猛人交易时最牛逼的交易软件。");
+    engine.note_backspace();
     let cand_shi_custom = crate::Candidate {
         text: "是".to_owned(),
         kind: crate::CandidateKind::Custom(1),
@@ -505,10 +512,6 @@ fn custom_phrase_single_char_and_initial_near_homophone_correction_learn() {
     engine.commit(&cand_shi_custom);
 
     let learned = rules_ref.lock().unwrap();
-    assert!(
-        learned.iter().any(|(w, r, _)| w == "某人" && r == "猛人"),
-        "expected 某人 => 猛人, got {learned:?}"
-    );
     assert!(
         learned
             .iter()
@@ -677,4 +680,43 @@ fn two_letter_ascii_before_han_auto_learns_without_touching_btc_okx() {
         !learned.iter().any(|(w, _, _)| w == "BTC" || w == "OKX"),
         "must not mislearn BTC/OKX: {learned:?}"
     );
+}
+
+#[test]
+fn no_backspace_does_not_mislearn_pure_han_and_trims_rule_punct() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    // 1. 未按退格直接续打纯汉字（不允许 -> 不允想 / 的时候 -> 的时后），绝不误学
+    engine.commit_voice("不允许这样做");
+    let cand_xiang = crate::Candidate {
+        text: "想".to_owned(),
+        kind: crate::CandidateKind::Chinese,
+        syllables: vec!["xiang".to_owned()],
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    engine.commit(&cand_xiang);
+    assert!(rules_ref.lock().unwrap().is_empty());
+
+    // 2. 带句末标点的词库规则（悠悠远程。 => UU远程），在句中也能命中
+    let lex = VoiceLexicon::parse("悠悠远程。 => UU远程\n");
+    assert_eq!(
+        lex.replacements,
+        vec![("悠悠远程".to_owned(), "UU远程".to_owned())]
+    );
+    engine.set_voice_lexicon(lex);
+    assert_eq!(
+        engine.commit_voice("打开悠悠远程连接电脑"),
+        "打开UU远程连接电脑"
+    );
+
+    // 3. prompt_hotwords 去重并过滤单字
+    let lex2 = VoiceLexicon::parse("悠悠远程。 => UU远程\nA\n币安\nUU远程\n");
+    let hotwords = lex2.prompt_hotwords(10);
+    assert_eq!(hotwords, vec!["UU远程".to_owned(), "币安".to_owned()]);
 }

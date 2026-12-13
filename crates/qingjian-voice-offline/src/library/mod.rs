@@ -23,6 +23,7 @@ type AcceptWaveform = unsafe extern "C" fn(*mut c_void, i32, *const f32, i32);
 type Decode = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type ResultJson = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 type DestroyResultJson = unsafe extern "C" fn(*const c_char);
+type SetStreamOption = unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char);
 type Version = unsafe extern "C" fn() -> *const c_char;
 
 /// 加载好的库与用到的几个函数。进程里只加载一次，之后一直留着（卸载 onnxruntime 不安全，也省不了多少内存）。
@@ -42,6 +43,8 @@ pub struct SherpaApi {
     pub result_json: ResultJson,
 
     pub destroy_result_json: DestroyResultJson,
+
+    pub set_stream_option: SetStreamOption,
 
     pub version: String,
 
@@ -106,6 +109,7 @@ fn load(library_dir: Option<&Path>) -> Result<SherpaApi, OfflineError> {
             decode: *library.get(b"SherpaOnnxDecodeOfflineStream\0")?,
             result_json: *library.get(b"SherpaOnnxGetOfflineStreamResultAsJson\0")?,
             destroy_result_json: *library.get(b"SherpaOnnxDestroyOfflineStreamResultJson\0")?,
+            set_stream_option: *library.get(b"SherpaOnnxOfflineStreamSetOption\0")?,
             version,
             _library: library,
             _onnxruntime: onnxruntime,

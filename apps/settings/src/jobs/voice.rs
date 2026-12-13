@@ -9,7 +9,9 @@ use bamboo_slip::Waker;
 use qingjian_platform::VoiceConfig;
 use qingjian_voice::VolcengineConfig;
 use qingjian_voice::volcengine;
-use qingjian_voice_offline::{DownloadProgress, OfflineConfig, OfflineError, SpeechModel};
+use qingjian_voice_offline::{
+    DownloadProgress, OfflineConfig, OfflineError, OfflineModelKind, SpeechModel,
+};
 
 use crate::i18n::{tr, tr_args};
 
@@ -49,13 +51,17 @@ impl VoiceTest {
     pub fn start_offline(
         &mut self,
         model_root: &std::path::Path,
+        kind: OfflineModelKind,
         waker: Option<Waker>,
     ) -> Result<(), String> {
-        let model = SpeechModel::new(model_root);
+        let model = SpeechModel::with_kind(model_root, kind);
         if !model.installed() {
             return Err(tr("voice.offline_missing").to_owned());
         }
-        let offline = OfflineConfig::new(model, None);
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(std::path::Path::to_path_buf));
+        let offline = OfflineConfig::new(model, exe_dir);
         self.launch(waker, move || {
             qingjian_voice_offline::test_recognizer(&offline)
                 .map(|elapsed| tr_args("voice.test_ok", &[("ms", &elapsed.as_millis())]))
@@ -134,13 +140,14 @@ impl VoiceDownload {
     pub fn start(
         &mut self,
         model_root: &std::path::Path,
+        kind: OfflineModelKind,
         proxy: &str,
         waker: Option<Waker>,
     ) -> Result<(), String> {
         if SpeechModel::downloading() {
             return Err(tr("voice.download_busy").to_owned());
         }
-        let model = SpeechModel::new(model_root);
+        let model = SpeechModel::with_kind(model_root, kind);
         let shared = Arc::new(DownloadShared {
             progress: DownloadProgress::new(),
             stage: Mutex::new(Stage::Downloading { done: 0, total: 0 }),
@@ -223,25 +230,25 @@ impl VoiceDownload {
     }
 }
 
-/// 删除离线模型：先放掉进程里加载着的识别器，再删目录。
-pub fn remove_model(model_root: &std::path::Path) -> Result<(), String> {
+/// 删除离线模型：先放掉进程里加载着的识别器，再删当前模型目录。
+pub fn remove_model(model_root: &std::path::Path, kind: OfflineModelKind) -> Result<(), String> {
     qingjian_voice_offline::release_shared();
-    SpeechModel::new(model_root)
+    SpeechModel::with_kind(model_root, kind)
         .delete()
         .map_err(|error| error.to_string())
 }
 
 /// 模型占用字节数。
-pub fn model_size(model_root: &std::path::Path) -> u64 {
-    SpeechModel::new(model_root).size()
+pub fn model_size(model_root: &std::path::Path, kind: OfflineModelKind) -> u64 {
+    SpeechModel::with_kind(model_root, kind).size()
 }
 
 /// 模型是否装好。
-pub fn model_installed(model_root: &std::path::Path) -> bool {
-    SpeechModel::new(model_root).installed()
+pub fn model_installed(model_root: &std::path::Path, kind: OfflineModelKind) -> bool {
+    SpeechModel::with_kind(model_root, kind).installed()
 }
 
 /// 要下载的总字节数。
-pub fn model_total_bytes(model_root: &std::path::Path) -> u64 {
-    SpeechModel::new(model_root).total_bytes()
+pub fn model_total_bytes(model_root: &std::path::Path, kind: OfflineModelKind) -> u64 {
+    SpeechModel::with_kind(model_root, kind).total_bytes()
 }

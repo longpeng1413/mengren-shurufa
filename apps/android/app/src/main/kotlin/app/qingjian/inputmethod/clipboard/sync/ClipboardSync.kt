@@ -40,10 +40,16 @@ object ClipboardSync {
     fun privateDelivery(peer: String): Boolean? = privateDeliveries[peer]
     private var discovery: NsdDiscovery? = null
 
-    /** 刚由同步放上系统剪贴板的文字：监听到它不再记一遍，不然时刻变新又传回去，两边来回传。 */
+    /** 刚由同步放上系统剪贴板的文字：3 秒内监听到它不再记一遍，不然时刻变新又传回去，两边来回传。 */
     @Volatile
     var lastReceived: String? = null
         private set
+
+    @Volatile
+    private var lastReceivedAt: Long = 0L
+
+    fun isRecentlyReceived(text: String): Boolean =
+        text == lastReceived && (System.currentTimeMillis() - lastReceivedAt) < 3_000L
 
     val isRunning get() = running
 
@@ -123,6 +129,12 @@ object ClipboardSync {
         if (running) runCatching { Native.clipboardSyncChanged() }
     }
 
+    /** 切回前台或弹出键盘时主动唤醒双向同步。 */
+    fun poke(context: Context) {
+        apply(context)
+        if (running) runCatching { Native.clipboardSyncPoke() }
+    }
+
     private fun poll(context: Context) {
         val self = Thread.currentThread()
         while (running && poller === self) {
@@ -159,6 +171,7 @@ object ClipboardSync {
     /** 输入法在后台也可以写系统剪贴板；读才受限。 */
     private fun putOnClipboard(context: Context, text: String) {
         lastReceived = text
+        lastReceivedAt = System.currentTimeMillis()
         main.post {
             runCatching {
                 context.getSystemService(ClipboardManager::class.java)

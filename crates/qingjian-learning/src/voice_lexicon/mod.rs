@@ -144,12 +144,19 @@ impl VoiceCorrectionStore {
                 dirty: false,
             },
             Ok(Some(source)) => {
-                let entries = parse_learned(&source);
-                Self {
+                let raw_entries = parse_learned(&source);
+                let raw_len = raw_entries.len();
+                let entries = sanitize_learned_entries(raw_entries);
+                let cleaned = entries.len() != raw_len;
+                let mut store = Self {
                     entries,
                     path: Some(path),
-                    dirty: false,
+                    dirty: cleaned,
+                };
+                if cleaned {
+                    let _ = store.save();
                 }
+                store
             }
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "语音自学习文件读不了，本次只在内存里记");
@@ -344,6 +351,34 @@ fn parse_learned(source: &str) -> Vec<VoiceLearnedEntry> {
             .then_with(|| a.wrong.cmp(&b.wrong))
     });
     entries
+}
+
+/// 清理历史误学脏规则：单字同声母误匹配、count==1 仅尾字不同误学、以及正反互相冲突的词条。
+fn sanitize_learned_entries(entries: Vec<VoiceLearnedEntry>) -> Vec<VoiceLearnedEntry> {
+    let mut kept = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        let wrong_chars: Vec<char> = entry.wrong.chars().collect();
+        let right_chars: Vec<char> = entry.right.chars().collect();
+        if wrong_chars.len() <= 1 || right_chars.len() <= 1 {
+            continue;
+        }
+        // 仅尾字不同且只出现过 1 次（如 `不允许 -> 不允想`、`个功能 -> 个功你`）
+        if entry.count <= 1
+            && wrong_chars.len() == right_chars.len()
+            && wrong_chars[..wrong_chars.len() - 1] == right_chars[..right_chars.len() - 1]
+        {
+            continue;
+        }
+        // 存在反向规则且当前条次数不占优时丢弃
+        let has_stronger_reverse = entries.iter().any(|other| {
+            other.wrong == entry.right && other.right == entry.wrong && other.count >= entry.count
+        });
+        if has_stronger_reverse {
+            continue;
+        }
+        kept.push(entry.clone());
+    }
+    kept
 }
 
 fn current_unix_day() -> u64 {

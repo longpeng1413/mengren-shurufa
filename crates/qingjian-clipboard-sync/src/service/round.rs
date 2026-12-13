@@ -310,6 +310,21 @@ impl<'a> Watcher<'a> {
         }
     }
 
+    pub(super) fn finish_with_item(
+        &self,
+        result: &Result<usize, SyncError>,
+        newest: Option<ReceivedItem>,
+    ) {
+        if self.started.is_none() {
+            return;
+        }
+        let peer = self.peer.clone();
+        self.shared.emit(match result {
+            Ok(_) => SyncEvent::ReceiveFinished { peer, newest },
+            Err(_) => SyncEvent::ReceiveFailed { peer },
+        });
+    }
+
     pub(super) fn finish(
         &self,
         result: &Result<usize, SyncError>,

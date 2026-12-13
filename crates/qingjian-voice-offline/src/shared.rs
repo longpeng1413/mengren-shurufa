@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::recognizer::Recognizer;
+use crate::model::OfflineModelKind;
+use crate::recognizer::{Recognizer, RecognizerModel};
 use crate::{OfflineConfig, OfflineError, library};
 
 struct Loaded {
@@ -34,15 +35,54 @@ pub fn acquire(config: &OfflineConfig) -> Result<Arc<Recognizer>, OfflineError> 
         return Ok(Arc::clone(&loaded.recognizer));
     }
     let started = Instant::now();
-    let recognizer = Arc::new(Recognizer::new(
-        api,
-        &config.model.model_path(),
-        &config.model.tokens_path(),
-        config.threads,
-    )?);
+    let model = &config.model;
+    let recognizer = match model.kind() {
+        OfflineModelKind::SenseVoice => {
+            let m = model.model_path();
+            let t = model.tokens_path();
+            Recognizer::from_model(
+                api,
+                RecognizerModel::SenseVoice {
+                    model: &m,
+                    tokens: &t,
+                },
+                config.threads,
+            )?
+        }
+        OfflineModelKind::Qwen3Asr0_6B => {
+            let conv_frontend = model.conv_frontend_path();
+            let encoder = model.encoder_path();
+            let decoder = model.decoder_path();
+            let tokenizer = model.tokenizer_dir();
+            Recognizer::from_model(
+                api,
+                RecognizerModel::Qwen3Asr {
+                    conv_frontend: &conv_frontend,
+                    encoder: &encoder,
+                    decoder: &decoder,
+                    tokenizer: &tokenizer,
+                },
+                config.threads,
+            )?
+        }
+        OfflineModelKind::FireRedAsr2Ctc => {
+            let m = model.model_path();
+            let t = model.tokens_path();
+            Recognizer::from_model(
+                api,
+                RecognizerModel::FireRedAsr2Ctc {
+                    model: &m,
+                    tokens: &t,
+                },
+                config.threads,
+            )?
+        }
+    };
+    let recognizer = Arc::new(recognizer);
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
         threads = config.threads,
+        model = model.kind().id(),
         "offline speech model loaded"
     );
     *shared = Some(Loaded {

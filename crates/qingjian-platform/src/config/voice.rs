@@ -18,6 +18,13 @@ pub const PROVIDER_VOLCENGINE: &str = "volcengine";
 /// 豆包按时长计费的资源 ID（缺省）。
 pub const DEFAULT_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
 
+/// 离线语音模型：Qwen3-ASR 0.6B int8（Windows 默认，支持原生热词与高精中英混说）。
+pub const OFFLINE_MODEL_QWEN3: &str = "qwen3-asr-0.6b";
+/// 离线语音模型：FireRedASR2-CTC int8（中英极速）。
+pub const OFFLINE_MODEL_FIRERED: &str = "firered-asr2";
+/// 离线语音模型：SenseVoice int8（轻量旧版 / Android 默认）。
+pub const OFFLINE_MODEL_SENSEVOICE: &str = "sensevoice";
+
 /// `[voice]`：语音识别的服务、密钥、触发方式。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -62,10 +69,25 @@ pub struct VoiceConfig {
     /// 是否开启口语顺滑（自动清理句首或停顿处的「嗯、啊、那个、就是说」等语气词，缺省关）。
     #[serde(default)]
     pub smooth_colloquial: bool,
+
+    /// 本机离线语音模型 ID（Windows 默认 `qwen3-asr-0.6b`，支持 `firered-asr2` / `sensevoice`）。
+    #[serde(default = "default_offline_model")]
+    pub offline_model: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_offline_model() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        OFFLINE_MODEL_QWEN3.to_owned()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        OFFLINE_MODEL_SENSEVOICE.to_owned()
+    }
 }
 
 impl Default for VoiceConfig {
@@ -83,6 +105,7 @@ impl Default for VoiceConfig {
             use_user_words: true,
             auto_learn: true,
             smooth_colloquial: false,
+            offline_model: default_offline_model(),
         }
     }
 }
