@@ -120,7 +120,11 @@ mod local_verify {
             if let Some(ev) = transcriber.poll() {
                 match ev {
                     TranscriptEvent::Final(text) => {
-                        println!("Qwen3-ASR hotwords decode ok: {text:?}");
+                        println!("Qwen3-ASR silent safety decode ok (no echo): {text:?}");
+                        assert!(
+                            text.is_empty(),
+                            "pure silence must not echo hotwords: {text:?}"
+                        );
                         return;
                     }
                     TranscriptEvent::Error(err) => panic!("transcriber error: {err}"),

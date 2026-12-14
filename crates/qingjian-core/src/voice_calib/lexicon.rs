@@ -114,12 +114,15 @@ impl VoiceLexicon {
         }
     }
 
-    /// 导出供支持原生热词的离线模型（如 Qwen3-ASR）注入的热词列表，自动去重并限制条数。
+    /// 导出供支持原生热词的离线模型（如 Qwen3-ASR）注入的热词列表，自动过滤虚词片段并限制条数。
     pub fn prompt_hotwords(&self, limit: usize) -> Vec<String> {
         let mut out = Vec::new();
         let mut push_unique = |word: &str| {
             let trimmed = word.trim();
-            if trimmed.chars().count() < 2 || out.len() >= limit {
+            if trimmed.chars().count() < 2
+                || is_noisy_hotword_fragment(trimmed)
+                || out.len() >= limit
+            {
                 return;
             }
             if !out
@@ -140,6 +143,17 @@ impl VoiceLexicon {
         }
         out
     }
+}
+
+fn is_noisy_hotword_fragment(word: &str) -> bool {
+    const EDGE_PARTICLES: [char; 8] = ['的', '了', '和', '与', '在', '是', '着', '过'];
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() <= 4
+        && (EDGE_PARTICLES.contains(&chars[0]) || EDGE_PARTICLES.contains(&chars[chars.len() - 1]))
+    {
+        return true;
+    }
+    false
 }
 
 fn is_ascii_proper_noun(word: &str) -> bool {

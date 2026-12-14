@@ -161,6 +161,26 @@ pub const MAX_SEGMENT: usize = 20;
 /// 切点不早于第几秒（太早切出的段太短，上下文不够）。
 const MIN_CUT: usize = 10;
 
+/// 判断一段音频里是否包含真实人声（至少 100ms 有效声音且峰值 >= -35 dBFS），防止纯静音喂给大模型产生幻觉。
+pub fn has_speech(samples: &[f32], sample_rate: u32) -> bool {
+    let rate = sample_rate.max(1) as usize;
+    let frame = (rate / 50).max(1);
+    let mut max_peak = 0.0f32;
+    let mut voiced_frames = 0usize;
+    let mut idx = 0;
+    while idx + frame <= samples.len() {
+        let peak = samples[idx..idx + frame]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        max_peak = max_peak.max(peak);
+        if peak >= 0.015 {
+            voiced_frames += 1;
+        }
+        idx += frame;
+    }
+    max_peak >= 0.018 && voiced_frames * 20 >= 100
+}
+
 /// 自回归模型停顿切句阈值：攒够这么久且末尾有足够安静才切。
 const PAUSE_MIN_SEGMENT_SECS: f32 = 3.2;
 const PAUSE_MIN_MS: usize = 420;
@@ -169,7 +189,7 @@ const AUTOREGRESSIVE_MIN_CUT: usize = 5;
 
 #[cfg(test)]
 mod tests {
-    use super::{Segmenter, join, quietest};
+    use super::{Segmenter, has_speech, join, quietest};
 
     #[test]
     fn joins_chinese_directly_and_english_with_space() {
@@ -226,5 +246,19 @@ mod tests {
         let mut quiet = Segmenter::new(rate);
         quiet.push(&vec![100i16; 4000]);
         assert!(quiet.split_on_pause().is_none());
+    }
+
+    #[test]
+    fn has_speech_rejects_silence_and_single_click_pulse() {
+        let rate = 1000;
+        assert!(!has_speech(&vec![0.0f32; 2000], rate));
+        assert!(!has_speech(&vec![0.005f32; 2000], rate));
+        let mut click = vec![0.0f32; 2000];
+        click[100..120].fill(0.2);
+        assert!(!has_speech(&click, rate));
+
+        let mut speech = vec![0.0f32; 1000];
+        speech[200..450].fill(0.1);
+        assert!(has_speech(&speech, rate));
     }
 }

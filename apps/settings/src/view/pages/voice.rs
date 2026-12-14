@@ -7,8 +7,8 @@ use bamboo_slip::{
 };
 
 use qingjian_platform::{
-    OFFLINE_MODEL_FIRERED, OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE, PROVIDER_NONE,
-    PROVIDER_OFFLINE, PROVIDER_VOLCENGINE,
+    OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE, PROVIDER_NONE, PROVIDER_OFFLINE,
+    PROVIDER_VOLCENGINE,
 };
 use qingjian_voice_offline::OfflineModelKind;
 
@@ -345,11 +345,7 @@ fn offline(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError
     let stage = settings.voice_download.stage();
     let busy = settings.voice_download.busy();
 
-    let kinds = [
-        OFFLINE_MODEL_QWEN3,
-        OFFLINE_MODEL_FIRERED,
-        OFFLINE_MODEL_SENSEVOICE,
-    ];
+    let kinds = [OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE];
     let selected_kind = kinds.iter().position(|id| *id == kind.id()).unwrap_or(0);
     let kind_choice = choice(
         ui,
@@ -359,7 +355,6 @@ fn offline(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError
         kinds[selected_kind],
         |id| match id {
             OFFLINE_MODEL_QWEN3 => tr("voice.offline_kind_qwen3"),
-            OFFLINE_MODEL_FIRERED => tr("voice.offline_kind_firered"),
             _ => tr("voice.offline_kind_sensevoice"),
         },
         |id| Message::set("voice", "offline_model", id),

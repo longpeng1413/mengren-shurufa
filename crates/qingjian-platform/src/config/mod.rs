@@ -88,7 +88,7 @@ pub use third_input_method::ThirdInputMethod;
 pub use transfer::{export_settings, import_settings};
 pub use update::{UpdateChannel, UpdateConfig};
 pub use voice::{
-    DEFAULT_RESOURCE_ID, OFFLINE_MODEL_FIRERED, OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE,
+    DEFAULT_RESOURCE_ID, OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE,
     PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE, VoiceConfig, VoiceHotkey,
 };
 

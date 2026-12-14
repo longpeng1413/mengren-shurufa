@@ -21,8 +21,20 @@ class AboutActivity : PageActivity() {
     override val title = R.string.page_about
     private var resumed = false
     private var permissionPending = false
-    private val updateListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
-        runOnUiThread { if (resumed && !isDestroyed) { rebuild(); maybeInstall() } }
+    private var updateStatusView: android.widget.TextView? = null
+    private val updateListener = SharedPreferences.OnSharedPreferenceChangeListener { store, key ->
+        runOnUiThread {
+            if (!resumed || isDestroyed) return@runOnUiThread
+            if (key == "percent" && store.getString("status", "") == "downloading") {
+                val view = updateStatusView
+                if (view != null) {
+                    view.text = getString(R.string.update_progress, store.getInt("percent", 0))
+                    return@runOnUiThread
+                }
+            }
+            rebuild()
+            maybeInstall()
+        }
     }
     override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); Updates.prefs(this).registerOnSharedPreferenceChangeListener(updateListener) }
     override fun onResume() {
@@ -76,9 +88,11 @@ class AboutActivity : PageActivity() {
             else -> if (state.startsWith("error_")) R.string.update_network_error else R.string.update_idle
         }
         val status = if (state == "downloading") getString(R.string.update_progress, store.getInt("percent", 0)) else getString(statusId)
+        val checkRow = ui.action(R.string.update_check, status) { Updates.check(this) }
+        updateStatusView = checkRow.getChildAt(1) as? android.widget.TextView
         val rows = mutableListOf<View>(
             ui.toggle(R.string.update_auto, R.string.update_auto_note, store.getBoolean("auto", true)) { store.edit().putBoolean("auto", it).apply(); if (it) Updates.check(this) },
-            ui.action(R.string.update_check, status) { Updates.check(this) },
+            checkRow,
         )
         val offer = Updates.offer(this)
         if (offer != null) {

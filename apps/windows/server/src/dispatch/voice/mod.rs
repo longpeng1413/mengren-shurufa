@@ -319,7 +319,7 @@ impl Router {
                     lex.extend_from_phrase_text(&phrase.text);
                 }
             }
-            let hotwords = lex.prompt_hotwords(40);
+            let hotwords = lex.prompt_hotwords(25);
             self.voice.transcriber.set_hotwords(&hotwords);
         }
     }

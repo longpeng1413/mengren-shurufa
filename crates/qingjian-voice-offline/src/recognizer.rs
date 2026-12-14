@@ -35,10 +35,6 @@ pub enum RecognizerModel<'a> {
         decoder: &'a Path,
         tokenizer: &'a Path,
     },
-    FireRedAsr2Ctc {
-        model: &'a Path,
-        tokens: &'a Path,
-    },
 }
 
 impl Recognizer {
@@ -93,15 +89,6 @@ impl Recognizer {
                 _keep.push(encoder);
                 _keep.push(decoder);
                 _keep.push(tokenizer);
-            }
-            RecognizerModel::FireRedAsr2Ctc { model, tokens } => {
-                let model = path_string(model)?;
-                let tokens = path_string(tokens)?;
-                config.feat.feature_dim = 80;
-                config.model.fire_red_asr_ctc.model = model.as_ptr();
-                config.model.tokens = tokens.as_ptr();
-                _keep.push(model);
-                _keep.push(tokens);
             }
         }
         // SAFETY: 配置里的字符串在调用期间活着（库会自己拷一份）；返回空指针表示失败

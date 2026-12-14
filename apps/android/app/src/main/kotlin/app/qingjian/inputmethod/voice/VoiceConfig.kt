@@ -60,7 +60,6 @@ class VoiceConfig(
         const val KEY_OFFLINE_MODEL = "offline_model"
         const val MODEL_SENSEVOICE = "sensevoice"
         const val MODEL_QWEN3 = "qwen3-asr-0.6b"
-        const val MODEL_FIRERED = "firered-asr2"
         private const val KEY_CIPHER = "api_key_cipher"
 
         /** 离线模型的根目录（App 私有，卸载时随 App 删除）；模型按版本放在它下面的文件夹里。 */
@@ -78,7 +77,11 @@ class VoiceConfig(
                 prefs.getBoolean(KEY_USE_USER_WORDS, true),
                 prefs.getBoolean(KEY_AUTO_LEARN, true),
                 prefs.getBoolean(KEY_SMOOTH_COLLOQUIAL, false),
-                prefs.getString(KEY_OFFLINE_MODEL, null) ?: MODEL_SENSEVOICE,
+                when (val saved = prefs.getString(KEY_OFFLINE_MODEL, null)) {
+                    "firered-asr2" -> MODEL_QWEN3
+                    null -> MODEL_SENSEVOICE
+                    else -> saved
+                },
             )
         }
 

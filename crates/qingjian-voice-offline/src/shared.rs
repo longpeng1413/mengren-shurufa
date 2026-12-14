@@ -65,18 +65,6 @@ pub fn acquire(config: &OfflineConfig) -> Result<Arc<Recognizer>, OfflineError> 
                 config.threads,
             )?
         }
-        OfflineModelKind::FireRedAsr2Ctc => {
-            let m = model.model_path();
-            let t = model.tokens_path();
-            Recognizer::from_model(
-                api,
-                RecognizerModel::FireRedAsr2Ctc {
-                    model: &m,
-                    tokens: &t,
-                },
-                config.threads,
-            )?
-        }
     };
     let recognizer = Arc::new(recognizer);
     tracing::info!(

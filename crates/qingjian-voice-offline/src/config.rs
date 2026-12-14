@@ -42,9 +42,7 @@ fn default_threads(kind: OfflineModelKind, cores: usize) -> i32 {
     }
     match kind {
         OfflineModelKind::SenseVoice => cores.clamp(1, 4) as i32,
-        OfflineModelKind::Qwen3Asr0_6B | OfflineModelKind::FireRedAsr2Ctc => {
-            (cores / 2).clamp(4, 8).min(cores.max(1)) as i32
-        }
+        OfflineModelKind::Qwen3Asr0_6B => (cores / 2).clamp(4, 8).min(cores.max(1)) as i32,
     }
 }
 

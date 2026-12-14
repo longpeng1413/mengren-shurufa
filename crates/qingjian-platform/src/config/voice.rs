@@ -20,8 +20,6 @@ pub const DEFAULT_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
 
 /// 离线语音模型：Qwen3-ASR 0.6B int8（Windows 默认，支持原生热词与高精中英混说）。
 pub const OFFLINE_MODEL_QWEN3: &str = "qwen3-asr-0.6b";
-/// 离线语音模型：FireRedASR2-CTC int8（中英极速）。
-pub const OFFLINE_MODEL_FIRERED: &str = "firered-asr2";
 /// 离线语音模型：SenseVoice int8（轻量旧版 / Android 默认）。
 pub const OFFLINE_MODEL_SENSEVOICE: &str = "sensevoice";
 
@@ -70,7 +68,7 @@ pub struct VoiceConfig {
     #[serde(default)]
     pub smooth_colloquial: bool,
 
-    /// 本机离线语音模型 ID（Windows 默认 `qwen3-asr-0.6b`，支持 `firered-asr2` / `sensevoice`）。
+    /// 本机离线语音模型 ID（Windows 默认 `qwen3-asr-0.6b`，支持 `sensevoice`）。
     #[serde(default = "default_offline_model")]
     pub offline_model: String,
 }

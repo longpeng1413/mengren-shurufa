@@ -19,8 +19,6 @@ pub enum OfflineModelKind {
     SenseVoice,
     /// Qwen3-ASR 0.6B int8（高精度中英混说 + 原生热词，约 838 MB）。
     Qwen3Asr0_6B,
-    /// FireRedASR2-CTC int8（中英极速，约 496 MB）。
-    FireRedAsr2Ctc,
 }
 
 impl OfflineModelKind {
@@ -28,14 +26,12 @@ impl OfflineModelKind {
         match self {
             Self::SenseVoice => "sensevoice",
             Self::Qwen3Asr0_6B => "qwen3-asr-0.6b",
-            Self::FireRedAsr2Ctc => "firered-asr2",
         }
     }
 
     pub fn from_id(id: &str) -> Self {
         match id.trim() {
-            "qwen3-asr-0.6b" => Self::Qwen3Asr0_6B,
-            "firered-asr2" => Self::FireRedAsr2Ctc,
+            "qwen3-asr-0.6b" | "firered-asr2" => Self::Qwen3Asr0_6B,
             _ => Self::SenseVoice,
         }
     }
@@ -44,7 +40,6 @@ impl OfflineModelKind {
         match self {
             Self::SenseVoice => "sensevoice-int8-2024-07-17",
             Self::Qwen3Asr0_6B => "qwen3-asr-0.6b-int8-2026-03-25",
-            Self::FireRedAsr2Ctc => "firered-asr2-ctc-zh_en-int8-2026-02-25",
         }
     }
 
@@ -64,12 +59,6 @@ impl OfflineModelKind {
                 file_name: "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25.tar.bz2",
                 size: 878_702_423,
                 sha256: "393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96",
-            }),
-            Self::FireRedAsr2Ctc => Some(ArchiveSource {
-                url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
-                file_name: "sherpa-onnx-fire-red-asr2-ctc-zh_en-int8-2026-02-25.tar.bz2",
-                size: 520_516_278,
-                sha256: "1da8b737ecc5e29f36759a4460c754863e7c919a4ba325aea187331fbfc83274",
             }),
         }
     }
@@ -128,7 +117,7 @@ impl SpeechModel {
     pub fn with_kind(root: impl Into<PathBuf>, kind: OfflineModelKind) -> Self {
         let files = match kind {
             OfflineModelKind::SenseVoice => Self::FILES.to_vec(),
-            OfflineModelKind::Qwen3Asr0_6B | OfflineModelKind::FireRedAsr2Ctc => Vec::new(),
+            OfflineModelKind::Qwen3Asr0_6B => Vec::new(),
         };
         Self {
             root: root.into(),
@@ -221,9 +210,6 @@ impl SpeechModel {
                     && non_empty_file(&self.decoder_path())
                     && non_empty_file(&self.tokenizer_dir().join("vocab.json"))
             }
-            OfflineModelKind::FireRedAsr2Ctc => {
-                non_empty_file(&self.model_path()) && non_empty_file(&self.tokens_path())
-            }
         }
     }
 
@@ -255,7 +241,6 @@ impl SpeechModel {
         let known = [
             OfflineModelKind::SenseVoice.folder(),
             OfflineModelKind::Qwen3Asr0_6B.folder(),
-            OfflineModelKind::FireRedAsr2Ctc.folder(),
         ];
         for entry in entries.flatten() {
             let path = entry.path();

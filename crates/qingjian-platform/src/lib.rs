@@ -33,7 +33,7 @@ pub use config::{
     DEFAULT_RESOURCE_ID, DEFAULT_THEME, DictionariesConfig, EmojiCount, FontSize, GeneralConfig,
     HighlightKeys, HoverMode, KeyCombo, KeyHintMode, LEARNING_LANGUAGE_OFF, LayoutMode, LocalModel,
     LocalModelConfig, LogLevel, LookupConfig, MAX_PAGE_SIZE, Modifiers, NumpadDigit,
-    OFFLINE_MODEL_FIRERED, OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE, PAGE_KEY_OPTIONS,
+    OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE, PAGE_KEY_OPTIONS,
     PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE, PageKeys, PreeditMode, Scheme,
     ShiftLetter, ShortcutConfig, SwitchKey, SwitchKeys, ThirdInputMethod, UI_LANGUAGE_DEFAULT,
     UI_LANGUAGE_SYSTEM, UpdateChannel, UpdateConfig, VoiceConfig, VoiceHotkey, ZhiyiTier,

@@ -33,9 +33,21 @@ pub fn run(
             return;
         }
     };
+    let hotwords: Vec<String> = hotwords_csv
+        .as_deref()
+        .and_then(|c| c.to_str().ok())
+        .map(|csv| {
+            csv.split(',')
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
     let mut session = Session {
         recognizer,
         hotwords_csv,
+        hotwords,
         autoregressive,
         audio: Segmenter::new(sample_rate),
         events,
@@ -52,6 +64,8 @@ struct Session {
     recognizer: Arc<Recognizer>,
 
     hotwords_csv: Option<CString>,
+
+    hotwords: Vec<String>,
 
     autoregressive: bool,
 
@@ -112,7 +126,10 @@ impl Session {
             if finished {
                 let current = self.audio.current().to_vec();
                 let min_tail = (self.audio.sample_rate() as usize * 120) / 1000;
-                if self.audio.has_done() && current.len() < min_tail {
+                if (self.audio.has_done() && current.len() < min_tail)
+                    || (self.autoregressive
+                        && !super::segmenter::has_speech(&current, self.audio.sample_rate()))
+                {
                     let text = self.audio.text_with("");
                     if !cancelled.load(Ordering::Relaxed) {
                         let _ = self.events.send(TranscriptEvent::Final(text));
@@ -145,7 +162,10 @@ impl Session {
     fn partial(&mut self, cancelled: &AtomicBool) {
         if self.autoregressive {
             // 自回归模型仅做最多一次首句轻预览；其余交由 split_on_pause 增量锁定出字，避免松手前排队堵塞。
-            if !self.last_partial.is_empty() || self.audio.seconds() < 2.2 {
+            if !self.last_partial.is_empty()
+                || self.audio.seconds() < 2.2
+                || !super::segmenter::has_speech(self.audio.current(), self.audio.sample_rate())
+            {
                 return;
             }
         }
@@ -176,12 +196,27 @@ impl Session {
 
     /// 识别一块；出错时交回出错并回 `None`（这段到此为止）。
     fn decode(&self, samples: &[f32]) -> Option<String> {
+        let rate = self.audio.sample_rate();
+        if self.autoregressive && !super::segmenter::has_speech(samples, rate) {
+            return Some(String::new());
+        }
         match self.recognizer.decode_with_hotwords(
-            self.audio.sample_rate(),
+            rate,
             samples,
             self.hotwords_csv.as_deref(),
         ) {
-            Ok(text) => Some(text),
+            Ok(text) => {
+                let audio_secs = samples.len() as f32 / rate.max(1) as f32;
+                if self.autoregressive && is_hotword_echo(&text, audio_secs, &self.hotwords) {
+                    tracing::warn!(
+                        audio_secs,
+                        chars = text.chars().count(),
+                        "discarded Qwen3-ASR hotword echo hallucination"
+                    );
+                    return Some(String::new());
+                }
+                Some(text)
+            }
             Err(error) => {
                 tracing::warn!(%error, "offline decode failed");
                 let _ = self.events.send(TranscriptEvent::Error(error.describe()));
@@ -191,8 +226,59 @@ impl Session {
     }
 }
 
-/// 非自回归模型（SenseVoice / FireRedASR2-CTC）说话途中重识别间隔。
+/// 拦截大模型在极少声音时把注入热词名单从头背诵吐出的幻觉。
+fn is_hotword_echo(text: &str, audio_secs: f32, hotwords: &[String]) -> bool {
+    if hotwords.len() < 3 || text.is_empty() {
+        return false;
+    }
+    let chars = text.chars().count();
+    let max_reasonable = ((audio_secs.max(0.5) * 12.0) as usize).max(24);
+    let lower = text.to_ascii_lowercase();
+    let hits = hotwords
+        .iter()
+        .filter(|w| lower.contains(&w.to_ascii_lowercase()))
+        .count();
+    let token_hits = text
+        .split_whitespace()
+        .filter(|tok| {
+            let clean = tok.trim_matches(|c: char| !c.is_alphanumeric() && c.is_ascii());
+            !clean.is_empty() && hotwords.iter().any(|w| w.eq_ignore_ascii_case(clean))
+        })
+        .count();
+    (hits >= 4 && chars > max_reasonable) || token_hits >= 6
+}
+
+/// 非自回归模型（SenseVoice）说话途中重识别间隔。
 const PARTIAL_EVERY: Duration = Duration::from_millis(450);
 
 /// 当前段不到这么长不出中间结果（太短的识别不准，白耗电）。
 const MIN_PARTIAL_SECONDS: f32 = 0.35;
+
+#[cfg(test)]
+mod tests {
+    use super::is_hotword_echo;
+
+    #[test]
+    fn detects_hotword_echo_hallucination_without_false_positives() {
+        let hotwords: Vec<String> = [
+            "中证1000股指期货",
+            "币安",
+            "OKX",
+            "UU远程",
+            "猛人交易",
+            "金荣中国",
+            "GitHub",
+            "ChatGPT",
+            "Claude",
+            "FinalShell",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let echo = "中证1000股指期货 币安和OKX UU远程 猛人交易 金荣中国 GitHub ChatGPT Claude FinalShell。";
+        assert!(is_hotword_echo(echo, 1.0, &hotwords));
+
+        let normal = "我在用UU远程测试币安和OKX的行情软件。";
+        assert!(!is_hotword_echo(normal, 4.0, &hotwords));
+    }
+}
