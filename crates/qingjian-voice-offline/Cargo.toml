@@ -10,12 +10,14 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+bzip2-rs = "0.1.2"
 libloading = "0.8"
 qingjian-core.workspace = true
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
 tracing.workspace = true

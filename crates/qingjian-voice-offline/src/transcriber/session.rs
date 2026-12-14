@@ -84,15 +84,41 @@ impl Session {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
-            while let Some(head) = self.audio.split_off() {
-                match self.decode(&head) {
-                    Some(text) => self.audio.append_done(&text),
-                    None => return,
+            if self.autoregressive {
+                while let Some(head) = self.audio.split_on_pause() {
+                    match self.decode(&head) {
+                        Some(text) => self.audio.append_done(&text),
+                        None => return,
+                    }
+                    self.decoded_samples = 0;
+                    let text = self.audio.text_with("");
+                    if !text.is_empty()
+                        && text != self.last_partial
+                        && !cancelled.load(Ordering::Relaxed)
+                    {
+                        self.last_partial.clone_from(&text);
+                        let _ = self.events.send(TranscriptEvent::Partial(text));
+                    }
                 }
-                self.decoded_samples = 0;
+            } else {
+                while let Some(head) = self.audio.split_off() {
+                    match self.decode(&head) {
+                        Some(text) => self.audio.append_done(&text),
+                        None => return,
+                    }
+                    self.decoded_samples = 0;
+                }
             }
             if finished {
                 let current = self.audio.current().to_vec();
+                let min_tail = (self.audio.sample_rate() as usize * 120) / 1000;
+                if self.audio.has_done() && current.len() < min_tail {
+                    let text = self.audio.text_with("");
+                    if !cancelled.load(Ordering::Relaxed) {
+                        let _ = self.events.send(TranscriptEvent::Final(text));
+                    }
+                    return;
+                }
                 if let Some(tail) = self.decode(&current) {
                     let text = self.audio.text_with(&tail);
                     if !cancelled.load(Ordering::Relaxed) {
@@ -118,7 +144,10 @@ impl Session {
 
     fn partial(&mut self, cancelled: &AtomicBool) {
         if self.autoregressive {
-            return;
+            // 自回归模型仅做最多一次首句轻预览；其余交由 split_on_pause 增量锁定出字，避免松手前排队堵塞。
+            if !self.last_partial.is_empty() || self.audio.seconds() < 2.2 {
+                return;
+            }
         }
         let samples = self.audio.current().len();
         if samples == self.decoded_samples
@@ -147,10 +176,9 @@ impl Session {
 
     /// 识别一块；出错时交回出错并回 `None`（这段到此为止）。
     fn decode(&self, samples: &[f32]) -> Option<String> {
-        let trimmed = super::segmenter::trim_silence(samples, self.audio.sample_rate());
         match self.recognizer.decode_with_hotwords(
             self.audio.sample_rate(),
-            trimmed,
+            samples,
             self.hotwords_csv.as_deref(),
         ) {
             Ok(text) => Some(text),

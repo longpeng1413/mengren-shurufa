@@ -300,26 +300,62 @@ fn parse_windows_proxy_server(raw: &str) -> Option<String> {
 }
 
 fn extract_tar_bz2(archive: &Path, dest: &Path) -> Result<(), OfflineError> {
-    let mut cmd = std::process::Command::new("tar");
-    cmd.arg("-xjf")
-        .arg(archive)
-        .arg("-C")
-        .arg(dest)
-        .arg("--strip-components=1");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let status = cmd
-        .status()
-        .map_err(|error| OfflineError::Decode(format!("cannot run tar: {error}")))?;
-    if !status.success() {
-        return Err(OfflineError::Decode(format!(
-            "tar extraction failed with status {status}"
-        )));
+    let file = std::fs::File::open(archive)?;
+    let reader = std::io::BufReader::new(file);
+    let bz = bzip2_rs::DecoderReader::new(reader);
+    let mut tar = tar::Archive::new(bz);
+    let entries = tar
+        .entries()
+        .map_err(|error| OfflineError::Decode(format!("cannot read tar entries: {error}")))?;
+    for entry in entries {
+        let mut entry = entry
+            .map_err(|error| OfflineError::Decode(format!("invalid tar entry: {error}")))?;
+        let rel = {
+            let path = entry
+                .path()
+                .map_err(|error| OfflineError::Decode(format!("invalid entry path: {error}")))?;
+            strip_first_component(&path)
+        };
+        let Some(rel) = rel else {
+            continue;
+        };
+        let out_path = dest.join(rel);
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            std::fs::create_dir_all(&out_path)?;
+        } else if kind.is_file() {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let mut out = std::fs::File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
     }
     Ok(())
+}
+
+fn strip_first_component(path: &Path) -> Option<std::path::PathBuf> {
+    use std::path::Component;
+    let mut out = std::path::PathBuf::new();
+    let mut skipped_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => {
+                if !skipped_root {
+                    skipped_root = true;
+                    continue;
+                }
+                out.push(part);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if out.as_os_str().is_empty() {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 async fn fetch(
@@ -479,8 +515,21 @@ const MIN_MIRROR_SPEED_BPS: u64 = 250 * 1024;
 
 #[cfg(test)]
 mod tests {
-    use super::{candidate_routes, parse_windows_proxy_server, verify};
+    use std::path::Path;
+
+    use super::{candidate_routes, parse_windows_proxy_server, strip_first_component, verify};
     use crate::model::ModelFile;
+
+    #[test]
+    fn strip_first_component_blocks_traversal() {
+        assert_eq!(
+            strip_first_component(Path::new("pkg/tokenizer/vocab.json")),
+            Some(Path::new("tokenizer/vocab.json").to_path_buf())
+        );
+        assert_eq!(strip_first_component(Path::new("pkg/")), None);
+        assert_eq!(strip_first_component(Path::new("pkg/../evil")), None);
+        assert_eq!(strip_first_component(Path::new("/abs/path")), None);
+    }
 
     #[test]
     fn candidate_routes_and_proxy_parser() {

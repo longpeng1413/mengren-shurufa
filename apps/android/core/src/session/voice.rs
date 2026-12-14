@@ -42,6 +42,8 @@ impl Session {
     }
 
     pub fn voice_start(&mut self, sample_rate: u32) {
+        let hotwords = load_voice_lexicon(&self.user_dir).prompt_hotwords(40);
+        self.transcriber.set_hotwords(&hotwords);
         self.transcriber.start(sample_rate);
     }
 

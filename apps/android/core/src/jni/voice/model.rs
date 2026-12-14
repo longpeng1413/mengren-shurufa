@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use ::jni::JNIEnv;
 use ::jni::objects::{JObject, JString};
 use ::jni::sys::jstring;
-use qingjian_voice_offline::{DownloadProgress, SpeechModel};
+use qingjian_voice_offline::{DownloadProgress, OfflineModelKind, SpeechModel};
 use serde_json::{Value, json};
 
 static PROGRESS: DownloadProgress = DownloadProgress::new();
@@ -22,22 +22,25 @@ fn reply(env: &mut JNIEnv<'_>, value: &Value) -> jstring {
         .unwrap_or(std::ptr::null_mut())
 }
 
-/// `{installed, bytes, total, downloading, received, loaded}`：装好没有、占用字节、要下载的总字节、是否在下载与已下字节、内存里是否加载着。
+/// `{installed, bytes, total, downloading, received, speed_bps, loaded}`：装好没有、占用字节、要下载的总字节、是否在下载与已下字节、实时网速、内存里是否加载着。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceModelStatus<'local>(
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     root: JString<'local>,
+    kind: JString<'local>,
 ) -> jstring {
     let root = text(&mut env, &root);
+    let kind = OfflineModelKind::from_id(&text(&mut env, &kind));
     let value = catch_unwind(|| {
-        let model = SpeechModel::new(&root);
+        let model = SpeechModel::with_kind(&root, kind);
         json!({
             "installed": model.installed(),
             "bytes": model.size(),
             "total": model.total_bytes(),
             "downloading": SpeechModel::downloading(),
             "received": PROGRESS.received(),
+            "speed_bps": PROGRESS.speed_bps(),
             "loaded": qingjian_voice_offline::model_loaded(),
         })
     })
@@ -51,13 +54,15 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceModelDownl
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     root: JString<'local>,
+    kind: JString<'local>,
     proxy: JString<'local>,
 ) -> jstring {
     super::super::logging::init(None);
     let root = text(&mut env, &root);
+    let kind = OfflineModelKind::from_id(&text(&mut env, &kind));
     let proxy = text(&mut env, &proxy);
     let value = catch_unwind(AssertUnwindSafe(|| {
-        match SpeechModel::new(&root).download(&proxy, &PROGRESS) {
+        match SpeechModel::with_kind(&root, kind).download(&proxy, &PROGRESS) {
             Ok(()) => json!({ "ok": true }),
             Err(error) => {
                 tracing::warn!(%error, "speech model download failed");
@@ -84,14 +89,16 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceModelDelet
     mut env: JNIEnv<'local>,
     _this: JObject<'local>,
     root: JString<'local>,
+    kind: JString<'local>,
 ) -> jstring {
     let root = text(&mut env, &root);
+    let kind = OfflineModelKind::from_id(&text(&mut env, &kind));
     let value = catch_unwind(|| {
         if SpeechModel::downloading() {
             return json!({ "error": "模型正在下载，请先取消下载" });
         }
         qingjian_voice_offline::release_shared();
-        match SpeechModel::new(&root).delete() {
+        match SpeechModel::with_kind(&root, kind).delete() {
             Ok(()) => json!({ "ok": true }),
             Err(error) => {
                 tracing::warn!(%error, "cannot delete speech model");

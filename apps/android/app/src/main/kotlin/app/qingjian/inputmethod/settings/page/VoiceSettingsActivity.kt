@@ -34,7 +34,9 @@ class VoiceSettingsActivity : PageActivity() {
         override fun run() {
             if (isDestroyed) return
             rebuild()
-            if (VoiceModel.status(this@VoiceSettingsActivity).downloading) main.postDelayed(this, 500)
+            if (VoiceModel.status(this@VoiceSettingsActivity, VoiceConfig.load(this@VoiceSettingsActivity).offlineModel).downloading) {
+                main.postDelayed(this, 500)
+            }
         }
     }
 
@@ -267,25 +269,48 @@ class VoiceSettingsActivity : PageActivity() {
     }
 
     private fun offlineRows(config: VoiceConfig): List<View> {
-        val status = VoiceModel.status(this)
+        val kinds = listOf(
+            VoiceConfig.MODEL_QWEN3 to getString(R.string.voice_offline_kind_qwen3),
+            VoiceConfig.MODEL_FIRERED to getString(R.string.voice_offline_kind_firered),
+            VoiceConfig.MODEL_SENSEVOICE to getString(R.string.voice_offline_kind_sensevoice),
+        )
+        val kindIndex = kinds.indexOfFirst { it.first == config.offlineModel }.coerceAtLeast(0)
+        val kindId = kinds[kindIndex].first
+        val status = VoiceModel.status(this, kindId)
         val state = when {
-            status.downloading -> getString(
-                R.string.voice_offline_downloading,
-                percent(status.received, status.total), megabytes(status.received), megabytes(status.total),
-            )
+            status.downloading -> {
+                val base = getString(
+                    R.string.voice_offline_downloading,
+                    percent(status.received, status.total), megabytes(status.received), megabytes(status.total),
+                )
+                if (status.speedBps > 0) "$base · ${formatSpeed(status.speedBps)}" else base
+            }
             status.installed -> getString(R.string.voice_offline_installed, megabytes(status.bytes))
             status.bytes > 0 -> getString(R.string.voice_offline_partial, megabytes(status.bytes), megabytes(status.total))
             else -> getString(R.string.voice_offline_missing, megabytes(status.total))
         }
         val note = listOfNotNull(VoiceModel.lastError, state).joinToString("\n")
-        val rows = mutableListOf<View>(ui.row(getString(R.string.voice_offline_model), note))
+        val rows = mutableListOf<View>(
+            ui.picker(R.string.voice_offline_kind, kinds[kindIndex].second, kinds.map { it.second }, kindIndex) {
+                VoiceConfig.set(this, VoiceConfig.KEY_OFFLINE_MODEL, kinds[it].first)
+                Engine.setVoiceAll(this)
+                testResult = null
+                rebuild()
+            },
+            ui.row(getString(R.string.voice_offline_model), note),
+        )
         when {
             status.downloading -> rows += ui.action(R.string.voice_offline_cancel, null, ui.colors.danger) {
                 VoiceModel.cancel()
                 rebuild()
             }
             !status.installed -> rows += ui.action(R.string.voice_offline_download, null) {
-                VoiceModel.download(this) { runOnUiThread { if (!isDestroyed) rebuild() } }
+                VoiceModel.download(this, kindId) { err ->
+                    runOnUiThread {
+                        if (err == null) Engine.setVoiceAll(this)
+                        if (!isDestroyed) rebuild()
+                    }
+                }
                 main.removeCallbacks(refresh)
                 main.postDelayed(refresh, 300)
             }
@@ -293,7 +318,8 @@ class VoiceSettingsActivity : PageActivity() {
         }
         if (!status.downloading && status.bytes > 0) {
             rows += ui.action(R.string.voice_offline_delete, null, ui.colors.danger) {
-                VoiceModel.delete(this)?.let { toast(it) }
+                VoiceModel.delete(this, kindId)?.let { toast(it) }
+                Engine.setVoiceAll(this)
                 testResult = null
                 rebuild()
             }
@@ -326,6 +352,12 @@ class VoiceSettingsActivity : PageActivity() {
     }
 
     private fun megabytes(bytes: Long) = "${(bytes + 524_288) / 1_048_576} MB"
+
+    private fun formatSpeed(bps: Long) = if (bps >= 1_048_576) {
+        String.format("%.1f MB/s", bps / 1_048_576.0)
+    } else {
+        "${(bps / 1024).coerceAtLeast(1)} KB/s"
+    }
 
     private fun percent(done: Long, total: Long) = if (total <= 0) 0 else (done * 100 / total).toInt()
 }

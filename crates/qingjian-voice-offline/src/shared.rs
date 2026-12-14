@@ -158,7 +158,10 @@ pub fn warmup(config: OfflineConfig) {
         });
 }
 
-/// 空闲这么久释放模型（30 分钟内随时秒级唤醒）。
+/// 空闲这么久释放模型（手机 5 分钟防后台杀内存，桌面端 30 分钟秒唤醒）。
+#[cfg(target_os = "android")]
+pub const IDLE: Duration = Duration::from_secs(300);
+#[cfg(not(target_os = "android"))]
 pub const IDLE: Duration = Duration::from_secs(1800);
 
 const CHECK_EVERY: Duration = Duration::from_secs(20);

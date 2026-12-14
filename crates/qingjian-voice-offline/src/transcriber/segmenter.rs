@@ -61,6 +61,65 @@ impl Segmenter {
     pub fn text_with(&self, tail: &str) -> String {
         join(&self.done, tail)
     }
+
+    /// 已经有几段切好的文字了。
+    pub fn has_done(&self) -> bool {
+        !self.done.trim().is_empty()
+    }
+
+    /// 自回归模型（Qwen3-ASR）智能停顿切句：
+    /// 说话满 3.2 秒且末尾出现至少 420ms 自然换气停顿时切出前段锁定；
+    /// 超过 10 秒没换气则在 `[5s, 10s]` 最安静处强制切前段。
+    pub fn split_on_pause(&mut self) -> Option<Vec<f32>> {
+        let rate = self.sample_rate as usize;
+        if self.current.len() > AUTOREGRESSIVE_MAX_SEGMENT * rate {
+            let cut = quietest(
+                &self.current,
+                AUTOREGRESSIVE_MIN_CUT * rate,
+                AUTOREGRESSIVE_MAX_SEGMENT * rate,
+                rate / 10,
+            );
+            let tail = self.current.split_off(cut);
+            return Some(std::mem::replace(&mut self.current, tail));
+        }
+        let min_len = (PAUSE_MIN_SEGMENT_SECS * rate as f32) as usize;
+        if self.current.len() < min_len {
+            return None;
+        }
+        let seg_peak = self
+            .current
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        if seg_peak < 0.015 {
+            return None;
+        }
+        let threshold = (seg_peak * 0.08).clamp(0.002, 0.015);
+        let frame = (rate / 50).max(1);
+        let mut quiet_frames = 0usize;
+        let mut end = self.current.len();
+        while end >= frame {
+            let start = end - frame;
+            let frame_peak = self.current[start..end]
+                .iter()
+                .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            if frame_peak >= threshold {
+                break;
+            }
+            quiet_frames += 1;
+            end = start;
+        }
+        if quiet_frames * 20 < PAUSE_MIN_MS {
+            return None;
+        }
+        let voiced_len = self.current.len().saturating_sub(quiet_frames * frame);
+        if voiced_len < rate {
+            return None;
+        }
+        let pad = (rate * 180) / 1000;
+        let cut = (voiced_len + pad).min(self.current.len());
+        let tail = self.current.split_off(cut);
+        Some(std::mem::replace(&mut self.current, tail))
+    }
 }
 
 /// `[from, to)` 里按 `frame` 一帧算能量，回最安静那帧的中点。
@@ -102,46 +161,15 @@ pub const MAX_SEGMENT: usize = 20;
 /// 切点不早于第几秒（太早切出的段太短，上下文不够）。
 const MIN_CUT: usize = 10;
 
-/// 静音裁剪门限（约 -42 dBFS）。
-const SILENCE_PEAK: f32 = 0.008;
-
-/// 裁剪首尾静音段，两端保留约 180ms 缓冲；整段静音或过短时原样返回。
-pub fn trim_silence(samples: &[f32], sample_rate: u32) -> &[f32] {
-    let rate = sample_rate.max(1) as usize;
-    let frame = (rate / 50).max(1);
-    if samples.len() <= frame * 2 {
-        return samples;
-    }
-    let mut first_voiced = None;
-    let mut last_voiced = None;
-    let mut idx = 0;
-    while idx + frame <= samples.len() {
-        let peak = samples[idx..idx + frame]
-            .iter()
-            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
-        if peak >= SILENCE_PEAK {
-            if first_voiced.is_none() {
-                first_voiced = Some(idx);
-            }
-            last_voiced = Some(idx + frame);
-        }
-        idx += frame;
-    }
-    let (Some(first), Some(last)) = (first_voiced, last_voiced) else {
-        return samples;
-    };
-    let pad = (rate * 180) / 1000;
-    let start = first.saturating_sub(pad);
-    let end = (last + pad).min(samples.len());
-    if end.saturating_sub(start) < rate / 4 {
-        return samples;
-    }
-    &samples[start..end]
-}
+/// 自回归模型停顿切句阈值：攒够这么久且末尾有足够安静才切。
+const PAUSE_MIN_SEGMENT_SECS: f32 = 3.2;
+const PAUSE_MIN_MS: usize = 420;
+const AUTOREGRESSIVE_MAX_SEGMENT: usize = 10;
+const AUTOREGRESSIVE_MIN_CUT: usize = 5;
 
 #[cfg(test)]
 mod tests {
-    use super::{Segmenter, join, quietest, trim_silence};
+    use super::{Segmenter, join, quietest};
 
     #[test]
     fn joins_chinese_directly_and_english_with_space() {
@@ -176,16 +204,27 @@ mod tests {
     }
 
     #[test]
-    fn trims_leading_and_trailing_silence_with_padding() {
+    fn splits_on_natural_pause_for_autoregressive() {
         let rate = 1000;
-        let mut samples = vec![0.0f32; 4000];
-        // 中间 1500..2500 有语音信号
-        samples[1500..2500].fill(0.2);
-        let trimmed = trim_silence(&samples, rate);
-        assert_eq!(trimmed.len(), 1000 + 180 * 2);
+        let mut segmenter = Segmenter::new(rate);
+        // 3.0 秒说话 + 0.6 秒安静
+        let mut samples = vec![8_000i16; 3000];
+        samples.extend(vec![0i16; 600]);
+        segmenter.push(&samples);
+        let head = segmenter.split_on_pause().expect("should split on 600ms pause");
+        assert_eq!(head.len(), 3180);
+        assert_eq!(segmenter.current().len(), 420);
+    }
 
-        // 纯静音原样返回
-        let silence = vec![0.0f32; 2000];
-        assert_eq!(trim_silence(&silence, rate).len(), 2000);
+    #[test]
+    fn does_not_split_quiet_or_short_segment() {
+        let rate = 1000;
+        let mut segmenter = Segmenter::new(rate);
+        segmenter.push(&vec![5_000i16; 2500]);
+        assert!(segmenter.split_on_pause().is_none());
+
+        let mut quiet = Segmenter::new(rate);
+        quiet.push(&vec![100i16; 4000]);
+        assert!(quiet.split_on_pause().is_none());
     }
 }

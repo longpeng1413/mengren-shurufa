@@ -54,6 +54,7 @@ pub fn calibrate_text(
     } else {
         text.to_owned()
     };
+    let prepared = normalize_dotted_versions(&prepared);
 
     // 阶段 A：显式替换（lexicon.replacements 优先于 learned_rules）。
     let rules = collect_replacements(&lexicon.replacements, learned_rules);
@@ -110,6 +111,84 @@ fn strip_colloquial_fillers(text: &str) -> String {
         );
     }
     out
+}
+
+/// 规整至少包含两个「点」的中文版本号（例如「零点六点二」->「0.6.2」），不影响「三点半」「一点都不」等日常用语。
+fn normalize_dotted_versions(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < n {
+        if let Some((ver, next_i)) = parse_dotted_version(&chars, i) {
+            out.push_str(&ver);
+            i = next_i;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_dotted_version(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let (first, mut pos) = parse_cn_segment(chars, start)?;
+    let mut parts = vec![first];
+    while pos < chars.len() && chars[pos] == '点' {
+        let Some((seg, next)) = parse_cn_segment(chars, pos + 1) else {
+            break;
+        };
+        parts.push(seg);
+        pos = next;
+    }
+    if parts.len() >= 3 {
+        Some((parts.join("."), pos))
+    } else {
+        None
+    }
+}
+
+fn parse_cn_segment(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if start >= chars.len() {
+        return None;
+    }
+    let digit = |c: char| -> Option<u32> {
+        match c {
+            '零' | '〇' => Some(0),
+            '一' | '壹' => Some(1),
+            '二' | '两' | '贰' => Some(2),
+            '三' | '叁' => Some(3),
+            '四' | '肆' => Some(4),
+            '五' | '伍' => Some(5),
+            '六' | '陆' => Some(6),
+            '七' | '柒' => Some(7),
+            '八' | '捌' => Some(8),
+            '九' | '玖' => Some(9),
+            _ => None,
+        }
+    };
+    if chars[start] == '十' {
+        if start + 1 < chars.len()
+            && let Some(ones) = digit(chars[start + 1])
+            && ones > 0
+        {
+            return Some(((10 + ones).to_string(), start + 2));
+        }
+        return Some(("10".to_owned(), start + 1));
+    }
+    if let Some(d1) = digit(chars[start]) {
+        if d1 > 0 && start + 1 < chars.len() && chars[start + 1] == '十' {
+            if start + 2 < chars.len()
+                && let Some(d2) = digit(chars[start + 2])
+                && d2 > 0
+            {
+                return Some(((d1 * 10 + d2).to_string(), start + 3));
+            }
+            return Some(((d1 * 10).to_string(), start + 2));
+        }
+        return Some((d1.to_string(), start + 1));
+    }
+    None
 }
 
 fn apply_ascii_hotwords(
@@ -595,4 +674,25 @@ fn score_local_window(
         .iter()
         .map(|&idx| nodes[idx].score)
         .fold(f64::NEG_INFINITY, f64::max)
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::normalize_dotted_versions;
+
+    #[test]
+    fn normalizes_dotted_versions_without_touching_daily_phrases() {
+        assert_eq!(
+            normalize_dotted_versions("升级到零点六点二版本"),
+            "升级到0.6.2版本"
+        );
+        assert_eq!(
+            normalize_dotted_versions("发布一点十二点六正式版"),
+            "发布1.12.6正式版"
+        );
+        assert_eq!(
+            normalize_dotted_versions("下午三点半开会，我一点都不急"),
+            "下午三点半开会，我一点都不急"
+        );
+    }
 }

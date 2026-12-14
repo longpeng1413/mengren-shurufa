@@ -19,6 +19,7 @@ object VoiceModel {
         val total: Long,
         val downloading: Boolean,
         val received: Long,
+        val speedBps: Long = 0L,
     )
 
     /** 上一次下载的出错原因（给用户看的话）；成功或重新开始下载时清掉。 */
@@ -30,8 +31,8 @@ object VoiceModel {
     @Volatile
     private var busy = false
 
-    fun status(context: Context): Status {
-        val json = runCatching { JSONObject(Native.voiceModelStatus(VoiceConfig.modelRoot(context)) ?: "{}") }
+    fun status(context: Context, kind: String = VoiceConfig.MODEL_SENSEVOICE): Status {
+        val json = runCatching { JSONObject(Native.voiceModelStatus(VoiceConfig.modelRoot(context), kind) ?: "{}") }
             .getOrDefault(JSONObject())
         return Status(
             json.optBoolean("installed"),
@@ -39,19 +40,20 @@ object VoiceModel {
             json.optLong("total"),
             busy || json.optBoolean("downloading"),
             json.optLong("received"),
+            json.optLong("speed_bps"),
         )
     }
 
     /** 后台下载；[done] 在后台线程回调，参数是出错原因（成功为 null）。代理与检查更新同一个。已在下载时什么都不做。 */
     @Synchronized
-    fun download(context: Context, done: (String?) -> Unit = {}) {
+    fun download(context: Context, kind: String = VoiceConfig.MODEL_SENSEVOICE, done: (String?) -> Unit = {}) {
         if (busy) return
         busy = true
         val app = context.applicationContext
         lastError = null
         thread(name = "mengren-voice-model") {
             val result = runCatching {
-                JSONObject(Native.voiceModelDownload(VoiceConfig.modelRoot(app), Updates.proxy(app)) ?: "{}")
+                JSONObject(Native.voiceModelDownload(VoiceConfig.modelRoot(app), kind, Updates.proxy(app)) ?: "{}")
             }.getOrNull()
             val error = when {
                 result == null -> "下载时出错了"
@@ -67,8 +69,8 @@ object VoiceModel {
     fun cancel() = Native.voiceModelCancel()
 
     /** 删除模型，回出错原因（成功为 null）。 */
-    fun delete(context: Context): String? {
-        val result = runCatching { JSONObject(Native.voiceModelDelete(VoiceConfig.modelRoot(context)) ?: "{}") }.getOrNull()
+    fun delete(context: Context, kind: String = VoiceConfig.MODEL_SENSEVOICE): String? {
+        val result = runCatching { JSONObject(Native.voiceModelDelete(VoiceConfig.modelRoot(context), kind) ?: "{}") }.getOrNull()
         lastError = null
         return when {
             result == null -> "删除时出错了"

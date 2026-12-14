@@ -510,6 +510,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
+name = "bzip2-rs"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beeb59e7e4c811ab37cc73680c798c7a5da77fc9989c62b09138e31ee740f735"
+dependencies = [
+ "crc32fast",
+ "tinyvec",
+]
+
+[[package]]
 name = "calloop"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4375,7 +4385,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qingjian-android"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bamboo-slip-i18n",
  "jiff",
@@ -4439,7 +4449,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-clipboard-app"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "arboard",
  "bamboo-slip",
@@ -4758,7 +4768,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-settings"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bamboo-slip",
  "bamboo-slip-i18n",
@@ -4846,12 +4856,14 @@ dependencies = [
 name = "qingjian-voice-offline"
 version = "0.1.1"
 dependencies = [
+ "bzip2-rs",
  "libloading 0.8.9",
  "qingjian-core",
  "reqwest",
  "rustls",
  "serde_json",
  "sha2 0.11.0",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -4861,7 +4873,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-server"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bamboo-slip-i18n",
  "dotenvy",
@@ -4892,7 +4904,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-translator"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "bamboo-slip-i18n",
  "dotenvy",
@@ -4911,7 +4923,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-tsf"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "qingjian-core",
  "qingjian-platform",

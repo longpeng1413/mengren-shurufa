@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use qingjian_core::{NoTranscriber, Transcriber, VoiceCalibrationConfig};
 use qingjian_voice::{VolcengineConfig, VolcengineTranscriber};
-use qingjian_voice_offline::{OfflineConfig, OfflineTranscriber, SpeechModel};
+use qingjian_voice_offline::{OfflineConfig, OfflineModelKind, OfflineTranscriber, SpeechModel};
 use serde::Deserialize;
 
 /// 设置页「语音识别」里填的（Kotlin 解出密钥后整份交过来）。不派生 `Debug`，免得密钥被打进日志。
@@ -27,6 +27,10 @@ pub struct VoiceSettings {
     /// App 的原生库目录；离线引擎按名字找不到时按这个目录找。
     #[serde(default)]
     pub library_dir: String,
+
+    /// 离线语音模型引擎 id（sensevoice / qwen3-asr-0.6b / firered-asr2）。
+    #[serde(default)]
+    pub offline_model: String,
 
     #[serde(default = "default_true")]
     pub calibration_enabled: bool,
@@ -65,8 +69,9 @@ impl VoiceSettings {
         }
         let library =
             Some(PathBuf::from(&self.library_dir)).filter(|_| !self.library_dir.is_empty());
+        let kind = OfflineModelKind::from_id(&self.offline_model);
         Some(OfflineConfig::new(
-            SpeechModel::new(&self.model_root),
+            SpeechModel::with_kind(&self.model_root, kind),
             library,
         ))
     }

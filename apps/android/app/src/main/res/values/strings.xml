@@ -299,6 +299,10 @@
     <string name="voice_none_note">没选识别服务时语音输入用不了</string>
     <string name="voice_note">填写豆包语音 API Key，选择已开通的 2.0 模型。流式识别边说边出字；录音文件识别在说完后提交，等待时间较长。只使用选定模型，不自动换模型。</string>
     <string name="voice_offline_model">离线语音模型</string>
+    <string name="voice_offline_kind">模型引擎</string>
+    <string name="voice_offline_kind_qwen3">Qwen3-ASR（热词·约 838 MB）</string>
+    <string name="voice_offline_kind_firered">FireRed2（极速·约 496 MB）</string>
+    <string name="voice_offline_kind_sensevoice">SenseVoice（轻量·约 229 MB）</string>
     <string name="voice_offline_installed">已下载，占用 %1$s</string>
     <string name="voice_offline_missing">还没下载，约 %1$s</string>
     <string name="voice_offline_partial">下载了一部分（%1$s / %2$s），再点下载会从断点继续</string>
@@ -307,7 +311,7 @@
     <string name="voice_offline_cancel">取消下载</string>
     <string name="voice_offline_test">测试识别</string>
     <string name="voice_offline_delete">删除模型</string>
-    <string name="voice_offline_note">在手机上识别，不联网、不收费，录音不离开手机。模型约 229 MB，第一次使用前下载（来自 GitHub，国内网络可能要开代理，代理设置与检查更新相同），下载可取消、可断点续传、下完自动校验。说话时边说边出字，说完一般一两秒内出最终结果；中文效果好，英文也能识别。模型空闲 3 分钟后从内存释放，之后第一次说话要多等一两秒。识别模型 SenseVoice 遵循 FunASR 模型许可，识别引擎 sherpa-onnx 为 Apache-2.0 许可。</string>
+    <string name="voice_offline_note">在手机上离线识别，不联网、不收费。提供三档引擎自由切换：Qwen3-ASR 识别最准并原生支持词库热词（推荐旗舰手机）；FireRed2 极速流畅；SenseVoice 最轻量省内存。下载可取消、可断点续传；空闲 5 分钟后自动释放内存。识别引擎 sherpa-onnx（Apache-2.0）。</string>
     <string name="voice_calib_section">识别校准与词库</string>
     <string name="voice_calib_enabled">语音词库校准</string>
     <string name="voice_calib_enabled_note">识别出文字后自动按专属词库与上下文校正同音错词</string>
