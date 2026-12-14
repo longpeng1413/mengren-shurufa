@@ -43,10 +43,10 @@ struct PendingCommit {
 pub const SAMPLE_RATE: u32 = 16_000;
 
 /// 正常采集在下一次轮询就收尾。若驱动卡住，限制等尾包的时间。
-const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_millis(60);
+const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_millis(35);
 
 /// 等不到 DLL 主动取走语音上屏时，兜底直接发送 Unicode 输入的等待时长。
-const VOICE_FALLBACK_DELAY: Duration = Duration::from_millis(180);
+const VOICE_FALLBACK_DELAY: Duration = Duration::from_millis(60);
 
 /// 整段原始峰值低于它（约 -50 dBFS）又没识别出字：麦克风多半被静音或被隐私设置挡住。
 const SILENT_PEAK: f32 = 0.003;

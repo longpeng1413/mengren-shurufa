@@ -76,16 +76,8 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
                 ui.toggle(R.string.sync_neon_title, R.string.sync_neon_note, ClipboardSync.neonEnabled(this)) {
                     prefs.edit().putBoolean(ClipboardSync.KEY_NEON, it).apply()
                 },
-                ui.toggle(R.string.sync_voice_cast_title, R.string.sync_voice_cast_note, ClipboardSync.voiceCastEnabled(this)) {
-                    ClipboardSync.setVoiceCastEnabled(this, it)
-                },
             ),
         )
-        val files = app.qingjian.inputmethod.clipboard.files.LanFiles
-        val received = files.received(this)
-        for (file in received) {
-            views += ui.group(null,ui.action(R.string.file_download, file.name) { files.save(this,file) })
-        }
         if (!on) return views
         val power = getSystemService(android.os.PowerManager::class.java)
         if (power != null && !power.isIgnoringBatteryOptimizations(packageName)) {
@@ -101,10 +93,20 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
                 }
             })
         }
-        views += ui.group(null,ui.toggle(R.string.file_title,R.string.file_limit,Native.lanFileEnabled()) {
-            if (!Native.lanFileConfigure("",it)) status=getString(R.string.file_failed)
-            rebuild()
-        })
+        val fileRows = mutableListOf<View>(
+            ui.toggle(R.string.file_title, R.string.file_limit, Native.lanFileEnabled()) {
+                if (!Native.lanFileConfigure("", it)) status = getString(R.string.file_failed)
+                rebuild()
+            },
+        )
+        val files = app.qingjian.inputmethod.clipboard.files.LanFiles
+        val received = files.received(this)
+        if (received.isNotEmpty()) {
+            fileRows += ui.action(R.string.file_received_list, getString(R.string.file_received_count, received.size)) {
+                showReceivedFiles(files, received)
+            }
+        }
+        views += ui.group(null, fileRows)
         views += ui.group(null, ui.action(R.string.phrases_sync_now, getString(R.string.phrases_sync_note)) {
             ClipboardSync.changed()
         })
@@ -285,6 +287,23 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
             .setPositiveButton(android.R.string.ok) { _, _ ->
                 val accepted = runCatching { Native.clipboardSyncJoin(address, input.text.toString()) }.getOrDefault(false)
                 status = if (accepted) null else getString(R.string.sync_bad_address)
+                rebuild()
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
+    }
+
+    private fun showReceivedFiles(
+        files: app.qingjian.inputmethod.clipboard.files.LanFiles,
+        received: List<java.io.File>,
+    ) {
+        val names = received.map { it.name }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(R.string.file_received_list)
+            .setItems(names) { _, which -> files.save(this, received[which]) }
+            .setNeutralButton(R.string.file_clear_all) { _, _ ->
+                files.clearReceived(this)
+                status = getString(R.string.file_cleared)
                 rebuild()
             }
             .setNegativeButton(android.R.string.cancel, null)

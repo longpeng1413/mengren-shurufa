@@ -520,6 +520,10 @@
     <string name="file_sent">文件已送达</string>
     <string name="file_partial">仅部分设备收到文件</string>
     <string name="file_received">已收到文件，可在键盘剪贴板点「保存到下载」</string>
+    <string name="file_received_list">已接收文件</string>
+    <string name="file_received_count">%1$d 个，点击保存或清理</string>
+    <string name="file_clear_all">清空全部</string>
+    <string name="file_cleared">已清空接收文件缓存</string>
     <string name="file_saved">已保存到下载</string>
     <string name="file_single">每次请复制一个文件；文件夹请先打成 ZIP</string>
 </resources>

@@ -102,9 +102,46 @@ pub const MAX_SEGMENT: usize = 20;
 /// 切点不早于第几秒（太早切出的段太短，上下文不够）。
 const MIN_CUT: usize = 10;
 
+/// 静音裁剪门限（约 -42 dBFS）。
+const SILENCE_PEAK: f32 = 0.008;
+
+/// 裁剪首尾静音段，两端保留约 180ms 缓冲；整段静音或过短时原样返回。
+pub fn trim_silence(samples: &[f32], sample_rate: u32) -> &[f32] {
+    let rate = sample_rate.max(1) as usize;
+    let frame = (rate / 50).max(1);
+    if samples.len() <= frame * 2 {
+        return samples;
+    }
+    let mut first_voiced = None;
+    let mut last_voiced = None;
+    let mut idx = 0;
+    while idx + frame <= samples.len() {
+        let peak = samples[idx..idx + frame]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        if peak >= SILENCE_PEAK {
+            if first_voiced.is_none() {
+                first_voiced = Some(idx);
+            }
+            last_voiced = Some(idx + frame);
+        }
+        idx += frame;
+    }
+    let (Some(first), Some(last)) = (first_voiced, last_voiced) else {
+        return samples;
+    };
+    let pad = (rate * 180) / 1000;
+    let start = first.saturating_sub(pad);
+    let end = (last + pad).min(samples.len());
+    if end.saturating_sub(start) < rate / 4 {
+        return samples;
+    }
+    &samples[start..end]
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Segmenter, join, quietest};
+    use super::{Segmenter, join, quietest, trim_silence};
 
     #[test]
     fn joins_chinese_directly_and_english_with_space() {
@@ -136,5 +173,19 @@ mod tests {
         assert_eq!(segmenter.current().len(), 21 * rate as usize - 1505);
         segmenter.append_done("第一段。");
         assert_eq!(segmenter.text_with("第二段"), "第一段。第二段");
+    }
+
+    #[test]
+    fn trims_leading_and_trailing_silence_with_padding() {
+        let rate = 1000;
+        let mut samples = vec![0.0f32; 4000];
+        // 中间 1500..2500 有语音信号
+        samples[1500..2500].fill(0.2);
+        let trimmed = trim_silence(&samples, rate);
+        assert_eq!(trimmed.len(), 1000 + 180 * 2);
+
+        // 纯静音原样返回
+        let silence = vec![0.0f32; 2000];
+        assert_eq!(trim_silence(&silence, rate).len(), 2000);
     }
 }

@@ -25,6 +25,12 @@ internal object LanFiles {
         .filter { it.name.startsWith("item-") && it.isDirectory }
         .sortedByDescending { it.lastModified() }.mapNotNull { it.listFiles()?.singleOrNull()?.takeIf(File::isFile) }
 
+    fun clearReceived(c: Context) {
+        root(c).listFiles().orEmpty()
+            .filter { it.name.startsWith("item-") && it.isDirectory }
+            .forEach { runCatching { it.deleteRecursively() } }
+    }
+
     fun single(c:Context) = notice(c,R.string.file_single)
     fun notice(c:Context,id:Int) = PrivateNotice.show(c,c.getString(id))
     fun mime(name:String) = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "application/octet-stream"

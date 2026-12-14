@@ -72,12 +72,7 @@ impl Session {
     fn run(&mut self, commands: &Receiver<Command>, cancelled: &AtomicBool) {
         loop {
             let mut finished = false;
-            let interval = if self.autoregressive {
-                AUTOREGRESSIVE_PARTIAL_EVERY
-            } else {
-                PARTIAL_EVERY
-            };
-            match commands.recv_timeout(interval) {
+            match commands.recv_timeout(PARTIAL_EVERY) {
                 Ok(command) => finished |= self.apply(command),
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
@@ -122,16 +117,13 @@ impl Session {
     }
 
     fn partial(&mut self, cancelled: &AtomicBool) {
-        let interval = if self.autoregressive {
-            AUTOREGRESSIVE_PARTIAL_EVERY
-        } else {
-            PARTIAL_EVERY
-        };
+        if self.autoregressive {
+            return;
+        }
         let samples = self.audio.current().len();
         if samples == self.decoded_samples
             || self.audio.seconds() < MIN_PARTIAL_SECONDS
-            || (self.autoregressive && self.audio.seconds() > MAX_AUTOREGRESSIVE_PARTIAL_SECONDS)
-            || self.decoded_at.elapsed() < interval
+            || self.decoded_at.elapsed() < PARTIAL_EVERY
         {
             return;
         }
@@ -155,9 +147,10 @@ impl Session {
 
     /// 识别一块；出错时交回出错并回 `None`（这段到此为止）。
     fn decode(&self, samples: &[f32]) -> Option<String> {
+        let trimmed = super::segmenter::trim_silence(samples, self.audio.sample_rate());
         match self.recognizer.decode_with_hotwords(
             self.audio.sample_rate(),
-            samples,
+            trimmed,
             self.hotwords_csv.as_deref(),
         ) {
             Ok(text) => Some(text),
@@ -172,12 +165,6 @@ impl Session {
 
 /// 非自回归模型（SenseVoice / FireRedASR2-CTC）说话途中重识别间隔。
 const PARTIAL_EVERY: Duration = Duration::from_millis(450);
-
-/// 自回归模型（Qwen3-ASR）说话途中重识别间隔，避免 CPU 排队卡顿。
-const AUTOREGRESSIVE_PARTIAL_EVERY: Duration = Duration::from_millis(1400);
-
-/// 自回归模型当前段超过该时长后跳过中间重识别，留待松手一次性出最终结果。
-const MAX_AUTOREGRESSIVE_PARTIAL_SECONDS: f32 = 10.0;
 
 /// 当前段不到这么长不出中间结果（太短的识别不准，白耗电）。
 const MIN_PARTIAL_SECONDS: f32 = 0.35;

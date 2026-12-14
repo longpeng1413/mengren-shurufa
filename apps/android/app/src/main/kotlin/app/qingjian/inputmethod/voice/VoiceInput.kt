@@ -172,6 +172,7 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
     }
 
     private fun end() {
+        ClipboardSync.setVoiceCastEnabled(context, false)
         recognizer = null
         panel = null
         after = After.NOTHING

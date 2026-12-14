@@ -24,7 +24,6 @@ object ClipboardSync {
     const val KEY_ENABLED = "clipboard_sync"
     const val KEY_NEON = "clipboard_sync_neon"
     const val KEY_DEVICE_NAME = "clipboard_device_name"
-    const val KEY_VOICE_CAST = "clipboard_voice_cast"
 
     private const val POLL_MILLIS = 200
 
@@ -58,11 +57,13 @@ object ClipboardSync {
 
     fun neonEnabled(context: Context) = Settings.preferences(context).getBoolean(KEY_NEON, true)
 
-    fun voiceCastEnabled(context: Context) =
-        enabled(context) && Settings.preferences(context).getBoolean(KEY_VOICE_CAST, false)
+    @Volatile
+    private var voiceCastSession = false
+
+    fun voiceCastEnabled(context: Context) = enabled(context) && voiceCastSession
 
     fun setVoiceCastEnabled(context: Context, on: Boolean) {
-        Settings.preferences(context).edit().putBoolean(KEY_VOICE_CAST, on).apply()
+        voiceCastSession = on && enabled(context)
     }
 
     fun addListener(listener: Listener) {
