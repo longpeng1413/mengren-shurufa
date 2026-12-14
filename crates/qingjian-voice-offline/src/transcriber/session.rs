@@ -125,11 +125,23 @@ impl Session {
             }
             if finished {
                 let current = self.audio.current().to_vec();
-                let min_tail = (self.audio.sample_rate() as usize * 120) / 1000;
-                if (self.audio.has_done() && current.len() < min_tail)
-                    || (self.autoregressive
-                        && !super::segmenter::has_speech(&current, self.audio.sample_rate()))
-                {
+                let rate = self.audio.sample_rate();
+                let min_tail = (rate as usize * 120) / 1000;
+                let skip_tail = if self.autoregressive {
+                    if self.audio.has_done() {
+                        current.len() < min_tail
+                            || !super::segmenter::has_tail_speech(
+                                &current,
+                                rate,
+                                self.audio.speech_peak(),
+                            )
+                    } else {
+                        !super::segmenter::has_any_sound(&current, rate)
+                    }
+                } else {
+                    false
+                };
+                if skip_tail {
                     let text = self.audio.text_with("");
                     if !cancelled.load(Ordering::Relaxed) {
                         let _ = self.events.send(TranscriptEvent::Final(text));
@@ -164,7 +176,7 @@ impl Session {
             // 自回归模型仅做最多一次首句轻预览；其余交由 split_on_pause 增量锁定出字，避免松手前排队堵塞。
             if !self.last_partial.is_empty()
                 || self.audio.seconds() < 2.2
-                || !super::segmenter::has_speech(self.audio.current(), self.audio.sample_rate())
+                || !super::segmenter::has_any_sound(self.audio.current(), self.audio.sample_rate())
             {
                 return;
             }
@@ -197,16 +209,24 @@ impl Session {
     /// 识别一块；出错时交回出错并回 `None`（这段到此为止）。
     fn decode(&self, samples: &[f32]) -> Option<String> {
         let rate = self.audio.sample_rate();
-        if self.autoregressive && !super::segmenter::has_speech(samples, rate) {
+        if self.autoregressive && !super::segmenter::has_any_sound(samples, rate) {
             return Some(String::new());
         }
+        let boosted = super::segmenter::normalize_low_gain(samples);
+        let input = boosted.as_deref().unwrap_or(samples);
         match self.recognizer.decode_with_hotwords(
             rate,
-            samples,
+            input,
             self.hotwords_csv.as_deref(),
         ) {
             Ok(text) => {
                 let audio_secs = samples.len() as f32 / rate.max(1) as f32;
+                tracing::debug!(
+                    audio_secs,
+                    chars = text.chars().count(),
+                    normalized = boosted.is_some(),
+                    "offline voice segment decoded"
+                );
                 if self.autoregressive && is_hotword_echo(&text, audio_secs, &self.hotwords) {
                     tracing::warn!(
                         audio_secs,

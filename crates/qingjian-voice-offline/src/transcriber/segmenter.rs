@@ -11,6 +11,9 @@ pub struct Segmenter {
 
     /// 前面已切走那几段的文字。
     done: String,
+
+    /// 本次录音出现过的最大振幅，用于切句后自适应判断尾巴是不是纯静音。
+    speech_peak: f32,
 }
 
 impl Segmenter {
@@ -19,6 +22,7 @@ impl Segmenter {
             sample_rate: sample_rate.max(1),
             current: Vec::new(),
             done: String::new(),
+            speech_peak: 0.0,
         }
     }
 
@@ -26,9 +30,16 @@ impl Segmenter {
         self.sample_rate
     }
 
+    pub fn speech_peak(&self) -> f32 {
+        self.speech_peak
+    }
+
     pub fn push(&mut self, samples: &[i16]) {
-        self.current
-            .extend(samples.iter().map(|&sample| f32::from(sample) / 32_768.0));
+        for &sample in samples {
+            let v = f32::from(sample) / 32_768.0;
+            self.speech_peak = self.speech_peak.max(v.abs());
+            self.current.push(v);
+        }
     }
 
     /// 当前段的录音。
@@ -90,7 +101,7 @@ impl Segmenter {
             .current
             .iter()
             .fold(0.0f32, |acc, &s| acc.max(s.abs()));
-        if seg_peak < 0.015 {
+        if seg_peak < 0.003 {
             return None;
         }
         let threshold = (seg_peak * 0.08).clamp(0.002, 0.015);
@@ -161,8 +172,8 @@ pub const MAX_SEGMENT: usize = 20;
 /// 切点不早于第几秒（太早切出的段太短，上下文不够）。
 const MIN_CUT: usize = 10;
 
-/// 判断一段音频里是否包含真实人声（至少 100ms 有效声音且峰值 >= -35 dBFS），防止纯静音喂给大模型产生幻觉。
-pub fn has_speech(samples: &[f32], sample_rate: u32) -> bool {
+/// 用于首句/整段：只拦截纯数字静音或极微底噪，绝不误杀手机低增益人声。
+pub fn has_any_sound(samples: &[f32], sample_rate: u32) -> bool {
     let rate = sample_rate.max(1) as usize;
     let frame = (rate / 50).max(1);
     let mut max_peak = 0.0f32;
@@ -173,12 +184,48 @@ pub fn has_speech(samples: &[f32], sample_rate: u32) -> bool {
             .iter()
             .fold(0.0f32, |acc, &s| acc.max(s.abs()));
         max_peak = max_peak.max(peak);
-        if peak >= 0.015 {
+        if peak >= 0.002 {
             voiced_frames += 1;
         }
         idx += frame;
     }
-    max_peak >= 0.018 && voiced_frames * 20 >= 100
+    max_peak >= 0.0025 && voiced_frames * 20 >= 60
+}
+
+/// 用于停顿切句后的尾巴：按整段语音峰值比例自适应判断是否为纯静音尾巴。
+pub fn has_tail_speech(samples: &[f32], sample_rate: u32, ref_peak: f32) -> bool {
+    let threshold = (ref_peak * 0.12).clamp(0.0025, 0.015);
+    let rate = sample_rate.max(1) as usize;
+    let frame = (rate / 50).max(1);
+    let mut max_peak = 0.0f32;
+    let mut voiced_frames = 0usize;
+    let mut idx = 0;
+    while idx + frame <= samples.len() {
+        let peak = samples[idx..idx + frame]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        max_peak = max_peak.max(peak);
+        if peak >= threshold {
+            voiced_frames += 1;
+        }
+        idx += frame;
+    }
+    max_peak >= threshold && voiced_frames * 20 >= 100
+}
+
+/// 对低增益人声（如手机无自动增益录音）温和归一化放大，提升识别清晰度；正常音量返回 None 零拷贝复用。
+pub fn normalize_low_gain(samples: &[f32]) -> Option<Vec<f32>> {
+    let peak = samples.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    if !(0.0025..0.12).contains(&peak) {
+        return None;
+    }
+    let gain = (0.30 / peak).min(12.0);
+    Some(
+        samples
+            .iter()
+            .map(|&s| (s * gain).clamp(-0.98, 0.98))
+            .collect(),
+    )
 }
 
 /// 自回归模型停顿切句阈值：攒够这么久且末尾有足够安静才切。
@@ -189,7 +236,7 @@ const AUTOREGRESSIVE_MIN_CUT: usize = 5;
 
 #[cfg(test)]
 mod tests {
-    use super::{Segmenter, has_speech, join, quietest};
+    use super::{Segmenter, has_any_sound, has_tail_speech, join, normalize_low_gain, quietest};
 
     #[test]
     fn joins_chinese_directly_and_english_with_space() {
@@ -251,14 +298,22 @@ mod tests {
     #[test]
     fn has_speech_rejects_silence_and_single_click_pulse() {
         let rate = 1000;
-        assert!(!has_speech(&vec![0.0f32; 2000], rate));
-        assert!(!has_speech(&vec![0.005f32; 2000], rate));
+        assert!(!has_any_sound(&vec![0.0f32; 2000], rate));
+        assert!(!has_any_sound(&vec![0.001f32; 2000], rate));
         let mut click = vec![0.0f32; 2000];
         click[100..120].fill(0.2);
-        assert!(!has_speech(&click, rate));
+        assert!(!has_any_sound(&click, rate));
 
-        let mut speech = vec![0.0f32; 1000];
-        speech[200..450].fill(0.1);
-        assert!(has_speech(&speech, rate));
+        // 手机低增益说话（振幅 0.006）必须放行
+        let mut low_gain = vec![0.0f32; 1000];
+        low_gain[200..450].fill(0.006);
+        assert!(has_any_sound(&low_gain, rate));
+        let boosted = normalize_low_gain(&low_gain).expect("low gain should normalize");
+        assert!(boosted[250] > 0.05 && boosted[250] <= 0.98);
+
+        // 前一句峰值 0.25 时，仅 0.01 的尾巴被判定为静音尾巴
+        let mut quiet_tail = vec![0.0f32; 1000];
+        quiet_tail[100..500].fill(0.01);
+        assert!(!has_tail_speech(&quiet_tail, rate, 0.25));
     }
 }
