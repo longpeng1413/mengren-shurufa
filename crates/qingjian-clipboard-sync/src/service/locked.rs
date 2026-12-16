@@ -5,35 +5,58 @@ use std::sync::{Arc, Mutex};
 use super::lock;
 use crate::error::SyncError;
 use crate::record::{Record, Stamp};
-use crate::sync::Replica;
+use crate::sync::{ApplyPreparer, PreparedRecord, Replica};
 
 #[derive(Clone)]
-pub(super) struct LockedReplica(Arc<Mutex<Box<dyn Replica + Send>>>);
+pub(super) struct LockedReplica {
+    inner: Arc<Mutex<Box<dyn Replica + Send>>>,
+
+    preparer: Option<ApplyPreparer>,
+}
 
 impl LockedReplica {
     pub fn new(replica: Box<dyn Replica + Send>) -> Self {
-        Self(Arc::new(Mutex::new(replica)))
+        let preparer = replica.apply_preparer();
+        Self {
+            inner: Arc::new(Mutex::new(replica)),
+            preparer,
+        }
     }
 }
 
 impl Replica for LockedReplica {
     fn stamps(&self) -> Result<Vec<Stamp>, SyncError> {
-        lock(&self.0).stamps()
+        lock(&self.inner).stamps()
     }
 
     fn record(&self, id: &str) -> Result<Option<Record>, SyncError> {
-        lock(&self.0).record(id)
+        lock(&self.inner).record(id)
     }
 
     fn record_size(&self, id: &str) -> Result<Option<usize>, SyncError> {
-        lock(&self.0).record_size(id)
+        lock(&self.inner).record_size(id)
     }
 
     fn contains(&self, id: &str) -> Result<bool, SyncError> {
-        lock(&self.0).contains(id)
+        lock(&self.inner).contains(id)
+    }
+
+    fn apply_preparer(&self) -> Option<ApplyPreparer> {
+        self.preparer.clone()
     }
 
     fn apply(&mut self, record: Record) -> Result<(), SyncError> {
-        lock(&self.0).apply(record)
+        let prepared = self.preparer.as_ref().and_then(|prepare| prepare(&record));
+        lock(&self.inner).apply_prepared(record, prepared)
+    }
+
+    fn apply_prepared(
+        &mut self,
+        record: Record,
+        prepared: Option<PreparedRecord>,
+    ) -> Result<(), SyncError> {
+        let prepared =
+            prepared.or_else(|| self.preparer.as_ref().and_then(|prepare| prepare(&record)));
+        lock(&self.inner).apply_prepared(record, prepared)
     }
 }

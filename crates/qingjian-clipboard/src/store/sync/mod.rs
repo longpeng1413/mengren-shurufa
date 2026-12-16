@@ -3,8 +3,10 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use qingjian_clipboard_sync::record::{clamp_future_time, content_id};
+use qingjian_clipboard_sync::sync::{ApplyPreparer, PreparedRecord};
 use qingjian_clipboard_sync::{Record, RecordKind, Replica, Stamp, SyncError};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -124,6 +126,29 @@ fn now_millis() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
+struct DecodedImage {
+    capture: Capture,
+
+    computed: Option<String>,
+
+    same: bool,
+}
+
+struct PreparedImage(Option<DecodedImage>);
+
+fn decode_sync_image(decode: ImageDecoder, image: &[u8]) -> Option<DecodedImage> {
+    decode(image).map(|(png, thumbnail)| {
+        let same = png == image;
+        let capture = Capture::image(png, thumbnail, String::new());
+        let computed = capture_id(&capture);
+        DecodedImage {
+            capture,
+            computed,
+            same,
+        }
+    })
+}
+
 impl StoreReplica {
     pub fn open(path: &Path, limit: usize, decode: ImageDecoder) -> Result<Self, ClipboardError> {
         Ok(Self {
@@ -132,17 +157,19 @@ impl StoreReplica {
         })
     }
 
-    fn apply_live(&mut self, record: Record) -> Result<(), ClipboardError> {
+    fn apply_live(
+        &mut self,
+        record: Record,
+        prepared: Option<PreparedRecord>,
+    ) -> Result<(), ClipboardError> {
         let id = record.stamp.id.clone();
         let at = clamp_future_time(record.stamp.at, now_millis());
         let decode = self.decode;
         let decoded = if matches!(record.kind, RecordKind::Image) {
-            decode(&record.image).map(|(png, thumbnail)| {
-                let same = png == record.image;
-                let capture = Capture::image(png, thumbnail, String::new());
-                let computed = capture_id(&capture);
-                (capture, computed, same)
-            })
+            match prepared.and_then(|value| value.downcast::<PreparedImage>().ok()) {
+                Some(predecoded) => predecoded.0,
+                None => decode_sync_image(decode, &record.image),
+            }
         } else {
             None
         };
@@ -178,8 +205,18 @@ impl StoreReplica {
                 )?;
             }
             RecordKind::Image => {
-                let Some((capture, computed, same)) = decoded else {
-                    tracing::info!(%id, "received image cannot be decoded");
+                let Some(DecodedImage {
+                    capture,
+                    computed,
+                    same,
+                }) = decoded
+                else {
+                    tracing::warn!(
+                        %id,
+                        bytes = record.image.len(),
+                        extension = %record.extension,
+                        "received sync image skipped: decode failed (unsupported format, corrupt payload, or pixel/size limit exceeded)"
+                    );
                     transaction.commit()?;
                     return Ok(());
                 };
@@ -392,11 +429,32 @@ impl Replica for StoreReplica {
         Ok(self.record_size(id)?.is_some())
     }
 
+    fn apply_preparer(&self) -> Option<ApplyPreparer> {
+        let decode = self.decode;
+        Some(Arc::new(move |record: &Record| {
+            if record.stamp.deleted || !matches!(record.kind, RecordKind::Image) {
+                return None;
+            }
+            Some(Box::new(PreparedImage(decode_sync_image(
+                decode,
+                &record.image,
+            ))))
+        }))
+    }
+
     fn apply(&mut self, record: Record) -> Result<(), SyncError> {
+        self.apply_prepared(record, None)
+    }
+
+    fn apply_prepared(
+        &mut self,
+        record: Record,
+        prepared: Option<PreparedRecord>,
+    ) -> Result<(), SyncError> {
         if record.stamp.deleted {
             self.apply_deleted(&record).map_err(storage)
         } else {
-            self.apply_live(record).map_err(storage)
+            self.apply_live(record, prepared).map_err(storage)
         }
     }
 }

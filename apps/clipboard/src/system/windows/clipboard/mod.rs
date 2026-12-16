@@ -47,6 +47,34 @@ const SENSITIVE_FORMATS: [PCWSTR; 2] = [
     w!("Clipboard Viewer Ignore"),
 ];
 
+/// Win32 官方防剪贴板历史与云同步排除格式（值必须为 DWORD 0）。
+const CLIPBOARD_HISTORY_EXCLUSION_FORMATS: [PCWSTR; 2] = [
+    w!("CanIncludeInClipboardHistory"),
+    w!("CanUploadToCloudClipboard"),
+];
+
+const TRANSIENT_EXCLUSION_DWORD_ZERO: [u8; 4] = 0u32.to_le_bytes();
+
+fn write_transient_exclusion_formats(opened: &Opened) -> usize {
+    let mut written = 0usize;
+    for name in CLIPBOARD_HISTORY_EXCLUSION_FORMATS {
+        let fmt = unsafe { RegisterClipboardFormatW(name) };
+        if fmt != 0 && opened.write(fmt, &TRANSIENT_EXCLUSION_DWORD_ZERO) {
+            written += 1;
+        }
+    }
+    for name in SENSITIVE_FORMATS {
+        let fmt = unsafe { RegisterClipboardFormatW(name) };
+        if fmt != 0 && opened.write(fmt, &TRANSIENT_EXCLUSION_DWORD_ZERO) {
+            written += 1;
+        }
+    }
+    if written == 0 {
+        tracing::warn!("failed to write any transient clipboard exclusion format");
+    }
+    written
+}
+
 /// 别的程序可能正占着剪贴板，打不开时重试这么多次。
 const OPEN_ATTEMPTS: u32 = 10;
 
@@ -121,26 +149,33 @@ impl Opened {
         }
     }
 
-    fn write(&self, format: u32, bytes: &[u8]) {
+    fn write(&self, format: u32, bytes: &[u8]) -> bool {
         unsafe {
             let Ok(global) = GlobalAlloc(
                 GMEM_MOVEABLE | windows::Win32::System::Memory::GMEM_ZEROINIT,
                 bytes.len().max(1),
             ) else {
-                tracing::warn!("clipboard allocation failed");
-                return;
+                tracing::warn!(format, "clipboard allocation failed");
+                return false;
             };
             let allocation = ClipboardMemory(global);
             let pointer = GlobalLock(global);
             if pointer.is_null() {
-                return;
+                tracing::warn!(format, "clipboard lock failed");
+                return false;
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
             let _ = GlobalUnlock(global);
             // 成功后这块内存归系统
             match SetClipboardData(format, Some(HANDLE(global.0))) {
-                Ok(_) => std::mem::forget(allocation),
-                Err(error) => tracing::warn!(%error, format, "clipboard write failed"),
+                Ok(_) => {
+                    std::mem::forget(allocation);
+                    true
+                }
+                Err(error) => {
+                    tracing::warn!(%error, format, "clipboard write failed");
+                    false
+                }
             }
         }
     }
@@ -344,7 +379,7 @@ pub fn write_payload(payload: &Payload) {
     SELF_WRITE.store(false, Ordering::Release);
 }
 
-/// 兼容瞬时粘贴：临时写入带防历史/防云同步标记的剪贴板并发送 Ctrl+V，300ms 后自动擦除并还原原文本。
+/// 兼容瞬时粘贴：在单次剪贴板事务内写入防监控/防历史/防云同步排除格式与临时文本并发送 Ctrl+V，300ms 后自动擦除并还原。
 pub(crate) fn paste_secret_transient(
     secret: &qingjian_clipboard_sync::private::Secret,
     replace: bool,
@@ -354,44 +389,34 @@ pub(crate) fn paste_secret_transient(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     SELF_WRITE.store(true, Ordering::SeqCst);
 
-    let backup = {
+    let encoded = Zeroizing::new(encode_text(secret.as_str()));
+    let (wrote, backup, written_seq) = {
         let Some(opened) = Opened::new() else {
             SELF_WRITE.store(false, Ordering::Release);
             return false;
         };
-        if marked_sensitive(&opened) {
+        let backup = if marked_sensitive(&opened) {
             None
         } else {
             opened.read(CF_UNICODETEXT, 1024 * 1024).map(Zeroizing::new)
+        };
+        if unsafe { EmptyClipboard() }.is_ok() {
+            let guards_written = write_transient_exclusion_formats(&opened);
+            let text_ok = guards_written > 0 && opened.write(CF_UNICODETEXT, &encoded);
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            SELF_WRITE_SEQ.store(seq, Ordering::Release);
+            if !text_ok {
+                tracing::warn!(
+                    guards_written,
+                    "transient private paste aborted: clipboard text or exclusion write failed"
+                );
+            }
+            (text_ok, backup, seq)
+        } else {
+            tracing::warn!("transient private paste aborted: EmptyClipboard failed");
+            (false, backup, 0)
         }
     };
-
-    let encoded = Zeroizing::new(encode_text(secret.as_str()));
-    let wrote = if let Some(opened) = Opened::new()
-        && unsafe { EmptyClipboard() }.is_ok()
-    {
-        for name in [
-            w!("CanIncludeInClipboardHistory"),
-            w!("CanUploadToCloudClipboard"),
-        ] {
-            let fmt = unsafe { RegisterClipboardFormatW(name) };
-            if fmt != 0 {
-                opened.write(fmt, &0u32.to_le_bytes());
-            }
-        }
-        for name in SENSITIVE_FORMATS {
-            let fmt = unsafe { RegisterClipboardFormatW(name) };
-            if fmt != 0 {
-                opened.write(fmt, &[0u8; 4]);
-            }
-        }
-        opened.write(CF_UNICODETEXT, &encoded);
-        true
-    } else {
-        false
-    };
-    let written_seq = unsafe { GetClipboardSequenceNumber() };
-    SELF_WRITE_SEQ.store(written_seq, Ordering::Release);
     SELF_WRITE.store(false, Ordering::Release);
     if !wrote {
         return false;
@@ -430,13 +455,26 @@ pub(crate) fn paste_secret_transient(
     std::thread::sleep(Duration::from_millis(300));
     if unsafe { GetClipboardSequenceNumber() } == written_seq {
         SELF_WRITE.store(true, Ordering::SeqCst);
-        if let Some(opened) = Opened::new()
-            && unsafe { EmptyClipboard() }.is_ok()
-            && let Some(prev) = backup
-        {
-            opened.write(CF_UNICODETEXT, &prev);
+        match Opened::new() {
+            Some(opened) => {
+                // 剪贴板锁内二次确认序号，杜绝锁外预判与 OpenClipboard 之间的 TOCTOU 竞态
+                if unsafe { GetClipboardSequenceNumber() } == written_seq {
+                    if unsafe { EmptyClipboard() }.is_ok() {
+                        if let Some(prev) = backup {
+                            write_transient_exclusion_formats(&opened);
+                            opened.write(CF_UNICODETEXT, &prev);
+                        }
+                        SELF_WRITE_SEQ
+                            .store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
+                    } else {
+                        tracing::warn!("transient private cleanup failed: EmptyClipboard failed");
+                    }
+                }
+            }
+            None => {
+                tracing::warn!("transient private cleanup failed: cannot open clipboard");
+            }
         }
-        SELF_WRITE_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
         SELF_WRITE.store(false, Ordering::Release);
     }
     sent
@@ -549,5 +587,39 @@ mod tests {
         let mut bytes = encode_text("中文\r\n  code");
         bytes.extend([65, 0]);
         assert_eq!(decode_text(&bytes), "中文\r\n  code");
+    }
+
+    #[test]
+    fn transient_exclusion_formats_include_official_win32_guards() {
+        use super::{
+            CLIPBOARD_HISTORY_EXCLUSION_FORMATS, SENSITIVE_FORMATS, TRANSIENT_EXCLUSION_DWORD_ZERO,
+        };
+        let history_names: Vec<String> = CLIPBOARD_HISTORY_EXCLUSION_FORMATS
+            .iter()
+            .map(|name| unsafe { name.to_string().unwrap() })
+            .collect();
+        let monitor_names: Vec<String> = SENSITIVE_FORMATS
+            .iter()
+            .map(|name| unsafe { name.to_string().unwrap() })
+            .collect();
+        assert_eq!(history_names.len(), 2);
+        assert_eq!(monitor_names.len(), 2);
+        assert!(
+            history_names
+                .iter()
+                .any(|n| n == "CanIncludeInClipboardHistory")
+        );
+        assert!(
+            history_names
+                .iter()
+                .any(|n| n == "CanUploadToCloudClipboard")
+        );
+        assert!(
+            monitor_names
+                .iter()
+                .any(|n| n == "ExcludeClipboardContentFromMonitorProcessing")
+        );
+        assert!(monitor_names.iter().any(|n| n == "Clipboard Viewer Ignore"));
+        assert_eq!(TRANSIENT_EXCLUSION_DWORD_ZERO, [0, 0, 0, 0]);
     }
 }

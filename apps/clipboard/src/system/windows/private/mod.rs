@@ -23,6 +23,9 @@ static COMPAT_PASTE: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(true);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
+/// 远控客户端释放修饰键存在网络透传延迟，放宽接收端等待上限。
+const VOICE_MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(1200);
+
 pub(crate) fn set_compat_paste(enabled: bool) {
     COMPAT_PASTE.store(enabled, Ordering::SeqCst);
 }
@@ -180,9 +183,6 @@ fn input_at(target: Option<isize>) -> bool {
     std::thread::spawn(move || {
         let _permit = permit;
         let _com = com::Com::new();
-        let focus = (unsafe { GetForegroundWindow() }.0 as isize == target)
-            .then(|| focus::Focus::capture(false))
-            .flatten();
         let until = Instant::now() + Duration::from_secs(2);
         while unsafe { GetForegroundWindow() }.0 as isize != target
             || [0x10, 0x11, 0x12, 0x5B, 0x5C]
@@ -204,45 +204,25 @@ fn input_at(target: Option<isize>) -> bool {
             return;
         }
         let hwnd = windows::Win32::Foundation::HWND(target as *mut _);
-        if focus::is_desktop_or_shell_window(hwnd) {
+        // 手动触发采用分层校验：非桌面/外壳且 UIA 未明确报告禁用或只读即放行，兼容 Electron/Chrome_WidgetWin_1 富文本输入框
+        if !focus::can_manual_paste(hwnd) {
             tracing::info!(
                 window_class = %focus::window_class_name(hwnd),
-                "Private input blocked on desktop or shell window"
+                "Private input blocked: shell window or disabled/read-only focus"
             );
             super::listener::notice("private.no_input_focus");
             return;
         }
-        // 松开快捷键后重确认焦点（按 Alt 可能短暂切焦，且部分浏览器 UIA 节点在松键后才就绪）
-        let active_focus = if let Some(captured) = focus
-            && captured.unchanged()
+        // 跨进程 UIA 调用期间焦点可能切走或锁屏，注入前必须二次确认
+        if blocked()
+            || automation::generation() != generation
+            || unsafe { GetForegroundWindow() }.0 as isize != target
         {
-            Some(captured)
-        } else {
-            let mut recaptured = focus::Focus::capture(false);
-            if recaptured.is_none() && focus::is_browser_window(hwnd) {
-                for _ in 0..3 {
-                    std::thread::sleep(Duration::from_millis(25));
-                    if blocked()
-                        || automation::generation() != generation
-                        || unsafe { GetForegroundWindow() }.0 as isize != target
-                    {
-                        super::listener::notice("private.failed");
-                        return;
-                    }
-                    recaptured = focus::Focus::capture(false);
-                    if recaptured.is_some() {
-                        break;
-                    }
-                }
-            }
-            recaptured
-        };
-        if !focus::can_accept_text(hwnd, active_focus.as_ref()) {
             tracing::info!(
                 window_class = %focus::window_class_name(hwnd),
-                "Private input blocked: no editable focus"
+                "Private input aborted: focus changed or session locked after UIA check"
             );
-            super::listener::notice("private.no_input_focus");
+            super::listener::notice("private.failed");
             return;
         }
         let committed = inject(&secret, false);
@@ -321,7 +301,7 @@ pub(crate) fn inject_voice_text(text: &str) -> bool {
             return false;
         }
     }
-    let until = Instant::now() + Duration::from_millis(350);
+    let until = Instant::now() + VOICE_MODIFIER_RELEASE_TIMEOUT;
     while [0x10u32, 0x11, 0x12, 0x5B, 0x5C]
         .iter()
         .any(|key| super::key_down(*key))

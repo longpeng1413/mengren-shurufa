@@ -53,7 +53,8 @@ fn dial_relay_persistent(shared: &Shared, peer: &Peer) -> Result<Transport, Sync
     Ok(Transport::Relay(Box::new(channel)))
 }
 
-pub(super) fn try_connect_persistent(
+/// 仅建立加密长连接（LAN 优先、中转兜底），不执行全量同步，供语音直输等低延迟通道立即发帧。
+pub(super) fn open_persistent_fast(
     shared: &Shared,
     peer: &Peer,
 ) -> Result<ActiveConn, (SyncError, bool)> {
@@ -88,22 +89,24 @@ pub(super) fn try_connect_persistent(
         None => return Err((SyncError::Handshake, true)),
     };
 
-    let relay = channel.is_relay();
-    let mut conn = ActiveConn {
-        channel,
-        pushed: Default::default(),
-        supports_pull: false,
-        last_remote_newest: None,
-        phrases_v2: false,
-    };
+    Ok(ActiveConn::new(channel))
+}
+
+/// 完成新连接上的元数据协商、全量同步、首次拉取与短语对账。
+pub(super) fn finish_persistent_handshake(
+    shared: &Shared,
+    peer: &Peer,
+    conn: &mut ActiveConn,
+) -> Result<(), (SyncError, bool)> {
+    let relay = conn.channel.is_relay();
     let started = Instant::now();
-    let capabilities = send_metadata(shared, &mut conn).map_err(|err| {
+    let capabilities = send_metadata(shared, conn).map_err(|err| {
         let rejected = matches!(err, SyncError::Protocol(_) | SyncError::Handshake);
         (err, rejected)
     })?;
     conn.phrases_v2 = capabilities & crate::service::metadata::CAP_PHRASES_V2 != 0;
     let rtt = (started.elapsed().as_millis() as u32).clamp(1, 9999);
-    if let Err(err) = send_full_sync(shared, &mut conn) {
+    if let Err(err) = send_full_sync(shared, conn) {
         return Err((err, false));
     }
     // 探测对端是否支持 FRAME_PULL_REQ（旧版仅返回 1 字节 FRAME_PONG，不发送新帧以免断连）
@@ -117,20 +120,40 @@ pub(super) fn try_connect_persistent(
     if pong.first().copied() != Some(FRAME_PONG) {
         return Err((SyncError::Protocol("bad pong".into()), false));
     }
+    conn.last_ping_at = Instant::now();
     if pong.len() >= 9 {
         conn.supports_pull = true;
         let newest: [u8; 8] = pong[1..9]
             .try_into()
             .map_err(|_| (SyncError::Protocol("bad pong".into()), false))?;
         let remote_newest = i64::from_le_bytes(newest);
-        if remote_newest > i64::MIN {
-            pull_missing_from_peer(shared, peer, &mut conn).map_err(|err| (err, false))?;
+        let remote_digest = if pong.len() >= 16 {
+            let digest: [u8; 7] = pong[9..16]
+                .try_into()
+                .map_err(|_| (SyncError::Protocol("bad pong".into()), false))?;
+            Some(digest)
+        } else {
+            None
+        };
+        if remote_newest > i64::MIN || remote_digest.is_some() {
+            pull_missing_from_peer(shared, peer, conn).map_err(|err| (err, false))?;
             conn.last_remote_newest = Some(remote_newest);
+            conn.last_remote_digest = remote_digest;
+            conn.pings_since_pull = 0;
         }
     }
-    send_phrases(shared, &mut conn).map_err(|err| (err, false))?;
+    send_phrases(shared, conn).map_err(|err| (err, false))?;
     lock(&shared.routes).insert(peer.device_id.clone(), relay);
     shared.record_link(&peer.device_id, true);
     shared.record_metrics(&peer.device_id, Some(rtt), true);
+    Ok(())
+}
+
+pub(super) fn try_connect_persistent(
+    shared: &Shared,
+    peer: &Peer,
+) -> Result<ActiveConn, (SyncError, bool)> {
+    let mut conn = open_persistent_fast(shared, peer)?;
+    finish_persistent_handshake(shared, peer, &mut conn)?;
     Ok(conn)
 }

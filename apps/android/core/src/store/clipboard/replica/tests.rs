@@ -3,8 +3,7 @@
 use super::*;
 
 fn folder(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("qj-android-sync-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("qj-android-sync-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -243,5 +242,37 @@ fn failed_apply_leaves_cache_not_ready_until_reload() {
     std::fs::remove_dir_all(&state_path).unwrap();
     assert_eq!(replica.record(&record.stamp.id).unwrap(), Some(record));
     assert!(replica.cache.lock().unwrap().ready);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn missing_image_file_returns_none_and_does_not_break_relay_stamps() {
+    let dir = folder("missing-image");
+    let mut replica = HistoryReplica::new(&dir, 10);
+    let image = Record::image(vec![10, 20, 30, 40], "png".into(), 1_000);
+    let text = Record::text("still-valid".into(), 2_000);
+    replica.apply(image.clone()).unwrap();
+    replica.apply(text.clone()).unwrap();
+    assert_eq!(replica.record_size(&image.stamp.id).unwrap(), Some(4));
+    assert_eq!(
+        replica.record_size(&text.stamp.id).unwrap(),
+        Some("still-valid".len())
+    );
+
+    // 删除底层图片文件，模拟系统清理或异常丢失
+    let path = replica.image_path(&image.stamp.id).unwrap();
+    std::fs::remove_file(&path).unwrap();
+
+    // 缺图必须优雅返回 Ok(None)，不得返回 Err 炸毁中转同步清单遍历
+    assert_eq!(replica.record_size(&image.stamp.id).unwrap(), None);
+    assert_eq!(replica.record(&image.stamp.id).unwrap(), None);
+    let valid_ids: Vec<String> = replica
+        .stamps()
+        .unwrap()
+        .into_iter()
+        .filter(|stamp| replica.record_size(&stamp.id).unwrap().is_some())
+        .map(|stamp| stamp.id)
+        .collect();
+    assert_eq!(valid_ids, vec![text.stamp.id]);
     std::fs::remove_dir_all(&dir).unwrap();
 }

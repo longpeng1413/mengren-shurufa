@@ -9,7 +9,7 @@ mod replica;
 pub(crate) mod wire;
 
 pub use progress::Progress;
-pub use replica::Replica;
+pub use replica::{ApplyPreparer, PreparedRecord, Replica};
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

@@ -8,14 +8,15 @@ use zeroize::Zeroizing;
 
 use super::super::event::SyncEvent;
 use super::super::received_item::ReceivedItem;
-use super::super::round::{Watcher, newest_at, peer_name, remember_new_ip};
+use super::super::round::{Watcher, peer_name, remember_new_ip};
 use super::super::state::{Shared, now_millis};
 use super::super::{device_id_of, lock};
 use super::{
     FRAME_ACK, FRAME_FULL_SYNC_REQ, FRAME_FULL_SYNC_WANT, FRAME_METADATA, FRAME_PHRASES_DATA,
     FRAME_PHRASES_DIGEST, FRAME_PHRASES_V2_DATA, FRAME_PHRASES_V2_DIGEST, FRAME_PHRASES_V2_WANT,
     FRAME_PHRASES_WANT, FRAME_PING, FRAME_PONG, FRAME_PRIVATE, FRAME_PRIVATE_ACK, FRAME_PULL_REQ,
-    FRAME_RECORD, FRAME_VOICE_ACK, FRAME_VOICE_TEXT, MAX_VOICE_TEXT_BYTES, secret_id_of, tagged,
+    FRAME_RECORD, FRAME_VOICE_ACK, FRAME_VOICE_TEXT, MAX_VOICE_TEXT_BYTES, PeerCmd, secret_id_of,
+    stamps_digest, tagged,
 };
 use crate::channel::{NOT_PAIRED, accept};
 use crate::error::SyncError;
@@ -81,9 +82,18 @@ pub(crate) fn respond<S: Read + Write>(
                     let _ = channel.send(NOT_PAIRED);
                     return Err(SyncError::NotPaired);
                 }
-                let mut pong = Vec::with_capacity(9);
+                let stamps = replica.stamps().unwrap_or_default();
+                let newest = stamps
+                    .iter()
+                    .filter(|stamp| !stamp.deleted && !stamp.forgotten)
+                    .map(|stamp| stamp.at)
+                    .max()
+                    .unwrap_or(i64::MIN);
+                let digest = stamps_digest(&stamps);
+                let mut pong = Vec::with_capacity(16);
                 pong.push(FRAME_PONG);
-                pong.extend_from_slice(&newest_at(&replica).to_le_bytes());
+                pong.extend_from_slice(&newest.to_le_bytes());
+                pong.extend_from_slice(&digest);
                 channel.send(&pong)?;
             }
             FRAME_METADATA => {
@@ -237,8 +247,13 @@ pub(crate) fn respond<S: Read + Write>(
                         Ok(applied)
                     })();
                     sync_watcher.finish_with_item(&res, newest_item.map(|(_, item)| item));
-                    res?;
+                    let applied = res?;
                     channel.send(&[FRAME_ACK])?;
+                    if applied > 0 {
+                        shared
+                            .sessions
+                            .broadcast_except(&device_id, || PeerCmd::PushClipboard);
+                    }
                 }
                 shared.record_link(&device_id, true);
             }
@@ -290,27 +305,49 @@ fn handle_record<S: Read + Write>(
     watcher.observe(Progress::Receiving);
     let device_id = device_id_of(remote_key);
     let mut filtered = BoundedReplica(replica);
-    let selected: &mut dyn Replica = if relay { &mut filtered } else { filtered.0 };
     let mut newest_item: Option<ReceivedItem> = None;
-    let res: Result<usize, SyncError> = (|| {
+    let res: Result<bool, SyncError> = (|| {
         if !record.is_consistent() {
             return Err(SyncError::Protocol("inconsistent record".into()));
         }
         record.stamp.at = clamp_future_time(record.stamp.at, now_millis());
-        let is_new = !selected.contains(&record.stamp.id)?;
-        if is_new && !record.stamp.deleted && !record.stamp.forgotten {
+        // 直接查底层副本 stamps，避免中转模式下 BoundedReplica 逐条加锁扫描 record_size()
+        let own = filtered
+            .0
+            .stamps()?
+            .into_iter()
+            .find(|stamp| stamp.id == record.stamp.id);
+        let is_new = own.is_none();
+        let changed = !record.stamp.forgotten
+            && own.is_none_or(|stamp| {
+                (record.stamp.at, record.stamp.deleted) > (stamp.at, stamp.deleted)
+            });
+        if !changed {
+            return Ok(false);
+        }
+        if is_new && !record.stamp.deleted {
             newest_item = Some(ReceivedItem {
                 id: record.stamp.id.clone(),
                 kind: record.kind,
             });
         }
+        let selected: &mut dyn Replica = if relay { &mut filtered } else { filtered.0 };
         selected.apply(record)?;
-        Ok(1)
+        Ok(true)
     })();
-    watcher.finish_with_item(&res, newest_item);
-    res?;
+    let watcher_res = res
+        .as_ref()
+        .map(|&changed| usize::from(changed))
+        .map_err(|_| SyncError::Protocol("record apply failed".into()));
+    watcher.finish_with_item(&watcher_res, newest_item);
+    let changed = res?;
     channel.send(&[FRAME_ACK])?;
     shared.record_link(&device_id, true);
+    if changed {
+        shared
+            .sessions
+            .broadcast_except(&device_id, || PeerCmd::PushClipboard);
+    }
     Ok(())
 }
 

@@ -10,12 +10,12 @@ mod tests;
 pub(in crate::service) use hub::SessionHub;
 pub(super) use server::respond;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
@@ -138,8 +138,57 @@ struct ActiveConn {
     pushed: HashMap<String, (i64, bool)>,
     supports_pull: bool,
     last_remote_newest: Option<i64>,
+    last_remote_digest: Option<[u8; 7]>,
+    pings_since_pull: u8,
+    last_ping_at: Instant,
+    last_lan_probe_addr: Option<SocketAddr>,
 
     phrases_v2: bool,
+}
+
+impl ActiveConn {
+    fn new(channel: Transport) -> Self {
+        Self {
+            channel,
+            pushed: HashMap::new(),
+            supports_pull: false,
+            last_remote_newest: None,
+            last_remote_digest: None,
+            pings_since_pull: 0,
+            last_ping_at: Instant::now(),
+            last_lan_probe_addr: None,
+            phrases_v2: false,
+        }
+    }
+}
+
+/// 计算本地非遗忘条目的顺序无关 56-bit 集合摘要，随 16 字节 `FRAME_PONG` 传回，兼容旧端 `receive_limited(16)`。
+pub(super) fn stamps_digest(stamps: &[crate::record::Stamp]) -> [u8; 7] {
+    let mut acc: u64 = 0;
+    let mut count: u64 = 0;
+    for stamp in stamps {
+        if stamp.forgotten {
+            continue;
+        }
+        count = count.wrapping_add(1);
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in stamp.id.as_bytes() {
+            h ^= u64::from(*byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        for byte in stamp.at.to_le_bytes() {
+            h ^= u64::from(byte);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= u64::from(u8::from(stamp.deleted));
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        acc = acc.wrapping_add(h);
+    }
+    let mixed = acc ^ count.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let bytes = mixed.to_le_bytes();
+    [
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
+    ]
 }
 
 fn tagged(tag: u8, body: &[u8]) -> Vec<u8> {
@@ -157,11 +206,22 @@ fn find_peer(shared: &Shared, device_id: &str) -> Option<Peer> {
         .cloned()
 }
 
-fn lan_address(shared: &Shared, peer: &Peer) -> Option<SocketAddr> {
-    let online = lock(&shared.nearby)
+fn nearby_lan_address(shared: &Shared, peer: &Peer) -> Option<SocketAddr> {
+    let addr = lock(&shared.nearby)
         .get(&peer.device_id)
-        .map(|value| value.address);
-    let addr = online.or_else(|| peer.last_address.as_deref()?.parse().ok())?;
+        .map(|value| value.address)?;
+    if super::local_ip::is_self_endpoint(addr, shared.port) {
+        tracing::debug!(peer = %peer.name, %addr, "ignoring self-pointing nearby endpoint");
+        return None;
+    }
+    Some(addr)
+}
+
+fn lan_address(shared: &Shared, peer: &Peer) -> Option<SocketAddr> {
+    if let Some(addr) = nearby_lan_address(shared, peer) {
+        return Some(addr);
+    }
+    let addr = peer.last_address.as_deref()?.parse().ok()?;
     if super::local_ip::is_self_endpoint(addr, shared.port) {
         tracing::debug!(peer = %peer.name, %addr, "ignoring self-pointing peer endpoint");
         return None;
@@ -331,10 +391,12 @@ fn send_full_sync(shared: &Shared, conn: &mut ActiveConn) -> Result<(), SyncErro
         return Err(SyncError::Protocol("bad full sync reply".into()));
     }
     let they_want: Vec<String> = serde_json::from_slice(&first[1..])?;
+    let mut skipped = HashSet::new();
     for id in &they_want {
         if let Some(record) = selected.record(id)? {
             conn.channel.send_record(FRAME_RECORD, &record)?;
         } else {
+            skipped.insert(id.as_str());
             conn.channel.send(&[FRAME_RECORD])?;
         }
     }
@@ -349,7 +411,7 @@ fn send_full_sync(shared: &Shared, conn: &mut ActiveConn) -> Result<(), SyncErro
     }
     conn.pushed = local
         .into_iter()
-        .filter(|stamp| !stamp.forgotten)
+        .filter(|stamp| !stamp.forgotten && !skipped.contains(stamp.id.as_str()))
         .map(|stamp| (stamp.id, (stamp.at, stamp.deleted)))
         .collect();
     Ok(())

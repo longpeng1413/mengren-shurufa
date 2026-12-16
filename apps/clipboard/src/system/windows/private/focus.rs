@@ -106,14 +106,49 @@ impl Focus {
     }
 }
 
-pub(super) fn can_accept_text(window: HWND, captured: Option<&Focus>) -> bool {
-    if window.is_invalid() || is_desktop_or_shell_window(window) {
+pub(super) fn manual_paste_allowed(
+    window_valid: bool,
+    is_desktop_or_shell: bool,
+    element_enabled: Option<bool>,
+    value_read_only: Option<bool>,
+) -> bool {
+    window_valid
+        && !is_desktop_or_shell
+        && element_enabled != Some(false)
+        && value_read_only != Some(true)
+}
+
+fn focused_element_state() -> (Option<bool>, Option<bool>) {
+    let Ok(automation): Result<IUIAutomation, _> =
+        (unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return (None, None);
+    };
+    let Ok(element) = (unsafe { automation.GetFocusedElement() }) else {
+        return (None, None);
+    };
+    let enabled = unsafe { element.CurrentIsEnabled() }
+        .ok()
+        .map(|value| value.as_bool());
+    let read_only =
+        unsafe { element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }
+            .ok()
+            .and_then(|pattern| {
+                unsafe { pattern.CurrentIsReadOnly() }
+                    .ok()
+                    .map(|value| value.as_bool())
+            });
+    (enabled, read_only)
+}
+
+pub(super) fn can_manual_paste(window: HWND) -> bool {
+    let valid = !window.is_invalid();
+    let shell = !valid || is_desktop_or_shell_window(window);
+    if shell {
         return false;
     }
-    if captured.is_some() {
-        return true;
-    }
-    has_active_caret(window) || is_terminal_window(window)
+    let (enabled, read_only) = focused_element_state();
+    manual_paste_allowed(valid, shell, enabled, read_only)
 }
 
 pub(super) fn window_class_name(window: HWND) -> String {
@@ -183,14 +218,6 @@ pub(super) fn is_desktop_or_shell_window(window: HWND) -> bool {
     let host = if !root.is_invalid() { root } else { window };
     unsafe { FindWindowExW(Some(host), None, w!("SHELLDLL_DefView"), None) }
         .is_ok_and(|child| !child.is_invalid())
-}
-
-fn is_terminal_window(window: HWND) -> bool {
-    let class = window_class(window);
-    matches!(
-        class.as_str(),
-        "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty" | "VirtualConsoleClass"
-    )
 }
 
 fn has_active_caret(window: HWND) -> bool {
@@ -298,5 +325,56 @@ mod tests {
         assert!(is_editable_uia_control(50003, true, Some(false), false));
         assert!(!is_editable_uia_control(50003, true, Some(true), false));
         assert!(!is_editable_uia_control(50003, false, None, false));
+    }
+
+    #[test]
+    fn chrome_widgetwin_manual_paste_allowed_while_autofill_stays_strict() {
+        let chrome_class = "Chrome_WidgetWin_1";
+        let is_shell = is_desktop_or_shell_class(chrome_class);
+        assert!(!is_shell);
+
+        // Electron/Antigravity 自定义富文本输入框常暴露为 Document 且无 ValuePattern/TextEditPattern：
+        // 自动填入安全门禁必须拦截，但手动私密粘贴在非只读时必须放行。
+        assert!(!is_editable_uia_control(
+            UIA_DocumentControlTypeId.0,
+            false,
+            None,
+            false
+        ));
+        assert!(manual_paste_allowed(true, is_shell, None, None));
+        assert!(manual_paste_allowed(
+            true,
+            is_shell,
+            Some(true),
+            Some(false)
+        ));
+
+        // UIA 明确报告只读、禁用（IsEnabled == false）、窗口无效或为桌面/外壳时，手动私密粘贴必须拦截。
+        assert!(!manual_paste_allowed(
+            true,
+            is_shell,
+            Some(true),
+            Some(true)
+        ));
+        assert!(!manual_paste_allowed(true, is_shell, Some(false), None));
+        assert!(!manual_paste_allowed(
+            true,
+            is_shell,
+            Some(false),
+            Some(false)
+        ));
+        assert!(!manual_paste_allowed(false, false, None, None));
+        assert!(!manual_paste_allowed(
+            true,
+            is_desktop_or_shell_class("Progman"),
+            Some(true),
+            None
+        ));
+        assert!(!manual_paste_allowed(
+            true,
+            is_desktop_or_shell_class("Shell_TrayWnd"),
+            Some(true),
+            Some(false)
+        ));
     }
 }

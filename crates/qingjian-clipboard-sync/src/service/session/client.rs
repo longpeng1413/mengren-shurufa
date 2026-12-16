@@ -1,6 +1,6 @@
 //! 已配对设备的常驻后台线程：建连、心跳、增量推送、主动拉取与断线重连。
 
-use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -9,12 +9,14 @@ use std::time::{Duration, Instant};
 use super::super::lock;
 use super::super::round::{Watcher, newest_at, sync_peer as legacy_sync_peer};
 use super::super::state::{Shared, now_millis};
-use super::dial::{dial_lan_persistent, try_connect_persistent};
+use super::dial::{
+    dial_lan_persistent, finish_persistent_handshake, open_persistent_fast, try_connect_persistent,
+};
 use super::{
     ActiveConn, BACKOFF_MS, FRAME_ACK, FRAME_FULL_SYNC_WANT, FRAME_PING, FRAME_PONG,
     FRAME_PULL_REQ, FRAME_RECORD, HEARTBEAT_INTERVAL, LEGACY_COOLDOWN, PeerCmd, handle_not_paired,
-    handle_private_command, lan_address, push_voice_text_frame, send_full_sync, send_metadata,
-    send_phrases, tagged,
+    handle_private_command, lan_address, nearby_lan_address, push_voice_text_frame, send_full_sync,
+    send_metadata, send_phrases, tagged,
 };
 use crate::channel::NOT_PAIRED;
 use crate::error::SyncError;
@@ -23,6 +25,9 @@ use crate::record::{Stamp, clamp_future_time};
 use crate::relay::BoundedReplica;
 use crate::sync::wire::ReceivedFrame;
 use crate::sync::{Progress, Replica};
+
+/// 兼容 0.6.6/0.6.7 旧端（9 字节 PONG 无摘要）时，每 N 轮心跳兜底轻拉一次，避免跨端时间戳精度偏差永久漏拉。
+const LEGACY_FALLBACK_PULL_PINGS: u8 = 3;
 
 fn parse_pull_want(first: &[u8]) -> Result<Vec<String>, SyncError> {
     if first == NOT_PAIRED {
@@ -139,19 +144,79 @@ fn push_incremental(shared: &Shared, conn: &mut ActiveConn) -> Result<(), SyncEr
     Ok(())
 }
 
-fn deliver_voice_on_conn(
-    shared: &Shared,
-    peer: &Peer,
-    active: &mut ActiveConn,
-    text: &str,
-) -> Result<bool, SyncError> {
-    if !active.supports_pull {
-        let _ = probe_peer(shared, peer, active)?;
+fn probe_capabilities_only(active: &mut ActiveConn) -> Result<bool, SyncError> {
+    active.channel.send(&[FRAME_PING])?;
+    let pong = active.channel.receive_limited(16)?;
+    if pong.first().copied() != Some(FRAME_PONG) {
+        return Err(SyncError::Protocol("bad pong".into()));
     }
-    if !active.supports_pull {
+    active.last_ping_at = Instant::now();
+    if pong.len() >= 9 {
+        active.supports_pull = true;
+    }
+    Ok(active.supports_pull)
+}
+
+fn deliver_voice_on_conn(active: &mut ActiveConn, text: &str) -> Result<bool, SyncError> {
+    if !active.supports_pull && !probe_capabilities_only(active)? {
         return Ok(false);
     }
     push_voice_text_frame(active, text)
+}
+
+fn send_voice_on_fast_conn(
+    shared: &Shared,
+    peer: &Peer,
+    conn: &mut Option<ActiveConn>,
+    text: &str,
+    reply: Sender<bool>,
+) {
+    let mut fast = match open_persistent_fast(shared, peer) {
+        Ok(active) => active,
+        Err((SyncError::NotPaired, _)) => {
+            handle_not_paired(shared, peer);
+            if reply.send(false).is_err() {
+                tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
+            }
+            return;
+        }
+        Err(_) => {
+            shared.record_metrics(&peer.device_id, None, false);
+            shared.record_link(&peer.device_id, false);
+            if reply.send(false).is_err() {
+                tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
+            }
+            return;
+        }
+    };
+    match push_voice_text_frame(&mut fast, text) {
+        Ok(accepted) => {
+            fast.supports_pull = true;
+            shared.record_link(&peer.device_id, true);
+            if reply.send(accepted).is_err() {
+                tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
+            }
+            match finish_persistent_handshake(shared, peer, &mut fast) {
+                Ok(()) => *conn = Some(fast),
+                Err((SyncError::NotPaired, _)) => handle_not_paired(shared, peer),
+                Err((err, _)) => {
+                    tracing::debug!(peer = %peer.name, %err, "post-voice full sync failed");
+                }
+            }
+        }
+        Err(SyncError::NotPaired) => {
+            handle_not_paired(shared, peer);
+            if reply.send(false).is_err() {
+                tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
+            }
+        }
+        Err(_) => {
+            shared.record_metrics(&peer.device_id, None, false);
+            if reply.send(false).is_err() {
+                tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
+            }
+        }
+    }
 }
 
 pub(super) fn handle_voice_command(
@@ -161,32 +226,21 @@ pub(super) fn handle_voice_command(
     text: &str,
     reply: Sender<bool>,
 ) {
-    if conn.is_none() {
-        match try_connect_persistent(shared, peer) {
-            Ok(active) => *conn = Some(active),
-            Err((SyncError::NotPaired, _)) => {
-                handle_not_paired(shared, peer);
-                let _ = reply.send(false);
-                return;
-            }
-            Err(_) => {
-                shared.record_link(&peer.device_id, false);
-                let _ = reply.send(false);
-                return;
-            }
-        }
-    }
     if let Some(active) = conn.as_mut() {
-        match deliver_voice_on_conn(shared, peer, active, text) {
+        match deliver_voice_on_conn(active, text) {
             Ok(accepted) => {
                 shared.record_link(&peer.device_id, true);
-                let _ = reply.send(accepted);
+                if reply.send(accepted).is_err() {
+                    tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
+                }
                 return;
             }
             Err(SyncError::NotPaired) => {
                 *conn = None;
                 handle_not_paired(shared, peer);
-                let _ = reply.send(false);
+                if reply.send(false).is_err() {
+                    tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
+                }
                 return;
             }
             Err(_) => {
@@ -194,31 +248,38 @@ pub(super) fn handle_voice_command(
             }
         }
     }
-    match try_connect_persistent(shared, peer) {
-        Ok(mut reconnected) => match deliver_voice_on_conn(shared, peer, &mut reconnected, text) {
-            Ok(accepted) => {
-                shared.record_link(&peer.device_id, true);
-                *conn = Some(reconnected);
-                let _ = reply.send(accepted);
-            }
-            Err(SyncError::NotPaired) => {
-                handle_not_paired(shared, peer);
-                let _ = reply.send(false);
-            }
-            Err(_) => {
-                shared.record_metrics(&peer.device_id, None, false);
-                let _ = reply.send(false);
-            }
-        },
-        Err((SyncError::NotPaired, _)) => {
-            handle_not_paired(shared, peer);
-            let _ = reply.send(false);
-        }
-        Err(_) => {
-            shared.record_metrics(&peer.device_id, None, false);
-            let _ = reply.send(false);
-        }
+    send_voice_on_fast_conn(shared, peer, conn, text, reply);
+}
+
+fn next_heartbeat_wait(now: Instant, last_ping_at: Instant, interval: Duration) -> Duration {
+    interval.saturating_sub(now.saturating_duration_since(last_ping_at))
+}
+
+fn heartbeat_due(now: Instant, last_ping_at: Instant, interval: Duration) -> bool {
+    now.saturating_duration_since(last_ping_at) >= interval
+}
+
+fn should_reset_backoff(cmd: &PeerCmd) -> bool {
+    matches!(
+        cmd,
+        PeerCmd::PushClipboard | PeerCmd::PushVoiceText { .. } | PeerCmd::Reconnect
+    )
+}
+
+fn should_pull_on_pong(
+    raw_newest: i64,
+    local_newest: i64,
+    last_remote_newest: Option<i64>,
+    remote_digest: Option<[u8; 7]>,
+    last_remote_digest: Option<[u8; 7]>,
+    pings_since_pull: u8,
+    now: i64,
+) -> bool {
+    if let Some(digest) = remote_digest {
+        return last_remote_digest != Some(digest);
     }
+    newest_worth_pulling(raw_newest, local_newest, last_remote_newest, now).is_some()
+        || pings_since_pull.saturating_add(1) >= LEGACY_FALLBACK_PULL_PINGS
 }
 
 fn newest_worth_pulling(
@@ -242,21 +303,37 @@ fn probe_peer(shared: &Shared, peer: &Peer, active: &mut ActiveConn) -> Result<u
         return Err(SyncError::Protocol("bad pong".into()));
     }
     let rtt = (started.elapsed().as_millis() as u32).clamp(1, 9999);
+    active.last_ping_at = Instant::now();
     if pong.len() >= 9 {
         active.supports_pull = true;
         let newest: [u8; 8] = pong[1..9]
             .try_into()
             .map_err(|_| SyncError::Protocol("bad pong".into()))?;
         let remote_newest = i64::from_le_bytes(newest);
+        let remote_digest = if pong.len() >= 16 {
+            let digest: [u8; 7] = pong[9..16]
+                .try_into()
+                .map_err(|_| SyncError::Protocol("bad pong".into()))?;
+            Some(digest)
+        } else {
+            None
+        };
         let local_newest = newest_at(&shared.replica);
-        if let Some(remote_newest) = newest_worth_pulling(
+        if should_pull_on_pong(
             remote_newest,
             local_newest,
             active.last_remote_newest,
+            remote_digest,
+            active.last_remote_digest,
+            active.pings_since_pull,
             now_millis(),
         ) {
             pull_missing_from_peer(shared, peer, active)?;
             active.last_remote_newest = Some(remote_newest);
+            active.last_remote_digest = remote_digest;
+            active.pings_since_pull = 0;
+        } else if remote_digest.is_none() {
+            active.pings_since_pull = active.pings_since_pull.saturating_add(1);
         }
     }
     Ok(rtt)
@@ -265,22 +342,36 @@ fn probe_peer(shared: &Shared, peer: &Peer, active: &mut ActiveConn) -> Result<u
 fn switch_to_lan(
     shared: &Shared,
     peer: &Peer,
-    addr: std::net::SocketAddr,
+    addr: SocketAddr,
 ) -> Result<(ActiveConn, u32), SyncError> {
     let channel = dial_lan_persistent(shared, peer, addr)?;
-    let mut switched = ActiveConn {
-        channel,
-        pushed: HashMap::new(),
-        supports_pull: false,
-        last_remote_newest: None,
-        phrases_v2: false,
-    };
+    let mut switched = ActiveConn::new(channel);
     let capabilities = send_metadata(shared, &mut switched)?;
     switched.phrases_v2 = capabilities & crate::service::metadata::CAP_PHRASES_V2 != 0;
     send_full_sync(shared, &mut switched)?;
     let rtt = probe_peer(shared, peer, &mut switched)?;
     send_phrases(shared, &mut switched)?;
     Ok((switched, rtt))
+}
+
+fn lan_switch_candidate(
+    shared: &Shared,
+    peer: &Peer,
+    active: &mut ActiveConn,
+    explicit_trigger: bool,
+) -> Option<SocketAddr> {
+    if !active.channel.is_relay() {
+        return None;
+    }
+    if explicit_trigger {
+        return lan_address(shared, peer);
+    }
+    let discovered = nearby_lan_address(shared, peer)?;
+    if active.last_lan_probe_addr == Some(discovered) {
+        return None;
+    }
+    active.last_lan_probe_addr = Some(discovered);
+    Some(discovered)
 }
 
 pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Receiver<PeerCmd>) {
@@ -315,27 +406,87 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
                         if !lock(&shared.relay).enabled {
                             legacy_sync_peer(&shared, &peer);
                         }
-                        let wait = Duration::from_millis(
-                            BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)],
-                        );
+                        let mut deadline = Instant::now()
+                            + Duration::from_millis(
+                                BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)],
+                            );
                         backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
-                        match rx.recv_timeout(wait) {
-                            Ok(PeerCmd::Stop) | Err(RecvTimeoutError::Disconnected) => break,
-                            Ok(PeerCmd::PushPrivate { reply, .. }) => {
-                                let _ = reply.send(false);
+                        while !shared.stop.load(Ordering::Relaxed) {
+                            let wait = deadline.saturating_duration_since(Instant::now());
+                            match rx.recv_timeout(wait) {
+                                Ok(first) => {
+                                    let mut stop = false;
+                                    let mut wake_reconnect = false;
+                                    let mut reset_backoff = false;
+                                    let mut voices = Vec::new();
+                                    let mut drain = |item: PeerCmd| match item {
+                                        PeerCmd::Stop => stop = true,
+                                        PeerCmd::PushPrivate { reply, .. } => {
+                                            if reply.send(false).is_err() {
+                                                tracing::debug!(
+                                                    peer = %peer.name,
+                                                    "private reply receiver dropped"
+                                                );
+                                            }
+                                        }
+                                        PeerCmd::PushVoiceText { text, reply } => {
+                                            voices.push((text, reply));
+                                        }
+                                        cmd @ (PeerCmd::PushClipboard | PeerCmd::Reconnect) => {
+                                            if should_reset_backoff(&cmd) {
+                                                reset_backoff = true;
+                                            }
+                                            wake_reconnect = true;
+                                        }
+                                        PeerCmd::AddressUpdated
+                                        | PeerCmd::ForceResync
+                                        | PeerCmd::PushPhrases => {
+                                            wake_reconnect = true;
+                                        }
+                                    };
+                                    drain(first);
+                                    while let Ok(extra) = rx.try_recv() {
+                                        drain(extra);
+                                    }
+                                    if stop {
+                                        for (_, reply) in voices {
+                                            if reply.send(false).is_err() {
+                                                tracing::debug!(
+                                                    peer = %peer.name,
+                                                    "voice reply receiver dropped"
+                                                );
+                                            }
+                                        }
+                                        return;
+                                    }
+                                    let had_voice = !voices.is_empty();
+                                    for (text, reply) in voices {
+                                        handle_voice_command(
+                                            &shared, &peer, &mut conn, &text, reply,
+                                        );
+                                    }
+                                    if conn.is_some() {
+                                        backoff_idx = 0;
+                                        break;
+                                    }
+                                    if reset_backoff {
+                                        backoff_idx = 0;
+                                    }
+                                    if wake_reconnect {
+                                        break;
+                                    }
+                                    // 离线语音试连失败且无其他重连唤醒时保持退避节奏，不 0ms 二次撞墙
+                                    if had_voice {
+                                        deadline = Instant::now()
+                                            + Duration::from_millis(
+                                                BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)],
+                                            );
+                                        backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+                                    }
+                                }
+                                Err(RecvTimeoutError::Timeout) => break,
+                                Err(RecvTimeoutError::Disconnected) => return,
                             }
-                            Ok(PeerCmd::PushVoiceText { text, reply }) => {
-                                backoff_idx = 0;
-                                handle_voice_command(&shared, &peer, &mut conn, &text, reply);
-                            }
-                            Ok(
-                                PeerCmd::PushClipboard
-                                | PeerCmd::PushPhrases
-                                | PeerCmd::AddressUpdated
-                                | PeerCmd::ForceResync,
-                            )
-                            | Err(RecvTimeoutError::Timeout) => {}
-                            Ok(PeerCmd::Reconnect) => backoff_idx = 0,
                         }
                         continue;
                     }
@@ -343,7 +494,10 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
             }
         }
 
-        let cmd = match rx.recv_timeout(HEARTBEAT_INTERVAL) {
+        let wait = conn.as_ref().map_or(HEARTBEAT_INTERVAL, |active| {
+            next_heartbeat_wait(Instant::now(), active.last_ping_at, HEARTBEAT_INTERVAL)
+        });
+        let cmd = match rx.recv_timeout(wait) {
             Ok(cmd) => Some(cmd),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -353,36 +507,37 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
             break;
         }
 
-        if let Some(command @ PeerCmd::PushPrivate { .. }) = cmd {
-            handle_private_command(&shared, &mut conn, command);
-            continue;
-        }
-
-        if let Some(PeerCmd::PushVoiceText { text, reply }) = cmd {
-            handle_voice_command(&shared, &peer, &mut conn, &text, reply);
-            continue;
-        }
-
-        // 合并连续的 PushClipboard，减少重复扫描
-        let mut need_clip = matches!(cmd, Some(PeerCmd::PushClipboard));
-        let mut need_phrases = matches!(cmd, Some(PeerCmd::PushPhrases));
-        let mut need_resync = matches!(cmd, Some(PeerCmd::ForceResync));
-        let mut addr_updated = matches!(cmd, Some(PeerCmd::AddressUpdated));
-        let mut need_probe = matches!(cmd, Some(PeerCmd::Reconnect));
-        while let Ok(extra) = rx.try_recv() {
-            match extra {
-                PeerCmd::Stop => return,
+        let mut need_clip = false;
+        let mut need_phrases = false;
+        let mut need_resync = false;
+        let mut addr_updated = false;
+        let mut need_probe = false;
+        let mut consume = |item: PeerCmd, conn: &mut Option<ActiveConn>| -> bool {
+            match item {
+                PeerCmd::Stop => return true,
                 PeerCmd::PushClipboard => need_clip = true,
                 PeerCmd::PushPhrases => need_phrases = true,
                 PeerCmd::ForceResync => need_resync = true,
                 PeerCmd::AddressUpdated => addr_updated = true,
                 PeerCmd::Reconnect => need_probe = true,
                 command @ PeerCmd::PushPrivate { .. } => {
-                    handle_private_command(&shared, &mut conn, command);
+                    handle_private_command(&shared, conn, command);
                 }
                 PeerCmd::PushVoiceText { text, reply } => {
-                    handle_voice_command(&shared, &peer, &mut conn, &text, reply);
+                    handle_voice_command(&shared, &peer, conn, &text, reply);
                 }
+            }
+            false
+        };
+        if let Some(first) = cmd
+            && consume(first, &mut conn)
+        {
+            break;
+        }
+        // 合并连续命令，减少重复扫描，同时保留到期的心跳探测
+        while let Ok(extra) = rx.try_recv() {
+            if consume(extra, &mut conn) {
+                return;
             }
         }
 
@@ -400,10 +555,10 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
             continue;
         }
 
-        // 中转时如检测到新 LAN 地址、主动重连或心跳空闲，尝试切回更快的 LAN 长连接
-        if (addr_updated || need_probe || cmd.is_none())
-            && conn.as_ref().is_some_and(|c| c.channel.is_relay())
-            && let Some(addr) = lan_address(&shared, &peer)
+        // 中转时仅在 nearby 实时发现新地址或显式 AddressUpdated/Reconnect 时尝试切回 LAN
+        if let Some(active) = conn.as_mut()
+            && let Some(addr) =
+                lan_switch_candidate(&shared, &peer, active, addr_updated || need_probe)
             && let Ok((switched, rtt)) = switch_to_lan(&shared, &peer, addr)
         {
             lock(&shared.routes).insert(peer.device_id.clone(), false);
@@ -413,6 +568,10 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
         }
 
         if let Some(active) = conn.as_mut() {
+            let due_ping = heartbeat_due(Instant::now(), active.last_ping_at, HEARTBEAT_INTERVAL);
+            if !need_resync && !need_clip && !need_phrases && !need_probe && !due_ping {
+                continue;
+            }
             let mut measured_rtt = None;
             let result = (|| -> Result<(), SyncError> {
                 if need_resync {
@@ -428,10 +587,7 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
                 if need_phrases {
                     send_phrases(&shared, active)?;
                 }
-                if cmd.is_none() {
-                    measured_rtt = Some(probe_peer(&shared, &peer, active)?);
-                }
-                if need_probe {
+                if due_ping || need_probe {
                     measured_rtt = Some(probe_peer(&shared, &peer, active)?);
                 }
                 Ok(())
@@ -474,9 +630,15 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
 
 #[cfg(test)]
 mod tests {
-    use super::{FRAME_FULL_SYNC_WANT, NOT_PAIRED, newest_worth_pulling, parse_pull_want};
+    use super::{
+        FRAME_FULL_SYNC_WANT, LEGACY_FALLBACK_PULL_PINGS, NOT_PAIRED, PeerCmd, heartbeat_due,
+        newest_worth_pulling, next_heartbeat_wait, parse_pull_want, should_pull_on_pong,
+        should_reset_backoff,
+    };
     use crate::error::SyncError;
     use crate::record::{MAX_FUTURE_SKEW_MS, clamp_future_time};
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn pull_response_distinguishes_not_paired_and_bad_frame() {
@@ -510,5 +672,84 @@ mod tests {
             newest_worth_pulling(raw_newest + 1, local_newest, Some(raw_newest), now + 10_000),
             Some(raw_newest + 1)
         );
+    }
+
+    #[test]
+    fn explicit_ping_schedule_prevents_heartbeat_starvation() {
+        let interval = Duration::from_secs(10);
+        let start = Instant::now();
+        let after_4s = start + Duration::from_secs(4);
+        assert!(!heartbeat_due(after_4s, start, interval));
+        assert_eq!(
+            next_heartbeat_wait(after_4s, start, interval),
+            Duration::from_secs(6)
+        );
+        let after_10s = start + Duration::from_secs(10);
+        assert!(heartbeat_due(after_10s, start, interval));
+        assert_eq!(
+            next_heartbeat_wait(after_10s, start, interval),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn backoff_resets_immediately_on_clipboard_voice_or_reconnect() {
+        let (tx, _rx) = channel();
+        assert!(should_reset_backoff(&PeerCmd::PushClipboard));
+        assert!(should_reset_backoff(&PeerCmd::Reconnect));
+        assert!(should_reset_backoff(&PeerCmd::PushVoiceText {
+            text: "hi".into(),
+            reply: tx,
+        }));
+        assert!(!should_reset_backoff(&PeerCmd::AddressUpdated));
+    }
+
+    #[test]
+    fn pong_pull_recovers_from_second_vs_millis_timestamp_skew() {
+        let now = 1_700_000_000_500_i64;
+        let local_newest = 1_700_000_000_500_i64;
+        let android_second_newest = 1_700_000_000_000_i64;
+        let d1 = [1, 2, 3, 4, 5, 6, 7];
+        let d2 = [9, 2, 3, 4, 5, 6, 7];
+
+        // 新端带 7 字节集合摘要：哪怕时间戳小于本地毫秒，摘要变化也会立刻触发拉取
+        assert!(should_pull_on_pong(
+            android_second_newest,
+            local_newest,
+            Some(android_second_newest),
+            Some(d2),
+            Some(d1),
+            0,
+            now
+        ));
+        assert!(!should_pull_on_pong(
+            android_second_newest,
+            local_newest,
+            Some(android_second_newest),
+            Some(d1),
+            Some(d1),
+            0,
+            now
+        ));
+
+        // 0.6.6/0.6.7 旧端无摘要：周期性兜底拉取，绝不永久漏拉
+        assert!(!should_pull_on_pong(
+            android_second_newest,
+            local_newest,
+            Some(android_second_newest),
+            None,
+            None,
+            0,
+            now
+        ));
+        assert!(should_pull_on_pong(
+            android_second_newest,
+            local_newest,
+            Some(android_second_newest),
+            None,
+            None,
+            LEGACY_FALLBACK_PULL_PINGS - 1,
+            now
+        ));
     }
 }

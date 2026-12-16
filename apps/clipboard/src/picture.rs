@@ -51,30 +51,49 @@ fn thumbnail(source: &Pixmap) -> Option<Pixmap> {
 /// 别的设备发来的图片文件转成 PNG 与缩略图。本来就是 PNG 的不重新编码：字节变了同步 id 就对不上了。
 pub fn from_file(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     if bytes.len() > MAX_IMAGE_BYTES {
+        tracing::warn!(
+            bytes = bytes.len(),
+            max_bytes = MAX_IMAGE_BYTES,
+            "sync image rejected: exceeds max byte limit"
+        );
         return None;
     }
-    // 原生 PNG 的字节就是同步 id 的依据：只生成缩略图，原图直接复用，不能重新编码。
-    if is_png(bytes) {
-        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-            .with_guessed_format()
-            .ok()?;
-        let (width, height) = reader.into_dimensions().ok()?;
-        if u64::from(width) * u64::from(height) > MAX_PIXELS {
+    let reader = match image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format() {
+        Ok(reader) => reader,
+        Err(error) => {
+            tracing::warn!(%error, bytes = bytes.len(), "sync image rejected: format guess failed");
             return None;
         }
-        let decoded = image::load_from_memory(bytes).ok()?.into_rgba8();
+    };
+    let (width, height) = match reader.into_dimensions() {
+        Ok(dimensions) => dimensions,
+        Err(error) => {
+            tracing::warn!(%error, bytes = bytes.len(), "sync image rejected: unsupported or corrupt header");
+            return None;
+        }
+    };
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        tracing::warn!(
+            width,
+            height,
+            max_pixels = MAX_PIXELS,
+            "sync image rejected: pixel count exceeds limit"
+        );
+        return None;
+    }
+    let decoded = match image::load_from_memory(bytes) {
+        Ok(img) => img.into_rgba8(),
+        Err(error) => {
+            tracing::warn!(%error, width, height, bytes = bytes.len(), "sync image rejected: decode failed");
+            return None;
+        }
+    };
+    // 原生 PNG 的字节就是同步 id 的依据：只生成缩略图，原图直接复用，不能重新编码。
+    if is_png(bytes) {
         let pixmap = pixmap_from_rgba(decoded.width(), decoded.height(), decoded.as_raw())?;
         let thumbnail = thumbnail(&pixmap)?.encode_png().ok()?;
         return Some((bytes.to_vec(), thumbnail));
     }
-    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?;
-    let (width, height) = reader.into_dimensions().ok()?;
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return None;
-    }
-    let decoded = image::load_from_memory(bytes).ok()?.into_rgba8();
     let (width, height) = decoded.dimensions();
     let (png, thumbnail) = encode(width, height, decoded.as_raw())?;
     Some((png, thumbnail))

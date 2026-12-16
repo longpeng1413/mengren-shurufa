@@ -3,10 +3,13 @@
 use std::path::Path;
 
 /// 常见远程控制与串流客户端进程名（不含 `.exe`，全小写）。
-const REMOTE_DESKTOP_CLIENTS: [&str; 17] = [
+const REMOTE_DESKTOP_CLIENTS: [&str; 20] = [
     "uuremote",
     "uu_remote",
     "uuremotedesktop",
+    "gameviewer",
+    "gameviewerapp",
+    "gameviewerclient",
     "mstsc",
     "msrdc",
     "vmconnect",

@@ -89,6 +89,9 @@ struct Cache {
     history: ClipboardHistory,
 
     state: State,
+
+    /// 刷新时一次性建立的 `id -> history.entries() 下标` 映射，消除 `record_size` / `record` 的 O(N²) 线性扫描。
+    live_index: HashMap<String, usize>,
 }
 
 pub struct HistoryReplica {
@@ -174,13 +177,12 @@ impl HistoryReplica {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         self.refresh(&mut cache).ok()?;
-        let Cache { history, state, .. } = &mut *cache;
-        for entry in history.entries() {
-            if entry.image.is_some() && entry_id(history, entry, state).as_deref() == Some(id) {
-                return history.image_path(entry);
-            }
-        }
-        None
+        let index = *cache.live_index.get(id)?;
+        let entry = cache.history.entries().get(index)?;
+        entry
+            .image
+            .as_ref()
+            .and_then(|_| cache.history.image_path(entry))
     }
 
     pub fn new(directory: &Path, limit: usize) -> Self {
@@ -195,6 +197,21 @@ impl HistoryReplica {
         let mut history = ClipboardHistory::open(&self.directory);
         history.set_limit(self.limit).map_err(storage)?;
         Ok(history)
+    }
+
+    fn rebuild_live_index(cache: &mut Cache) {
+        let Cache {
+            history,
+            state,
+            live_index,
+            ..
+        } = cache;
+        live_index.clear();
+        for (index, entry) in history.entries().iter().enumerate() {
+            if let Some(id) = entry_id(history, entry, state) {
+                live_index.entry(id).or_insert(index);
+            }
+        }
     }
 
     /// 命中缓存时只检查两个文件的元数据和写盘代次，不解析历史或图片。
@@ -219,6 +236,7 @@ impl HistoryReplica {
         }
         cache.history = history;
         cache.state = state;
+        Self::rebuild_live_index(cache);
         cache.history_mark = file_mark(&history_path);
         cache.state_mark = file_mark(&state_path);
         cache.generation = GENERATION.load(Ordering::Acquire);
@@ -324,27 +342,33 @@ impl Replica for HistoryReplica {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         self.refresh(&mut cache)?;
-        let Some(known) = cache.state.items.get(id).cloned() else {
+        let Some(known) = cache.state.items.get(id) else {
             return Ok(None);
         };
         if known.status != Status::Live {
             return Ok(Some(0));
         }
-        let Cache { history, state, .. } = &mut *cache;
-        for entry in history.entries() {
-            if entry_id(history, entry, state).as_deref() != Some(id) {
-                continue;
-            }
-            if entry.image.is_some() {
-                let Some(path) = history.image_path(entry) else {
+        let Some(&index) = cache.live_index.get(id) else {
+            return Ok(None);
+        };
+        let Some(entry) = cache.history.entries().get(index) else {
+            return Ok(None);
+        };
+        if entry.image.is_some() {
+            let Some(path) = cache.history.image_path(entry) else {
+                return Ok(None);
+            };
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    tracing::warn!(%id, path = %path.display(), "android clipboard image missing on disk, skipping in sync");
                     return Ok(None);
-                };
-                let size = std::fs::metadata(&path).map_err(storage)?.len();
-                return Ok(Some(usize::try_from(size).unwrap_or(usize::MAX)));
-            }
-            return Ok(Some(entry.text.len()));
+                }
+                Err(error) => return Err(storage(error)),
+            };
+            return Ok(Some(usize::try_from(metadata.len()).unwrap_or(usize::MAX)));
         }
-        Ok(None)
+        Ok(Some(entry.text.len()))
     }
 
     fn record(&self, id: &str) -> Result<Option<Record>, SyncError> {
@@ -366,22 +390,28 @@ impl Replica for HistoryReplica {
             };
             return Ok(Some(Record::tombstone(stamp, known.kind)));
         }
-        let Cache { history, state, .. } = &mut *cache;
-        for entry in history.entries() {
-            if entry_id(history, entry, state).as_deref() != Some(id) {
-                continue;
-            }
-            let Some(name) = &entry.image else {
-                return Ok(Some(Record::text(entry.text.clone(), known.at)));
-            };
-            let Some(path) = history.image_path(entry) else {
+        let Some(&index) = cache.live_index.get(id) else {
+            return Ok(None);
+        };
+        let Some(entry) = cache.history.entries().get(index) else {
+            return Ok(None);
+        };
+        let Some(name) = &entry.image else {
+            return Ok(Some(Record::text(entry.text.clone(), known.at)));
+        };
+        let Some(path) = cache.history.image_path(entry) else {
+            return Ok(None);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                tracing::warn!(%id, path = %path.display(), "android clipboard image missing on disk, skipping record read");
                 return Ok(None);
-            };
-            let bytes = std::fs::read(path).map_err(storage)?;
-            let extension = name.rsplit('.').next().unwrap_or("png").to_owned();
-            return Ok(Some(Record::image(bytes, extension, known.at)));
-        }
-        Ok(None)
+            }
+            Err(error) => return Err(storage(error)),
+        };
+        let extension = name.rsplit('.').next().unwrap_or("png").to_owned();
+        Ok(Some(Record::image(bytes, extension, known.at)))
     }
 
     fn apply(&mut self, mut record: Record) -> Result<(), SyncError> {
@@ -455,6 +485,7 @@ impl Replica for HistoryReplica {
             }
         }
         save_state(&self.directory, &cache.state)?;
+        Self::rebuild_live_index(&mut cache);
         cache.history_mark = file_mark(&self.directory.join(CLIPBOARD_FILE));
         cache.state_mark = file_mark(&self.directory.join(STATE_FILE));
         cache.generation = GENERATION.load(Ordering::Acquire);

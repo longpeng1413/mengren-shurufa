@@ -14,6 +14,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tungstenite::Message;
 
+const REGISTER_PING_INTERVAL: Duration = Duration::from_secs(10);
+const REGISTER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub(crate) fn dial(
     config: &RelayConfig,
     own: &str,
@@ -59,10 +62,10 @@ fn listen(
         .get_ref()
         .tcp()
         .set_read_timeout(Some(Duration::from_millis(250)))?;
-    let mut ping = Instant::now() - Duration::from_secs(10);
+    let mut ping = Instant::now() - REGISTER_PING_INTERVAL;
     let mut last_frame = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        if ping.elapsed() >= Duration::from_secs(10) {
+        if ping.elapsed() >= REGISTER_PING_INTERVAL {
             socket
                 .send(Message::Ping(Vec::new().into()))
                 .map_err(|_| super::invalid())?;
@@ -124,7 +127,7 @@ fn listen(
             Err(error) if socket::timeout(&error) => {}
             Err(_) => return Err(super::invalid()),
         }
-        if last_frame.elapsed() > Duration::from_secs(15) {
+        if last_frame.elapsed() > REGISTER_IDLE_TIMEOUT {
             return Err(super::invalid());
         }
     }

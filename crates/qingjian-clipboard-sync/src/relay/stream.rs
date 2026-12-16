@@ -11,6 +11,8 @@ pub(crate) struct RelayStream {
     unread: std::io::Cursor<Vec<u8>>,
 }
 
+const RELAY_IO_TIMEOUT: Duration = Duration::from_secs(35);
+
 impl RelayStream {
     pub(super) fn ready(mut socket: WebSocket<Socket>) -> Result<Self, crate::SyncError> {
         socket
@@ -24,10 +26,9 @@ impl RelayStream {
                 _ => return Err(super::invalid()),
             }
         }
-        socket
-            .get_ref()
-            .tcp()
-            .set_read_timeout(Some(std::time::Duration::from_secs(35)))?;
+        let tcp = socket.get_ref().tcp();
+        tcp.set_read_timeout(Some(RELAY_IO_TIMEOUT))?;
+        tcp.set_write_timeout(Some(RELAY_IO_TIMEOUT))?;
         Ok(Self {
             socket,
             unread: std::io::Cursor::new(Vec::new()),
@@ -88,5 +89,38 @@ impl Drop for RelayStream {
                 Ok(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RELAY_IO_TIMEOUT, RelayStream, Socket};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+    use std::time::Duration;
+    use tungstenite::Message;
+
+    #[test]
+    fn ready_sets_both_read_and_write_timeout_to_35_seconds() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(tcp).unwrap();
+            ws.send(Message::Text("ready".into())).unwrap();
+            let _ = ws.read();
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (ws, _) =
+            tungstenite::client(format!("ws://{addr}/connect/a/b"), Socket::Local(tcp)).unwrap();
+        let stream = RelayStream::ready(ws).unwrap();
+        let raw_tcp = stream.socket.get_ref().tcp();
+        assert_eq!(raw_tcp.read_timeout().unwrap(), Some(RELAY_IO_TIMEOUT));
+        assert_eq!(raw_tcp.write_timeout().unwrap(), Some(RELAY_IO_TIMEOUT));
+        drop(stream);
+        server.join().unwrap();
     }
 }
