@@ -23,6 +23,15 @@ impl Window {
     pub(super) fn layout(&mut self) {
         unsafe {
             let dpi = GetDpiForWindow(self.hwnd).max(96);
+            let mut r = RECT::default();
+            if GetClientRect(self.hwnd, &mut r).is_err() {
+                return;
+            }
+            let geometry = (dpi, r.right, r.bottom);
+            if self.layout_geometry == Some(geometry) {
+                return;
+            }
+            self.layout_geometry = Some(geometry);
             let px = |v: i32| v * dpi as i32 / 96;
             if self.dpi != dpi {
                 let old = self.font;
@@ -75,8 +84,6 @@ impl Window {
                     }
                 }
             }
-            let mut r = RECT::default();
-            let _ = GetClientRect(self.hwnd, &mut r);
             let width = r.right * 96 / dpi as i32;
             let height = r.bottom * 96 / dpi as i32;
             let area = ((height - FIXED_HEIGHT) / 2).max(40);

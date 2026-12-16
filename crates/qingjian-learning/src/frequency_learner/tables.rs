@@ -1,6 +1,21 @@
 //! 各张表的路径、加载、保存与重建：用户词、按输入串的选择、个人英文词、个人敲错表、个人 n-gram。
 
-use super::*;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use foldhash::HashMap;
+#[cfg(test)]
+use qingjian_core::storage::write_atomic_str;
+use qingjian_dictionary::{Dictionary, WordList};
+
+use super::decay::{self, Decay};
+use super::{
+    FrequencyLearner, USER_CHOICES_FILE, USER_ENGLISH_DAYS_FILE, USER_ENGLISH_FILE,
+    USER_NGRAM_FILE, USER_TYPOS_DAYS_FILE, USER_TYPOS_FILE, USER_WORD_FREQUENCY, USER_WORDS_FILE,
+    data_lines, parse_counted_pair,
+};
+#[cfg(test)]
+use crate::error::LearningError;
 
 impl FrequencyLearner {
     /// 个人英文词表文件与词频文件同目录。
@@ -48,21 +63,25 @@ impl FrequencyLearner {
         }
     }
 
-    /// 个人英文词很少，每次变化整个重建词表即可。有效次数当词频，补全时常用的在前；
+    /// 从内存表直接构建个人英文词表（跳过 TSV 字符串拼装与解析）。有效次数当词频，补全时常用的在前；
     /// 衰减只压排序，冷下来的词最低按 1 保留在词表里，别让用户觉得学过的词被忘掉了。
     pub(super) fn rebuild_english(&mut self) {
+        self.english_list_day = self.today.get();
         if self.english.is_empty() {
             self.english_list = None;
             return;
         }
-        let tsv: String = self
+        let entries = self
             .english
             .iter()
             .map(|(code, (word, entry))| {
-                format!("{word}\t{code}\t{}\n", self.effective(entry).max(1))
-            })
-            .collect();
-        match WordList::parse(&tsv) {
+                (
+                    code.as_str(),
+                    word.as_str(),
+                    self.effective(entry).max(1),
+                )
+            });
+        match WordList::from_entries(entries) {
             Ok(list) => self.english_list = Some(list),
             Err(error) => tracing::warn!(%error, "个人英文词表重建失败"),
         }
@@ -73,12 +92,16 @@ impl FrequencyLearner {
         self.english.len()
     }
 
-    pub(super) fn save_english_to(&mut self, path: &Path) -> Result<(), LearningError> {
+    pub(super) fn render_english(&mut self) -> (String, String) {
         let now = self.today.get();
         let half_life = self.half_life_days;
         // 衰减只影响排序权重，记录不清；真要清等冷了一年
+        let before = self.english.len();
         self.english
             .retain(|_, (_, entry)| now.saturating_sub(entry.last_used) <= decay::COLD_DAYS);
+        if self.english.len() != before {
+            self.rebuild_english();
+        }
         let mut rows: Vec<(&String, &(String, Decay))> = self.english.iter().collect();
         rows.sort_by(|a, b| {
             b.1.1
@@ -86,26 +109,24 @@ impl FrequencyLearner {
                 .cmp(&a.1.1.effective(now, half_life))
                 .then_with(|| a.1.0.cmp(&b.1.0))
         });
-        write_atomic(path, |file| {
-            writeln!(file, "# 青简个人英文词：词\\t次数")?;
-            for (_, (word, entry)) in rows {
-                writeln!(file, "{word}\t{}", entry.count)?;
-            }
-            Ok(())
-        })?;
+        let mut main = String::from("# 青简个人英文词：词\\t次数\n");
+        for (_, (word, entry)) in rows {
+            let _ = writeln!(main, "{word}\t{}", entry.count);
+        }
+        let mut days = String::from("# 青简个人英文词最近使用日：词\\t天数（unix 天）\n");
+        for (code, (_, entry)) in &self.english {
+            let _ = writeln!(days, "{code}\t{}", entry.last_used);
+        }
+        (main, days)
+    }
+
+    #[cfg(test)]
+    pub(super) fn save_english_to(&mut self, path: &Path) -> Result<(), LearningError> {
+        crate::persist::flush_blocking();
+        let (main, days) = self.render_english();
+        write_atomic_str(path, &main)?;
         let days_path = Self::english_days_path(path);
-        let days: Vec<(&String, u64)> = self
-            .english
-            .iter()
-            .map(|(code, (_, e))| (code, e.last_used))
-            .collect();
-        write_atomic(&days_path, |file| {
-            writeln!(file, "# 青简个人英文词最近使用日：词\\t天数（unix 天）")?;
-            for (code, day) in days {
-                writeln!(file, "{code}\t{day}")?;
-            }
-            Ok(())
-        })?;
+        write_atomic_str(&days_path, &days)?;
         self.rebuild_english();
         self.english_dirty = false;
         Ok(())
@@ -134,7 +155,7 @@ impl FrequencyLearner {
         skipped
     }
 
-    pub(super) fn save_choices_to(&mut self, path: &Path) -> Result<(), LearningError> {
+    pub(super) fn render_choices(&self) -> String {
         let mut rows: Vec<(&String, &String, &u32)> = self
             .choices
             .iter()
@@ -145,15 +166,11 @@ impl FrequencyLearner {
                 .then_with(|| b.2.cmp(a.2))
                 .then_with(|| a.1.cmp(b.1))
         });
-        write_atomic(path, |file| {
-            writeln!(file, "# 青简按输入串记的选择：输入串\t词\t次数")?;
-            for (input, text, count) in rows {
-                writeln!(file, "{input}\t{text}\t{count}")?;
-            }
-            Ok(())
-        })?;
-        self.choices_dirty = false;
-        Ok(())
+        let mut out = String::from("# 青简按输入串记的选择：输入串\t词\t次数\n");
+        for (input, text, count) in rows {
+            let _ = writeln!(out, "{input}\t{text}\t{count}");
+        }
+        out
     }
 
     /// 个人敲错表与词频文件同目录。
@@ -204,7 +221,7 @@ impl FrequencyLearner {
         }
     }
 
-    pub(super) fn save_typos_to(&mut self, path: &Path) -> Result<(), LearningError> {
+    pub(super) fn render_typos(&mut self) -> (String, String) {
         let now = self.today.get();
         let half_life = self.half_life_days;
         // 衰减只影响排序权重，记录不清；真要清等冷了一年
@@ -227,35 +244,17 @@ impl FrequencyLearner {
                 .then_with(|| a.0.cmp(b.0))
                 .then_with(|| a.1.cmp(b.1))
         });
-        write_atomic(path, |file| {
-            writeln!(file, "# 青简个人敲错表：敲的\t要的\t次数")?;
-            for (typed, intended, entry) in rows {
-                writeln!(file, "{typed}\t{intended}\t{}", entry.count)?;
+        let mut main = String::from("# 青简个人敲错表：敲的\t要的\t次数\n");
+        for (typed, intended, entry) in rows {
+            let _ = writeln!(main, "{typed}\t{intended}\t{}", entry.count);
+        }
+        let mut days = String::from("# 青简个人敲错表最近使用日：敲的\t要的\t天数（unix 天）\n");
+        for (typed, intended) in &self.typos {
+            for (syllable, entry) in intended {
+                let _ = writeln!(days, "{typed}\t{syllable}\t{}", entry.last_used);
             }
-            Ok(())
-        })?;
-        let days_path = Self::typos_days_path(path);
-        let days: Vec<((&String, &String), u64)> = self
-            .typos
-            .iter()
-            .flat_map(|(typed, intended)| {
-                intended
-                    .iter()
-                    .map(move |(syllable, e)| ((typed, syllable), e.last_used))
-            })
-            .collect();
-        write_atomic(&days_path, |file| {
-            writeln!(
-                file,
-                "# 青简个人敲错表最近使用日：敲的\t要的\t天数（unix 天）"
-            )?;
-            for ((typed, intended), day) in days {
-                writeln!(file, "{typed}\t{intended}\t{day}")?;
-            }
-            Ok(())
-        })?;
-        self.typos_dirty = false;
-        Ok(())
+        }
+        (main, days)
     }
 
     /// 个人敲错表条数。
@@ -294,14 +293,10 @@ impl FrequencyLearner {
         self.ngram.transition_count()
     }
 
-    pub(super) fn save_ngram_to(&mut self, path: &Path) -> Result<(), LearningError> {
-        let tsv = self.ngram.to_tsv();
-        write_atomic(path, |file| {
-            writeln!(file, "# 青简个人 n-gram：前词\t后词\t次数，句首用 <s>")?;
-            file.write_all(tsv.as_bytes())
-        })?;
-        self.ngram_dirty = false;
-        Ok(())
+    pub(super) fn render_ngram(&self) -> String {
+        let mut out = String::from("# 青简个人 n-gram：前词\t后词\t次数，句首用 <s>\n");
+        out.push_str(&self.ngram.to_tsv());
+        out
     }
 
     /// 从主词库同款 TSV 读用户词，返回跳过的坏行数。
@@ -344,15 +339,11 @@ impl FrequencyLearner {
         self.words.len()
     }
 
-    pub(super) fn save_words_to(&mut self, path: &Path) -> Result<(), LearningError> {
-        write_atomic(path, |file| {
-            writeln!(file, "# 青简用户词：词\\t拼音\\t词频，与主词库同格式")?;
-            for (text, pinyin) in &self.words {
-                writeln!(file, "{text}\t{pinyin}\t{USER_WORD_FREQUENCY}")?;
-            }
-            Ok(())
-        })?;
-        self.words_dirty = false;
-        Ok(())
+    pub(super) fn render_words(&self) -> String {
+        let mut out = String::from("# 青简用户词：词\\t拼音\\t词频，与主词库同格式\n");
+        for (text, pinyin) in &self.words {
+            let _ = writeln!(out, "{text}\t{pinyin}\t{USER_WORD_FREQUENCY}");
+        }
+        out
     }
 }

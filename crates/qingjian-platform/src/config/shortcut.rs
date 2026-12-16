@@ -4,9 +4,7 @@ use serde::{Deserialize, Serialize};
 use super::PageKeys;
 use super::commit_key::{CommitKey, CommitKeys};
 use super::highlight_keys::HighlightKeys;
-use super::key_combo::KeyCombo;
-use super::modifiers::Modifiers;
-use super::switch_key::SwitchKeys;
+use super::{KeyCombo, Modifiers, SwitchKeys};
 
 /// 配置文件 `[shortcut]` 分节：前缀模式键（Core 的 [`ModeKeys`]）加壳层的修饰键组合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

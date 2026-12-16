@@ -14,11 +14,13 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_usageStats<'loc
     _this: JObject<'local>,
     user_dir: JString<'local>,
 ) -> jstring {
-    let Ok(user_dir) = env.get_string(&user_dir).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    respond(&mut env, "读输入统计", || {
-        crate::store::stats::stats_json(Path::new(&user_dir))
+    crate::jni::jni_guard(|| {
+        let Ok(user_dir) = env.get_string(&user_dir).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        respond(&mut env, "读输入统计", || {
+            crate::store::stats::stats_json(Path::new(&user_dir))
+        })
     })
 }
 
@@ -31,16 +33,19 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_statsDetail<'lo
     user_dir: JString<'local>,
     language: JString<'local>,
 ) -> jstring {
-    let Some([data_dir, user_dir, language]) = strings(&mut env, [&data_dir, &user_dir, &language])
-    else {
-        return std::ptr::null_mut();
-    };
-    respond(&mut env, "读统计详情", || {
-        crate::store::stats::stats_detail_json(
-            Path::new(&data_dir),
-            Path::new(&user_dir),
-            &language,
-        )
+    crate::jni::jni_guard(|| {
+        let Some([data_dir, user_dir, language]) =
+            strings(&mut env, [&data_dir, &user_dir, &language])
+        else {
+            return std::ptr::null_mut();
+        };
+        respond(&mut env, "读统计详情", || {
+            crate::store::stats::stats_detail_json(
+                Path::new(&data_dir),
+                Path::new(&user_dir),
+                &language,
+            )
+        })
     })
 }
 
@@ -53,16 +58,19 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_vocabulary<'loc
     user_dir: JString<'local>,
     request: JString<'local>,
 ) -> jstring {
-    let Some([data_dir, user_dir, request]) = strings(&mut env, [&data_dir, &user_dir, &request])
-    else {
-        return std::ptr::null_mut();
-    };
-    respond(&mut env, "读生词本", || {
-        crate::store::vocabulary::vocabulary_json(
-            Path::new(&data_dir),
-            Path::new(&user_dir),
-            &request,
-        )
+    crate::jni::jni_guard(|| {
+        let Some([data_dir, user_dir, request]) =
+            strings(&mut env, [&data_dir, &user_dir, &request])
+        else {
+            return std::ptr::null_mut();
+        };
+        respond(&mut env, "读生词本", || {
+            crate::store::vocabulary::vocabulary_json(
+                Path::new(&data_dir),
+                Path::new(&user_dir),
+                &request,
+            )
+        })
     })
 }
 
@@ -94,16 +102,19 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_dictionaries<'l
     user_dir: JString<'local>,
     request: JString<'local>,
 ) -> jstring {
-    let Some([data_dir, user_dir, request]) = strings(&mut env, [&data_dir, &user_dir, &request])
-    else {
-        return std::ptr::null_mut();
-    };
-    respond(&mut env, "读词库", || {
-        crate::store::dictionaries::dictionaries_json(
-            Path::new(&data_dir),
-            Path::new(&user_dir),
-            &request,
-        )
+    crate::jni::jni_guard(|| {
+        let Some([data_dir, user_dir, request]) =
+            strings(&mut env, [&data_dir, &user_dir, &request])
+        else {
+            return std::ptr::null_mut();
+        };
+        respond(&mut env, "读词库", || {
+            crate::store::dictionaries::dictionaries_json(
+                Path::new(&data_dir),
+                Path::new(&user_dir),
+                &request,
+            )
+        })
     })
 }
 
@@ -114,11 +125,13 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_learningFiles<'
     _this: JObject<'local>,
     user_dir: JString<'local>,
 ) -> jstring {
-    let Some([user_dir]) = strings(&mut env, [&user_dir]) else {
-        return std::ptr::null_mut();
-    };
-    respond(&mut env, "列导出文件", || {
-        crate::store::learning::export_files_json(Path::new(&user_dir))
+    crate::jni::jni_guard(|| {
+        let Some([user_dir]) = strings(&mut env, [&user_dir]) else {
+            return std::ptr::null_mut();
+        };
+        respond(&mut env, "列导出文件", || {
+            crate::store::learning::export_files_json(Path::new(&user_dir))
+        })
     })
 }
 
@@ -131,9 +144,11 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clearLearning<'
     habits: jboolean,
     vocabulary: jboolean,
 ) -> jint {
-    let Some([user_dir]) = strings(&mut env, [&user_dir]) else {
-        return -1;
-    };
-    catch_unwind(|| crate::clear_learning(Path::new(&user_dir), habits != 0, vocabulary != 0))
-        .map_or(-1, |removed| jint::try_from(removed).unwrap_or(jint::MAX))
+    crate::jni::jni_guard_with(-1, || {
+        let Some([user_dir]) = strings(&mut env, [&user_dir]) else {
+            return -1;
+        };
+        catch_unwind(|| crate::clear_learning(Path::new(&user_dir), habits != 0, vocabulary != 0))
+            .map_or(-1, |removed| jint::try_from(removed).unwrap_or(jint::MAX))
+    })
 }

@@ -48,6 +48,9 @@ impl Router {
             frame: Frame::default(),
             english: None,
         };
+        if self.is_private() || self.sessions.get(&session).is_some_and(|info| info.private) {
+            return empty;
+        }
         // 翻译窗口快捷键要的选区：交给窗口，不进原地评审
         if self.translator_selection(session, request, &text, unreadable) {
             return empty;
@@ -61,10 +64,6 @@ impl Router {
         let text = text.trim();
         if !self.engine.translation_enabled() {
             tracing::info!("翻译选中文字：翻译服务没开");
-            return empty;
-        }
-        if text.is_empty() && self.focused_private() {
-            tracing::info!("翻译选中文字：私密输入不改用别的办法取");
             return empty;
         }
         if text.is_empty() {

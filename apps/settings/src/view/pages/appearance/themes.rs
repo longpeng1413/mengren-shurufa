@@ -7,7 +7,7 @@ use bamboo_slip::{BoxPaint, Easing, Fill, Interact, RenderError, Ui, Visual};
 use qingjian_platform::LayoutMode;
 use qingjian_render::Pixmap;
 
-use crate::message::{Message, SizeKind};
+use crate::message::Message;
 use crate::view::Page;
 
 /// 主题卡片最窄多大（点）：一排放得下几张就放几张，再一起拉宽把这一排铺满，高与缩略图跟着等比放大。
@@ -37,14 +37,9 @@ pub fn preview(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError>
     );
     let image = settings.previews.borrow_mut().fitted(
         &theme,
-        settings.candidate_dark(),
         general.layout == LayoutMode::Horizontal,
         5,
         page.scale,
-        [
-            settings.size(SizeKind::Candidate),
-            settings.size(SizeKind::Annotation),
-        ],
         fit,
     );
     let mut children = Vec::new();
@@ -82,7 +77,6 @@ pub fn cards(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
     let current = settings.config.general.theme_id().to_owned();
     let colors = page.theme.colors;
     let (width, height) = tile_size(page);
-    let zoom = width / page.px(TILE.0);
     let mut cards = Vec::new();
     for listed in settings.themes.themes() {
         let id = listed.id().to_owned();
@@ -94,13 +88,12 @@ pub fn cards(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
             width - page.px(TILE_PADDING * 2.0),
             height - page.px(TILE_PADDING * 2.0),
         );
+        // 固定倍率：卡片宽窄只走缩略图缩放，不让全尺寸预览跟着每个像素重栅格。
         let image = settings.previews.borrow_mut().fitted(
             &theme,
-            settings.candidate_dark(),
             true,
             3,
-            page.scale * 0.5 * zoom,
-            [0.0, 0.0],
+            page.scale * 0.5,
             fit,
         );
         let mut tile_children = Vec::new();

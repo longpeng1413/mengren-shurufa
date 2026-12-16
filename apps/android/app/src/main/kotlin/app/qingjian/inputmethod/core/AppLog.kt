@@ -33,7 +33,8 @@ object AppLog {
         Native.setVerboseLog(prefs(context).getBoolean(KEY_VERBOSE, false))
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-            error("uncaught exception on ${thread.name}: ${Log.getStackTraceString(error)}")
+            val frames = error.stackTrace.joinToString("\n") { "  at $it" }
+            error("uncaught exception: " + error.javaClass.name + "\n" + frames)
             previous?.uncaughtException(thread, error)
         }
         info("app start: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
@@ -74,8 +75,7 @@ object AppLog {
         val fresh = reasons.filter { it.timestamp > seen }.sortedBy { it.timestamp }
         for (exit in fresh) {
             val line = "previous exit: ${reasonName(exit.reason)} at ${java.time.Instant.ofEpochMilli(exit.timestamp)}, " +
-                "process ${exit.processName}, importance ${exit.importance}, pss ${exit.pss} kB, " +
-                "description ${exit.description}"
+                "process ${exit.processName}, importance ${exit.importance}, pss ${exit.pss} kB"
             if (exit.reason == ApplicationExitInfo.REASON_CRASH ||
                 exit.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
                 exit.reason == ApplicationExitInfo.REASON_ANR

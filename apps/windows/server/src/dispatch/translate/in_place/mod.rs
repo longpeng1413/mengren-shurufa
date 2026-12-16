@@ -36,6 +36,9 @@ impl Router {
 
     /// 双击右 Shift：把前台选中的文字原地翻译。
     pub fn translate_in_place(&mut self) {
+        if self.is_private() {
+            return;
+        }
         if self.in_place.is_some()
             || self.translation.is_some()
             || !self.engine.composition().is_empty()
@@ -89,6 +92,10 @@ impl Router {
     /// 输入法读不到或说没选中：交给界面层去取。没注入取法（测试 / 非 Windows）就到此为止。
     pub(in crate::dispatch) fn start_probe(&mut self, session: SessionId, request: u64) {
         self.pending_selection = None;
+        if self.is_private() || self.sessions.get(&session).is_some_and(|info| info.private) {
+            self.in_place = None;
+            return;
+        }
         let Some(probe) = &self.selection_probe else {
             self.in_place = None;
             return;
@@ -172,6 +179,10 @@ impl Router {
             return;
         };
         let session = pending.session;
+        if self.is_private() || self.sessions.get(&session).is_some_and(|info| info.private) {
+            self.in_place = None;
+            return;
+        }
         let Some(text) = text
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty())

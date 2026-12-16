@@ -1,6 +1,7 @@
 use taffy::{Dimension, FlexDirection, LengthPercentage, NodeId, Rect, Size, Style};
 
 use super::*;
+use crate::color::Color;
 use crate::fonts::FontLibrary;
 use crate::scene::Visual;
 use crate::text::TextPainter;
@@ -216,6 +217,15 @@ fn state_survives_rebuild_and_lost_focus_clears() {
 
 /// 100×100 的视口（裁剪）里一列 300 高的内容，内容里一个 100×50 的按钮在最上面；`offset` 是滚动位置。
 fn scrolling(interaction: &mut Interaction<Message>) {
+    let _ = scrolling_sized(interaction, 300.0, 100.0);
+}
+
+/// 指定内容与视口高度的滚动布局；内容里一个 100×50 的按钮在最上面，`offset` 是滚动位置。
+fn scrolling_sized(
+    interaction: &mut Interaction<Message>,
+    content_height: f32,
+    viewport_height: f32,
+) -> bool {
     let offset = interaction.scroll_offset(key("viewport")).1;
     let mut ui = Ui::new(interaction);
     let fixed = |width: f32, height: f32| Style {
@@ -242,7 +252,7 @@ fn scrolling(interaction: &mut Interaction<Message>) {
                     top: taffy::LengthPercentageAuto::length(-offset),
                     ..taffy::Rect::auto()
                 },
-                ..fixed(100.0, 300.0)
+                ..fixed(100.0, content_height)
             },
             Visual::Group,
             &[button],
@@ -257,7 +267,7 @@ fn scrolling(interaction: &mut Interaction<Message>) {
                     x: taffy::Overflow::Hidden,
                     y: taffy::Overflow::Hidden,
                 },
-                ..fixed(100.0, 100.0)
+                ..fixed(100.0, viewport_height)
             },
             Visual::Group,
             &[content],
@@ -268,7 +278,27 @@ fn scrolling(interaction: &mut Interaction<Message>) {
     ui.interact(viewport, viewport_key, Interact::new().scrolls(content));
     let (mut scene, elements) = ui.finish();
     layout(&mut scene, viewport);
-    interaction.attach(&scene, viewport, elements).unwrap();
+    interaction.attach(&scene, viewport, elements).unwrap()
+}
+
+#[test]
+fn extent_changes_rebuild_without_counting_as_a_scroll() {
+    let mut interaction = Interaction::new();
+    let _ = scrolling_sized(&mut interaction, 300.0, 100.0);
+    interaction.handle(&Event::PointerMoved { x: 50.0, y: 80.0 });
+    interaction.handle(&Event::Scroll { dx: 0.0, dy: 30.0 });
+    let _ = scrolling_sized(&mut interaction, 300.0, 100.0);
+    let generation = interaction.scroll_generation();
+    assert_eq!(interaction.scroll_offset(key("viewport")), (0.0, 30.0));
+
+    // 内容变高、滚动位置没被夹回：要重建（虚拟列表补项），但不算滚动，不打断过渡动画。
+    assert!(scrolling_sized(&mut interaction, 400.0, 100.0));
+    assert_eq!(interaction.scroll_generation(), generation);
+
+    // 内容变矮把滚动位置夹回：这才是滚动。
+    assert!(scrolling_sized(&mut interaction, 80.0, 100.0));
+    assert_eq!(interaction.scroll_offset(key("viewport")), (0.0, 0.0));
+    assert_eq!(interaction.scroll_generation(), generation + 1);
 }
 
 #[test]
@@ -428,4 +458,73 @@ fn drag_reports_position_until_release_even_outside() {
     assert!(up.messages.is_empty());
     let after = interaction.handle(&Event::PointerMoved { x: 60.0, y: 10.0 });
     assert!(after.messages.is_empty());
+}
+
+/// 左边一个 100×100 的按钮，带未悬停 / 悬停 / 按下三种底色。
+fn hover_button(interaction: &mut Interaction<Message>) -> [Color; 3] {
+    let colors = [
+        Color::rgb(10, 20, 30),
+        Color::rgb(40, 50, 60),
+        Color::rgb(70, 80, 90),
+    ];
+    let mut ui = Ui::new(interaction);
+    let button = ui
+        .scene()
+        .node(
+            Style {
+                size: Size {
+                    width: Dimension::length(100.0),
+                    height: Dimension::length(100.0),
+                },
+                ..Style::default()
+            },
+            Visual::Group,
+            &[],
+        )
+        .unwrap();
+    let button_key = ui.key("button");
+    ui.interact(
+        button,
+        button_key,
+        Interact::new().on_click(Message::Ok).paint_hover(colors),
+    );
+    let root = ui
+        .scene()
+        .node(
+            Style {
+                size: Size {
+                    width: Dimension::length(200.0),
+                    height: Dimension::length(100.0),
+                },
+                ..Style::default()
+            },
+            Visual::Group,
+            &[button],
+        )
+        .unwrap();
+    let (mut scene, elements) = ui.finish();
+    layout(&mut scene, root);
+    interaction.attach(&scene, root, elements).unwrap();
+    colors
+}
+
+#[test]
+fn pressed_button_repaints_after_dragging_out_and_back_in() {
+    let mut interaction = Interaction::new();
+    let colors = hover_button(&mut interaction);
+    let button = key("button");
+    interaction.handle(&Event::PointerMoved { x: 50.0, y: 50.0 });
+    interaction.handle(&Event::PointerDown);
+    assert!(interaction.state(button).pressed);
+
+    let outside = interaction.handle(&Event::PointerMoved { x: 150.0, y: 50.0 });
+    assert!(!interaction.state(button).pressed);
+    assert!(outside.hover.iter().any(|(_, color)| *color == colors[0]));
+
+    let back = interaction.handle(&Event::PointerMoved { x: 50.0, y: 50.0 });
+    assert!(interaction.state(button).pressed);
+    assert!(
+        back.hover.iter().any(|(_, color)| *color == colors[2]),
+        "pressed button must repaint with its pressed color after the pointer returns"
+    );
 }

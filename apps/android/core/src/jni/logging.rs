@@ -1,5 +1,5 @@
 //! tracing 接到 logcat（标签 `qingjian`），并按天写进 `files/logs/`（留 [`KEEP_DAYS`] 天），设置里「打包日志」交的就是它；
-//! panic 也记一条（安卓上 stderr 看不到）。文件缺省只记 info 及以上，开了详细日志才记 debug（会带上打的字）。
+//! panic 也记一条（安卓上 stderr 看不到）。文件缺省只记 info 及以上，开了详细日志才记 debug。
 //! Kotlin 的日志与没接住的异常经 [`Java_app_qingjian_inputmethod_core_Native_log`] 写进同一份文件。
 //! 非 Android 目标（本机测试）什么都不做。
 
@@ -21,7 +21,6 @@ static VERBOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// 别的出口兜底调时不带目录，只接 logcat。
 #[cfg(target_os = "android")]
 pub fn init(log_dir: Option<&std::path::Path>) {
-    use tracing::level_filters::LevelFilter;
     use tracing::subscriber::Interest;
     use tracing_subscriber::Layer;
     use tracing_subscriber::filter::DynFilterFn;
@@ -29,11 +28,20 @@ pub fn init(log_dir: Option<&std::path::Path>) {
     use tracing_subscriber::util::SubscriberInitExt;
 
     static ONCE: std::sync::Once = std::sync::Once::new();
+    static LOG_FILE: std::sync::OnceLock<tracing_appender::rolling::RollingFileAppender> =
+        std::sync::OnceLock::new();
     ONCE.call_once(|| {
-        // jni crate 每次调用都打 trace，只留 debug 及以上
-        let logcat = tracing_android::layer("qingjian")
-            .ok()
-            .map(|layer| layer.with_filter(LevelFilter::DEBUG));
+        let enabled = |metadata: &tracing::Metadata<'_>| {
+            *metadata.level() <= tracing::Level::INFO
+                || (*metadata.level() <= tracing::Level::DEBUG
+                    && VERBOSE.load(std::sync::atomic::Ordering::Relaxed))
+        };
+        let logcat = tracing_android::layer("qingjian").ok().map(|layer| {
+            layer.with_filter(
+                DynFilterFn::new(move |metadata, _| enabled(metadata))
+                    .with_callsite_filter(|_| Interest::sometimes()),
+            )
+        });
         let file = log_dir.and_then(|dir| {
             let appender = tracing_appender::rolling::RollingFileAppender::builder()
                 .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -42,19 +50,21 @@ pub fn init(log_dir: Option<&std::path::Path>) {
                 .max_log_files(KEEP_DAYS)
                 .build(dir)
                 .ok()?;
-            // 开关随时会变，每条都问，不按调用点缓存
-            let filter = DynFilterFn::new(|metadata, _| {
-                *metadata.level() <= tracing::Level::INFO
-                    || (*metadata.level() <= tracing::Level::DEBUG
-                        && VERBOSE.load(std::sync::atomic::Ordering::Relaxed))
-            })
-            .with_callsite_filter(|_| Interest::sometimes());
+            LOG_FILE.set(appender).ok()?;
+            let file = LOG_FILE.get()?;
             // 不经后台线程：没接住的异常记完进程就没了，要当场落盘
             Some(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
-                    .with_writer(appender)
-                    .with_filter(filter),
+                    .with_writer(move || {
+                        qingjian_core::log_secrets::MaskingWriter::new(
+                            tracing_subscriber::fmt::MakeWriter::make_writer(file),
+                        )
+                    })
+                    .with_filter(
+                        DynFilterFn::new(move |metadata, _| enabled(metadata))
+                            .with_callsite_filter(|_| Interest::sometimes()),
+                    ),
             )
         });
         let _ = tracing_subscriber::registry()
@@ -83,11 +93,13 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_initLogging<'lo
     _this: JObject<'local>,
     log_dir: JString<'local>,
 ) {
-    let Ok(log_dir) = env.get_string(&log_dir).map(String::from) else {
-        return;
-    };
-    let _ = std::fs::create_dir_all(&log_dir);
-    let _ = std::panic::catch_unwind(|| init(Some(std::path::Path::new(&log_dir))));
+    crate::jni::jni_guard(|| {
+        let Ok(log_dir) = env.get_string(&log_dir).map(String::from) else {
+            return;
+        };
+        let _ = std::fs::create_dir_all(&log_dir);
+        let _ = std::panic::catch_unwind(|| init(Some(std::path::Path::new(&log_dir))));
+    })
 }
 
 /// 详细日志开关：开着文件也记 debug。
@@ -98,8 +110,10 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setVerboseLog<'
     _this: JObject<'local>,
     on: jboolean,
 ) {
-    #[cfg(target_os = "android")]
-    VERBOSE.store(on != JNI_FALSE, std::sync::atomic::Ordering::Relaxed);
+    crate::jni::jni_guard(|| {
+        #[cfg(target_os = "android")]
+        VERBOSE.store(on != JNI_FALSE, std::sync::atomic::Ordering::Relaxed);
+    })
 }
 
 /// Kotlin 侧的一条日志：`level` 0 错误、1 警告、2 信息、其余调试。
@@ -110,13 +124,15 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_log<'local>(
     level: jint,
     message: JString<'local>,
 ) {
-    let Ok(message) = env.get_string(&message).map(String::from) else {
-        return;
-    };
-    match level {
-        0 => tracing::error!(target: "kotlin", "{message}"),
-        1 => tracing::warn!(target: "kotlin", "{message}"),
-        2 => tracing::info!(target: "kotlin", "{message}"),
-        _ => tracing::debug!(target: "kotlin", "{message}"),
-    }
+    crate::jni::jni_guard(|| {
+        let Ok(message) = env.get_string(&message).map(String::from) else {
+            return;
+        };
+        match level {
+            0 => tracing::error!(target: "kotlin", "{message}"),
+            1 => tracing::warn!(target: "kotlin", "{message}"),
+            2 => tracing::info!(target: "kotlin", "{message}"),
+            _ => tracing::debug!(target: "kotlin", "{message}"),
+        }
+    })
 }

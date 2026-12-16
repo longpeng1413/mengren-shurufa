@@ -15,7 +15,7 @@ pub struct Identity {
 
 impl Identity {
     pub fn generate() -> Result<Self, SyncError> {
-        let keypair = snow::Builder::new(noise_params(false)).generate_keypair()?;
+        let keypair = snow::Builder::new(noise_params(false)?).generate_keypair()?;
         Self::from_bytes(&keypair.private, &keypair.public)
     }
 

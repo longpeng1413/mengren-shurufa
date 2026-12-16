@@ -11,10 +11,12 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_expressionChar<
     _this: JObject<'local>,
     c: jchar,
 ) -> jchar {
-    char::from_u32(u32::from(c))
-        .and_then(qingjian_core::shortcut::expression_char)
-        .and_then(|c| u16::try_from(u32::from(c)).ok())
-        .unwrap_or(0)
+    crate::jni::jni_guard(|| {
+        char::from_u32(u32::from(c))
+            .and_then(qingjian_core::shortcut::expression_char)
+            .and_then(|c| u16::try_from(u32::from(c)).ok())
+            .unwrap_or(0)
+    })
 }
 
 /// 光标前最后一个字是 `c` 时可能是一道算式的结尾，壳才去问补全。
@@ -24,6 +26,8 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_mayEndCalculati
     _this: JObject<'local>,
     c: jchar,
 ) -> jboolean {
-    let ends = char::from_u32(u32::from(c)).is_some_and(qingjian_core::may_end_calculation);
-    if ends { JNI_TRUE } else { JNI_FALSE }
+    crate::jni::jni_guard(|| {
+        let ends = char::from_u32(u32::from(c)).is_some_and(qingjian_core::may_end_calculation);
+        if ends { JNI_TRUE } else { JNI_FALSE }
+    })
 }

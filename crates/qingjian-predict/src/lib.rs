@@ -6,6 +6,10 @@
 //! [`CloudGlossFiller`] 是释义兜底（[`qingjian_core::GlossFiller`]）的网络实现，独立线程，攒批问、不丢请求。
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
 
 mod cache;
 mod chat_client;
@@ -17,6 +21,7 @@ mod gloss;
 mod layout;
 pub mod models;
 mod prompt;
+pub mod proxy;
 mod reply;
 mod session_token;
 pub mod subscription;

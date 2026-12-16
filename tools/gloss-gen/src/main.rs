@@ -6,6 +6,8 @@
 //! `english` / `export-english` 给英文词写中文释义，导出 `glossary-zh.tsv`（英文候选右侧显示）。
 //! 密钥来自 `--api-key` 或环境变量 `QINGJIAN_API_KEY`（也读当前目录的 `.env`）。
 
+#![forbid(unsafe_code)]
+
 mod args;
 mod batch;
 mod client;

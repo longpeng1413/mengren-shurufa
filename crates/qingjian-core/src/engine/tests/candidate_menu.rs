@@ -36,13 +36,23 @@ fn each_demotion_moves_the_word_one_place_back_until_undone() {
 }
 
 #[test]
-fn demotion_works_in_private_input() {
+fn private_input_cannot_change_demotion() {
     let mut e = learning_engine();
-    e.set_private(true);
     e.set_input("kaif");
-    let top = e.query().unwrap().candidates.items[0].clone();
+    let top = e.query().expect("candidates").candidates.items[0].clone();
     e.demote(&top);
     assert_eq!(e.demotion(&top), 1);
+
+    e.set_private(true);
+    assert!(!e.demotable(&top));
+    e.demote(&top);
+    assert!(!e.undemote(&top));
+    assert_eq!(e.demotion(&top), 1);
+
+    e.set_private(false);
+    e.set_input("kaif");
+    assert!(e.undemote(&top));
+    assert_eq!(e.demotion(&top), 0);
 }
 
 #[test]

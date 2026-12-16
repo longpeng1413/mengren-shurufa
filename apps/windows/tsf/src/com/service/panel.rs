@@ -1,7 +1,7 @@
 //! 符号面板从悬浮条或任务栏图标菜单打开时，这个应用可能没在组句：按 Server 随 `ModeSync` 带来的状态
 //! 先当成在组句，键才会交给 Server、轮询才会跑；上屏要用的文档上下文取焦点文档的顶层上下文。
 
-use qingjian_platform::protocol::IndicatorState;
+use qingjian_ipc::protocol::IndicatorState;
 
 use super::TextService_Impl;
 use crate::com::log::log;

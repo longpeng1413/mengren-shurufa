@@ -41,7 +41,7 @@ class ClipboardWatcher(private val context: Context) {
         val clip = runCatching { manager?.primaryClip }.getOrNull() ?: return
         if (clip.itemCount == 0) return
         if (clip.itemCount > 1 && (0 until clip.itemCount).any { clip.getItemAt(it).uri != null }) {
-            if (live && app.qingjian.inputmethod.core.Native.lanFileEnabled()) app.qingjian.inputmethod.clipboard.files.LanFiles.single(context)
+            if (live && !sensitive(clip.description) && app.qingjian.inputmethod.core.Native.lanFileEnabled()) app.qingjian.inputmethod.clipboard.files.LanFiles.single(context)
             return
         }
         val uri = clip.getItemAt(0).uri
@@ -103,8 +103,8 @@ class ClipboardWatcher(private val context: Context) {
             ?.takeIf { it.isNotEmpty() }
             ?: return
         if (!firstSeen(clip.description.timestamp, text.hashCode())) return
-        // 3 秒内刚由同步放上来的不再记：防止两边来回传
-        if (!ClipboardSync.isRecentlyReceived(text)) {
+        // 同步刚放上来的文字消费掉指纹，不记历史也不再传回去；延迟读取也不会漏。
+        if (!ClipboardSync.consumeReceivedEcho(text)) {
             ClipboardStore.add(context, text, settings.clipboardLimit)
             ClipboardSync.changed()
         }

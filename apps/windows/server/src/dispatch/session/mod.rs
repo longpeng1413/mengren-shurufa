@@ -26,7 +26,7 @@ impl Router {
             let app = self.focused_app().map(str::to_owned);
             self.engine.set_application(app);
             let private = self.focused_private();
-            self.engine.set_private(private);
+            self.apply_privacy(private);
         }
     }
 
@@ -47,17 +47,45 @@ impl Router {
             info.private = private;
         }
         if self.focused == Some(session) {
-            self.engine.set_private(private);
+            self.apply_privacy(private);
+        }
+        if self.foreground_session() == Some(session) {
+            self.sync_lookup_privacy();
         }
         if private {
+            self.cancel_translator_selection(session);
+            if self
+                .in_place
+                .is_some_and(|pending| pending.session == session)
+            {
+                self.in_place = None;
+            }
             // 录音 / 待上屏的听写结果是冲着原来的输入框来的，别跟着落进刚变成密码框的输入框
             self.voice_field_became_private(session);
         }
     }
 
+    pub(super) fn apply_privacy(&mut self, private: bool) {
+        if self.engine.is_private() != private {
+            self.engine.discard_input();
+            self.reset_composition();
+            self.engine.set_private(private);
+        }
+        self.sync_lookup_privacy();
+    }
+
+    pub(super) fn sync_lookup_privacy(&self) {
+        #[cfg(windows)]
+        crate::lookup::set_private(
+            self.foreground_session()
+                .and_then(|session| self.sessions.get(&session))
+                .is_some_and(|info| info.private),
+        );
+    }
+
     /// 焦点离开：把缓冲区原样交出并清组句。组句不属于 `session` 时只清不交，别把 A 应用的拼音落进 B。
     pub(super) fn commit_raw_for(&mut self, session: SessionId) -> Option<String> {
-        let text = if self.focused != Some(session) {
+        let text = if self.focused != Some(session) || self.is_private() {
             None
         } else if !self.vietnamese.is_empty() {
             Some(self.vietnamese.commit())
@@ -66,6 +94,9 @@ impl Router {
         } else {
             None
         };
+        if self.is_private() {
+            self.engine.discard_input();
+        }
         self.reset_composition();
         text
     }

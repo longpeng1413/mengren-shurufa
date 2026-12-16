@@ -15,14 +15,19 @@ use super::info;
 pub(super) struct AttributeEnum {
     /// 唯一的属性是否已被取走。
     pub(super) done: Cell<bool>,
+
+    pub(super) _module_ref: crate::com::module_ref::ModuleRefGuard,
 }
 
 impl IEnumTfDisplayAttributeInfo_Impl for AttributeEnum_Impl {
     fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        Ok(AttributeEnum {
-            done: Cell::new(self.done.get()),
-        }
-        .into())
+        crate::com::ffi::ffi_guard_result(|| {
+            Ok(AttributeEnum {
+                _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+                done: Cell::new(self.done.get()),
+            }
+            .into())
+        })
     }
 
     fn Next(
@@ -31,38 +36,44 @@ impl IEnumTfDisplayAttributeInfo_Impl for AttributeEnum_Impl {
         rginfo: *mut Option<ITfDisplayAttributeInfo>,
         pcfetched: *mut u32,
     ) -> Result<()> {
-        if (ulcount > 0 && (rginfo.is_null() || !rginfo.is_aligned()))
-            || (!pcfetched.is_null() && !pcfetched.is_aligned())
-        {
-            return Err(E_POINTER.into());
-        }
-        let mut fetched = 0u32;
-        if ulcount >= 1 && !self.done.get() {
-            // COM [out] 槽不保证已初始化；赋值会释放其中的任意旧比特。
-            unsafe { rginfo.write(Some(info())) };
-            self.done.set(true);
-            fetched = 1;
-        }
-        if !pcfetched.is_null() {
-            unsafe { *pcfetched = fetched };
-        }
-        // 枚举器约定：取满 S_OK，不足 S_FALSE。
-        if fetched == ulcount {
-            Ok(())
-        } else {
-            Err(Error::from(S_FALSE))
-        }
+        crate::com::ffi::ffi_guard_result(|| {
+            if (ulcount > 0 && (rginfo.is_null() || !rginfo.is_aligned()))
+                || (!pcfetched.is_null() && !pcfetched.is_aligned())
+            {
+                return Err(E_POINTER.into());
+            }
+            let mut fetched = 0u32;
+            if ulcount >= 1 && !self.done.get() {
+                // COM [out] 槽不保证已初始化；赋值会释放其中的任意旧比特。
+                unsafe { rginfo.write(Some(info())) };
+                self.done.set(true);
+                fetched = 1;
+            }
+            if !pcfetched.is_null() {
+                unsafe { *pcfetched = fetched };
+            }
+            // 枚举器约定：取满 S_OK，不足 S_FALSE。
+            if fetched == ulcount {
+                Ok(())
+            } else {
+                Err(Error::from(S_FALSE))
+            }
+        })
     }
 
     fn Reset(&self) -> Result<()> {
-        self.done.set(false);
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| {
+            self.done.set(false);
+            Ok(())
+        })
     }
 
     fn Skip(&self, ulcount: u32) -> Result<()> {
-        if ulcount >= 1 {
-            self.done.set(true);
-        }
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| {
+            if ulcount >= 1 {
+                self.done.set(true);
+            }
+            Ok(())
+        })
     }
 }

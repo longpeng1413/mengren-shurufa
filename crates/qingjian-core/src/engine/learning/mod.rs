@@ -22,17 +22,20 @@ impl Engine {
     /// 结果的语言与当前学习语言对不上（中途切过语言）就丢。
     pub fn poll_glosses(&mut self) -> usize {
         let filled = self.gloss_filler.poll();
+        let translations = self.gloss_filler.poll_translations();
+        if self.private {
+            return 0;
+        }
         let mut learned = 0;
         for gloss in filled {
             if gloss.translation.language == self.translator.language() {
-                tracing::debug!(word = %gloss.word, "释义兜底写入个人释义表");
                 // 兜底只为刚上屏的词问：它也算一次相遇
                 self.record_encounter(&gloss.word, &gloss.translation, 0);
                 self.translator.learn(&gloss.word, gloss.translation);
                 learned += 1;
             }
         }
-        for encounter in self.gloss_filler.poll_translations() {
+        for encounter in translations {
             if encounter.language == self.translator.language() {
                 self.vocabulary.record_encounter(&encounter);
             }
@@ -109,10 +112,10 @@ impl Engine {
 
     /// 上屏文字进本会话历史，也接到等着当例句的那句话后面。私密输入中的文字不进例句。
     pub(super) fn note_text(&mut self, text: &str) {
-        self.history.record(text);
         if self.private {
             return;
         }
+        self.history.record(text);
         let vocabulary = &mut self.vocabulary;
         let finished = self
             .examples
@@ -147,7 +150,7 @@ impl Engine {
     /// 切不了就按字数）。`english_word` 是原样上屏的字母串算不算一个英文词（拼音回车不算）。
     /// 从候选里选的再记是不是首选、这段敲了几键、打了多久、删过没有；部分上屏后下一段从这一刻接着数。
     pub(super) fn meter_commit(&mut self, text: &str, source: InputSource, english_word: bool) {
-        if !self.metered {
+        if self.private || !self.metered {
             // 键数与时长也清掉，免得算到下一次记的上屏头上
             self.typing.take(Instant::now());
             return;
@@ -195,6 +198,10 @@ impl Engine {
     /// 往输入日志记一次上屏。`keys` 是这次消耗掉的原始键，`index` 从上一次查询的候选里找。
     /// 攒着的直通字符先写出去（顺序要对）；这段组句里退格过且最终键串变了，紧跟着记一条 `retype`。
     pub(super) fn log_commit(&mut self, keys: &str, text: &str, source: InputSource) -> u64 {
+        if self.private {
+            self.record_exposures();
+            return 0;
+        }
         self.record_exposures();
         self.flush_passthrough();
         self.log_sequence += 1;
@@ -275,14 +282,16 @@ impl Engine {
                 self.chain.reset();
             }
             self.recent_commits.retain(|c| c.text != candidate.text);
-            tracing::debug!(text = %candidate.text, ?forgotten, "删除候选");
         }
         forgotten
     }
 
     /// 把学习数据与输入日志落盘。壳在停用输入法时调，激活期间也可以定时调（进程被杀时少丢）：
-    /// 落盘不改学习状态，所以不像 [`Self::learner_mut`] 那样作废格子缓存。
+    /// 落盘不改学习状态，所以不像 [`Self::learner_mut`] 那样作废格子缓存。私密输入期间绝不触发入队与落盘。
     pub fn flush_learning(&mut self) {
+        if self.private {
+            return;
+        }
         self.learner.flush();
         self.voice_learner.flush();
         self.logger.flush();

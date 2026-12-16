@@ -17,17 +17,19 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setOptions<'loc
     handle: jlong,
     options: JString<'local>,
 ) -> jstring {
-    let Ok(json) = env.get_string(&options).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    let options: InputOptions = match serde_json::from_str(&json) {
-        Ok(options) => options,
-        Err(error) => {
-            tracing::warn!(%error, "键盘选项解不开");
+    crate::jni::jni_guard(|| {
+        let Ok(json) = env.get_string(&options).map(String::from) else {
             return std::ptr::null_mut();
-        }
-    };
-    frame(env, handle, |session| session.set_options(&options))
+        };
+        let options: InputOptions = match serde_json::from_str(&json) {
+            Ok(options) => options,
+            Err(error) => {
+                tracing::warn!(%error, "键盘选项解不开");
+                return std::ptr::null_mut();
+            }
+        };
+        frame(env, handle, |session| session.set_options(&options))
+    })
 }
 
 /// 中文标点键：返回要上屏的文字；句柄无效时原样返回这个字符。
@@ -38,12 +40,14 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_punctuate<'loca
     handle: jlong,
     c: jchar,
 ) -> jstring {
-    let c = char::from_u32(u32::from(c)).unwrap_or('?');
-    let text =
-        with_session(handle, |session| session.punctuate(c)).unwrap_or_else(|| c.to_string());
-    env.new_string(text)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        let c = char::from_u32(u32::from(c)).unwrap_or('?');
+        let text =
+            with_session(handle, |session| session.punctuate(c)).unwrap_or_else(|| c.to_string());
+        env.new_string(text)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// 私密输入开关：壳换输入框时按输入框交。
@@ -54,7 +58,9 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setPrivate<'loc
     handle: jlong,
     private: jboolean,
 ) {
-    let _ = with_session(handle, |session| session.set_private(private != JNI_FALSE));
+    crate::jni::jni_guard(|| {
+        let _ = with_session(handle, |session| session.set_private(private != JNI_FALSE));
+    })
 }
 
 /// [`crate::SettingChoices`] 的 JSON：键盘设置页的选项清单与缺省值，不要句柄。
@@ -63,11 +69,13 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_settingChoices<
     env: JNIEnv<'local>,
     _this: JObject<'local>,
 ) -> jstring {
-    let Ok(choices) = catch_unwind(crate::setting_choices) else {
-        return std::ptr::null_mut();
-    };
-    let json = serde_json::to_string(&choices).expect("选项清单总能序列化");
-    env.new_string(json)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        let Ok(choices) = catch_unwind(crate::setting_choices) else {
+            return std::ptr::null_mut();
+        };
+        let json = serde_json::to_string(&choices).expect("选项清单总能序列化");
+        env.new_string(json)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }

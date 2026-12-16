@@ -1,0 +1,364 @@
+//! 接收端处理常驻加密长连接：每条记录直接流式收进最终缓冲，短语、私密和语音帧原样兼容。
+
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+
+use zeroize::Zeroizing;
+
+use super::super::event::SyncEvent;
+use super::super::received_item::ReceivedItem;
+use super::super::round::{Watcher, newest_at, peer_name, remember_new_ip};
+use super::super::state::{Shared, now_millis};
+use super::super::{device_id_of, lock};
+use super::{
+    FRAME_ACK, FRAME_FULL_SYNC_REQ, FRAME_FULL_SYNC_WANT, FRAME_METADATA, FRAME_PHRASES_DATA,
+    FRAME_PHRASES_DIGEST, FRAME_PHRASES_V2_DATA, FRAME_PHRASES_V2_DIGEST, FRAME_PHRASES_V2_WANT,
+    FRAME_PHRASES_WANT, FRAME_PING, FRAME_PONG, FRAME_PRIVATE, FRAME_PRIVATE_ACK, FRAME_PULL_REQ,
+    FRAME_RECORD, FRAME_VOICE_ACK, FRAME_VOICE_TEXT, MAX_VOICE_TEXT_BYTES, secret_id_of, tagged,
+};
+use crate::channel::{NOT_PAIRED, accept};
+use crate::error::SyncError;
+use crate::private::{MAX_SECRET_BYTES, Secret};
+use crate::record::{Stamp, clamp_future_time};
+use crate::relay::BoundedReplica;
+use crate::sync::wire::{ReceivedFrame, receive_frame, send_record};
+use crate::sync::{Progress, Replica, wanted};
+
+/// 接收端处理常驻加密长连接。
+pub(crate) fn respond<S: Read + Write>(
+    stream: S,
+    address: Option<SocketAddr>,
+    shared: &Shared,
+) -> Result<(), SyncError> {
+    let mut channel = accept(stream, &shared.identity, |key| {
+        lock(&shared.book).contains(key)
+    })?;
+    let remote_key = *channel.remote();
+    let device_id = device_id_of(&remote_key);
+    let peer = peer_name(shared, &device_id);
+    if let Some(addr) = address {
+        remember_new_ip(shared, &device_id, addr);
+    }
+    let relay = address.is_none();
+    lock(&shared.routes).insert(device_id.clone(), relay);
+    shared.record_link(&device_id, true);
+    shared.record_metrics(&device_id, None, true);
+
+    let mut remote_caps: u32 = 0;
+    let mut replica = shared.replica.clone();
+    while !shared.stop.load(Ordering::Relaxed) {
+        let mut watcher = Watcher::new(shared, peer.clone());
+        let incoming = match receive_frame(&mut channel, FRAME_RECORD, &mut |received, total| {
+            watcher.observe(Progress::Bytes { received, total });
+        }) {
+            Ok(incoming) => incoming,
+            Err(_) => break,
+        };
+        let frame = match incoming {
+            ReceivedFrame::Record(record) => {
+                handle_record(
+                    shared,
+                    &remote_key,
+                    relay,
+                    &mut replica,
+                    record,
+                    &mut channel,
+                    &mut watcher,
+                )?;
+                continue;
+            }
+            ReceivedFrame::Frame(frame) => frame,
+        };
+        if frame.is_empty() {
+            break;
+        }
+        let tag = frame[0];
+        let body = &frame[1..];
+        match tag {
+            FRAME_PING => {
+                if !lock(&shared.book).contains(&remote_key) {
+                    let _ = channel.send(NOT_PAIRED);
+                    return Err(SyncError::NotPaired);
+                }
+                let mut pong = Vec::with_capacity(9);
+                pong.push(FRAME_PONG);
+                pong.extend_from_slice(&newest_at(&replica).to_le_bytes());
+                channel.send(&pong)?;
+            }
+            FRAME_METADATA => {
+                remote_caps =
+                    super::super::metadata::apply_remote_hello(&remote_key, body, shared)?;
+                if remote_caps & super::super::metadata::CAP_PHRASES_V2 != 0 {
+                    let hello = super::super::metadata::local_hello(shared)?;
+                    channel.send(&tagged(FRAME_METADATA, &hello))?;
+                }
+                channel.send(&[FRAME_ACK])?;
+            }
+            FRAME_PHRASES_DIGEST => {
+                if body.len() != 33 || body[0] > 1 {
+                    return Err(SyncError::Handshake);
+                }
+                let local_enabled = lock(&shared.phrases).is_some();
+                let want = local_enabled
+                    && body[0] == 1
+                    && super::super::phrases::wants_digest(shared, &device_id, &body[1..]);
+                channel.send(&[FRAME_PHRASES_WANT, u8::from(want)])?;
+                if want {
+                    let data = channel.receive_limited(super::super::phrases::MAX_BYTES + 1)?;
+                    if data.first().copied() != Some(FRAME_PHRASES_DATA) {
+                        return Err(SyncError::Handshake);
+                    }
+                    super::super::phrases::apply_remote_phrases(
+                        shared,
+                        &remote_key,
+                        &body[1..],
+                        &data[1..],
+                    )?;
+                    channel.send(&[FRAME_ACK])?;
+                }
+            }
+            FRAME_PHRASES_V2_DIGEST => {
+                if remote_caps & super::super::metadata::CAP_PHRASES_V2 == 0
+                    || body.len() != 33
+                    || body[0] > 1
+                {
+                    return Err(SyncError::Handshake);
+                }
+                let local_enabled = lock(&shared.phrases).is_some();
+                let want = local_enabled
+                    && body[0] == 1
+                    && super::super::phrases::wants_digest(shared, &device_id, &body[1..]);
+                channel.send(&[FRAME_PHRASES_V2_WANT, u8::from(want)])?;
+                if want {
+                    let data = channel.receive_limited(super::super::phrases::MAX_BYTES + 1)?;
+                    if data.first().copied() != Some(FRAME_PHRASES_V2_DATA) {
+                        return Err(SyncError::Handshake);
+                    }
+                    super::super::phrases::apply_remote_phrases_v2(
+                        shared,
+                        &remote_key,
+                        &body[1..],
+                        &data[1..],
+                    )?;
+                    channel.send(&[FRAME_ACK])?;
+                }
+            }
+            FRAME_PRIVATE => {
+                let accepted = handle_private_frame(shared, &remote_key, &device_id, body);
+                channel.send(&[FRAME_PRIVATE_ACK, u8::from(accepted)])?;
+            }
+            FRAME_VOICE_TEXT => {
+                if !lock(&shared.book).contains(&remote_key) {
+                    let _ = channel.send(NOT_PAIRED);
+                    return Err(SyncError::NotPaired);
+                }
+                let accepted = if !body.is_empty()
+                    && body.len() <= MAX_VOICE_TEXT_BYTES
+                    && let Ok(text) = std::str::from_utf8(body)
+                    && !text.trim().is_empty()
+                {
+                    shared.emit(SyncEvent::VoiceTextReceived {
+                        peer: peer.clone(),
+                        text: text.to_owned(),
+                    });
+                    true
+                } else {
+                    false
+                };
+                channel.send(&[FRAME_VOICE_ACK, u8::from(accepted)])?;
+                shared.record_link(&device_id, true);
+            }
+            FRAME_FULL_SYNC_REQ => {
+                if !lock(&shared.book).contains(&remote_key) {
+                    let _ = channel.send(NOT_PAIRED);
+                    return Err(SyncError::NotPaired);
+                }
+                let remote_stamps: Vec<Stamp> = serde_json::from_slice(body)?;
+                let local_stamps = replica.stamps()?;
+                let want = wanted(&local_stamps, &remote_stamps);
+                channel.send(&tagged(FRAME_FULL_SYNC_WANT, &serde_json::to_vec(&want)?))?;
+                if !want.is_empty() {
+                    let mut sync_watcher = Watcher::new(shared, peer.clone());
+                    sync_watcher.observe(Progress::Receiving);
+                    let mut filtered = BoundedReplica(&mut replica);
+                    let selected: &mut dyn Replica = if relay { &mut filtered } else { filtered.0 };
+                    let mut newest_item: Option<(i64, ReceivedItem)> = None;
+                    let res: Result<usize, SyncError> = (|| {
+                        let mut applied = 0;
+                        for id in &want {
+                            let incoming = receive_frame(
+                                &mut channel,
+                                FRAME_RECORD,
+                                &mut |received, total| {
+                                    sync_watcher.observe(Progress::Bytes { received, total });
+                                },
+                            )?;
+                            let mut record = match incoming {
+                                ReceivedFrame::Record(record) => record,
+                                ReceivedFrame::Frame(frame) => {
+                                    if frame.first().copied() == Some(FRAME_RECORD) {
+                                        continue;
+                                    }
+                                    if frame.as_slice() == NOT_PAIRED {
+                                        return Err(SyncError::NotPaired);
+                                    }
+                                    return Err(SyncError::Protocol("bad full sync record".into()));
+                                }
+                            };
+                            let announced = remote_stamps.iter().any(|stamp| &stamp.id == id);
+                            if &record.stamp.id != id || !announced || !record.is_consistent() {
+                                return Err(SyncError::Protocol("record does not match".into()));
+                            }
+                            record.stamp.at = clamp_future_time(record.stamp.at, now_millis());
+                            let is_new = !selected.contains(&record.stamp.id)?;
+                            let candidate = (is_new
+                                && !record.stamp.deleted
+                                && !record.stamp.forgotten)
+                                .then(|| {
+                                    (
+                                        record.stamp.at,
+                                        ReceivedItem {
+                                            id: record.stamp.id.clone(),
+                                            kind: record.kind,
+                                        },
+                                    )
+                                });
+                            selected.apply(record)?;
+                            if let Some((at, item)) = candidate
+                                && newest_item
+                                    .as_ref()
+                                    .is_none_or(|(prev_at, _)| at > *prev_at)
+                            {
+                                newest_item = Some((at, item));
+                            }
+                            applied += 1;
+                        }
+                        Ok(applied)
+                    })();
+                    sync_watcher.finish_with_item(&res, newest_item.map(|(_, item)| item));
+                    res?;
+                    channel.send(&[FRAME_ACK])?;
+                }
+                shared.record_link(&device_id, true);
+            }
+            FRAME_PULL_REQ => {
+                if !lock(&shared.book).contains(&remote_key) {
+                    let _ = channel.send(NOT_PAIRED);
+                    return Err(SyncError::NotPaired);
+                }
+                let remote_stamps: Vec<Stamp> = serde_json::from_slice(body)?;
+                let filtered = BoundedReplica(&mut replica);
+                let selected: &dyn Replica = if relay { &filtered } else { filtered.0 };
+                let local_stamps = selected.stamps()?;
+                let give = wanted(&remote_stamps, &local_stamps);
+                channel.send(&tagged(FRAME_FULL_SYNC_WANT, &serde_json::to_vec(&give)?))?;
+                for id in &give {
+                    if let Ok(Some(record)) = selected.record(id) {
+                        send_record(&mut channel, FRAME_RECORD, &record)?;
+                    } else {
+                        channel.send(&[FRAME_RECORD])?;
+                    }
+                }
+                shared.record_link(&device_id, true);
+            }
+            FRAME_RECORD => {
+                if body.is_empty() {
+                    channel.send(&[FRAME_ACK])?;
+                    shared.record_link(&device_id, true);
+                }
+            }
+            _ => return Err(SyncError::Protocol("unknown persistent frame".into())),
+        }
+    }
+    Ok(())
+}
+
+fn handle_record<S: Read + Write>(
+    shared: &Shared,
+    remote_key: &[u8; 32],
+    relay: bool,
+    replica: &mut dyn Replica,
+    mut record: crate::Record,
+    channel: &mut crate::channel::SecureChannel<S>,
+    watcher: &mut Watcher<'_>,
+) -> Result<(), SyncError> {
+    if !lock(&shared.book).contains(remote_key) {
+        let _ = channel.send(NOT_PAIRED);
+        return Err(SyncError::NotPaired);
+    }
+    watcher.observe(Progress::Receiving);
+    let device_id = device_id_of(remote_key);
+    let mut filtered = BoundedReplica(replica);
+    let selected: &mut dyn Replica = if relay { &mut filtered } else { filtered.0 };
+    let mut newest_item: Option<ReceivedItem> = None;
+    let res: Result<usize, SyncError> = (|| {
+        if !record.is_consistent() {
+            return Err(SyncError::Protocol("inconsistent record".into()));
+        }
+        record.stamp.at = clamp_future_time(record.stamp.at, now_millis());
+        let is_new = !selected.contains(&record.stamp.id)?;
+        if is_new && !record.stamp.deleted && !record.stamp.forgotten {
+            newest_item = Some(ReceivedItem {
+                id: record.stamp.id.clone(),
+                kind: record.kind,
+            });
+        }
+        selected.apply(record)?;
+        Ok(1)
+    })();
+    watcher.finish_with_item(&res, newest_item);
+    res?;
+    channel.send(&[FRAME_ACK])?;
+    shared.record_link(&device_id, true);
+    Ok(())
+}
+
+fn handle_private_frame(
+    shared: &Shared,
+    remote_key: &[u8; 32],
+    device_id: &str,
+    body: &[u8],
+) -> bool {
+    if !shared.private_receiver.load(Ordering::SeqCst) {
+        return false;
+    }
+    let bytes = Zeroizing::new(body.to_vec());
+    if bytes.len() > MAX_SECRET_BYTES + 8 {
+        return false;
+    }
+    let Some((header, text)) = bytes.split_at_checked(8) else {
+        return false;
+    };
+    let Ok(header) = header.try_into() else {
+        return false;
+    };
+    let expires = i64::from_be_bytes(header);
+    let remaining = expires.saturating_sub(now_millis());
+    if remaining <= 0 {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(text) else {
+        return false;
+    };
+    let Some(secret) = Secret::new(text.to_owned()) else {
+        return false;
+    };
+    let secret_id = secret_id_of(expires, text);
+    let _permission = lock(&shared.private_gate);
+    let book = lock(&shared.book);
+    if !shared.private_receiver.load(Ordering::SeqCst)
+        || !book.contains(remote_key)
+        || !shared.private_vault.store_once(
+            device_id,
+            &secret_id,
+            secret,
+            std::time::Duration::from_millis(remaining as u64),
+        )
+    {
+        return false;
+    }
+    drop(book);
+    shared.emit(SyncEvent::PrivateReceived);
+    true
+}

@@ -1,6 +1,10 @@
 //! Server 进程入口：读配置、装配 Engine、在命名管道上服务 TSF DLL。逻辑在库部分，这里只装配与启动。
 //! release 编成 GUI 子系统（登录自启静默跑，日志走文件）；debug 保留控制台看 stderr。
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
 
 mod panic_log;
 mod update_migration;
@@ -94,7 +98,9 @@ fn log_dir() -> Option<PathBuf> {
 /// 级别按 `[general] log_level`（`RUST_LOG` 可覆盖），同时写 stderr 与按天滚动的文件（留 7 天）。
 /// 返回的 guard 要活到进程结束，否则缓冲的日志不落盘。
 fn init_logging(config: &Config) -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use qingjian_platform::logs::secrets::MaskingWriter;
     use tracing_subscriber::fmt::writer::MakeWriterExt;
+    let masked_stderr = || MaskingWriter::new(std::io::stderr());
     let level = if config.general.log_level == LogLevel::Debug {
         "debug"
     } else {
@@ -102,29 +108,45 @@ fn init_logging(config: &Config) -> Option<tracing_appender::non_blocking::Worke
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
-    match log_dir() {
-        Some(dir) => {
-            let appender = tracing_appender::rolling::RollingFileAppender::builder()
-                .rotation(tracing_appender::rolling::Rotation::DAILY)
-                .filename_prefix("server")
-                .filename_suffix("log")
-                .max_log_files(7)
-                .build(&dir)
-                .expect("构建滚动日志文件");
-            let (writer, guard) = tracing_appender::non_blocking(
-                qingjian_platform::logs::secrets::MaskingWriter::new(appender),
-            );
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_ansi(false)
-                .with_writer(writer.and(std::io::stderr))
-                .init();
-            Some(guard)
+    let appender = log_dir().and_then(|dir| {
+        match tracing_appender::rolling::RollingFileAppender::builder()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("server")
+            .filename_suffix("log")
+            .max_log_files(7)
+            .build(&dir)
+        {
+            Ok(appender) => Some(appender),
+            Err(_) => {
+                drop(std::io::Write::write_all(
+                    &mut std::io::stderr().lock(),
+                    b"Could not open the server log; using stderr\n",
+                ));
+                None
+            }
         }
-        None => {
-            tracing_subscriber::fmt().with_env_filter(filter).init();
-            None
+    });
+    if let Some(appender) = appender {
+        let (writer, guard) = tracing_appender::non_blocking(MaskingWriter::new(appender));
+        if let Err(error) = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer.and(masked_stderr))
+            .try_init()
+        {
+            eprintln!("failed to initialize tracing subscriber: {error}");
+            return None;
         }
+        Some(guard)
+    } else {
+        if let Err(error) = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(masked_stderr)
+            .try_init()
+        {
+            eprintln!("failed to initialize tracing subscriber: {error}");
+        }
+        None
     }
 }
 
@@ -303,15 +325,17 @@ fn main() -> ExitCode {
                     let personal = user_dir().map_or_else(
                         || qingjian_translate::PersonalGlossary::in_memory(Language::Chinese),
                         |dir| {
+                            qingjian_learning::flush_blocking();
                             qingjian_translate::PersonalGlossary::open(
                                 Language::Chinese,
                                 dir.join("user-glossary-input-vi-zh.tsv"),
                             )
                         },
                     );
-                    Some(qingjian_translate::LayeredTranslator::new(
-                        bundled, personal,
-                    ))
+                    Some(
+                        qingjian_translate::LayeredTranslator::new(bundled, personal)
+                            .with_async_persistence(qingjian_learning::write_atomic_async),
+                    )
                 }
                 Err(error) => {
                     tracing::warn!(%error, path = %path.display(), "越南语中文释义表读不了");

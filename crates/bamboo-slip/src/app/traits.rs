@@ -47,6 +47,16 @@ pub trait App {
         let _ = active;
     }
 
+    /// 首帧可以提前确定的焦点，避免先画一遍失焦的输入框。
+    fn initial_focus(&self) -> Option<Key> {
+        None
+    }
+
+    /// 焦点变化是否会改变应用内容。仅改变光标或窗口可见性时可以保留布局。
+    fn active_changes_view(&self) -> bool {
+        true
+    }
+
     /// 面板窗口（[`crate::WindowOptions::panel`]）要摆放或显隐时返回一条；宿主每次事件后取到空为止。
     fn take_window_command(&mut self) -> Option<WindowCommand> {
         None

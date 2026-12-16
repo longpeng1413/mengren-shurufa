@@ -5,6 +5,11 @@
 //! - 通信（[`channel::connect`]、[`channel::accept`]）：Noise XX 加密，对方的公钥不在已配对名单里就断开。
 //! - 合并（[`sync`]）：每条按内容取 id，比较修改时刻，新的覆盖旧的，删除也同步。
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
+
 pub mod channel;
 pub mod default_name;
 pub mod discovery;
@@ -16,6 +21,7 @@ pub mod record;
 pub mod relay;
 pub mod service;
 pub mod sync;
+mod tcp;
 
 pub use error::SyncError;
 pub use identity::Identity;

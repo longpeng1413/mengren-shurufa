@@ -4,7 +4,6 @@ use super::*;
 
 impl QingjianInputController {
     pub(super) fn handle_text(&self, text: &str, client: TextClient<'_>) -> bool {
-        tracing::debug!(%text, "inputText");
         self.note_application(&client);
         let mut composing = host::with(|h| !h.engine.composition().is_empty()).unwrap_or(false);
         let english = host::with(|h| h.english_mode()).unwrap_or(false);
@@ -188,7 +187,7 @@ impl QingjianInputController {
         {
             host::with(|h| h.engine.push(c));
             if let Some(text) = host::with(|h| h.engine.commit_unique_code()).flatten() {
-                tracing::debug!(%text, "commit unique code");
+                tracing::debug!(chars = text.chars().count(), "Unique code committed");
                 client.insert_text(&text);
             }
             self.refresh(client);

@@ -28,6 +28,9 @@ impl VolcengineTranscriber {
     }
 }
 
+/// 音频帧队列上限（约 4~5 秒 20ms 帧），防止弱网阻塞时内存无限增长。
+const COMMAND_CAPACITY: usize = 256;
+
 impl Transcriber for VolcengineTranscriber {
     fn available(&self) -> bool {
         self.config.ready()
@@ -35,18 +38,34 @@ impl Transcriber for VolcengineTranscriber {
 
     fn start(&mut self, sample_rate: u32) {
         self.cancel();
-        let (commands, command_receiver) = mpsc::channel();
+        let (commands, command_receiver) = mpsc::sync_channel(COMMAND_CAPACITY);
         let (event_sender, events) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
         let config = self.config.clone();
         let flag = Arc::clone(&cancelled);
+        let done = Arc::clone(&finished);
         let spawned = thread::Builder::new()
             .name("qingjian-voice".to_owned())
             .spawn(move || {
                 if config.resource_id == VolcengineConfig::FILE_2 {
-                    super::file::run(config, sample_rate, command_receiver, event_sender, flag);
+                    super::file::run(
+                        config,
+                        sample_rate,
+                        command_receiver,
+                        event_sender,
+                        flag,
+                        done,
+                    );
                 } else {
-                    stream::run(config, sample_rate, command_receiver, event_sender, flag);
+                    stream::run(
+                        config,
+                        sample_rate,
+                        command_receiver,
+                        event_sender,
+                        flag,
+                        done,
+                    );
                 }
             });
         match spawned {
@@ -55,21 +74,26 @@ impl Transcriber for VolcengineTranscriber {
                     commands,
                     events,
                     cancelled,
+                    finished,
                 });
             }
-            Err(error) => tracing::error!(%error, "开不了语音识别线程"),
+            Err(error) => tracing::error!(%error, "cannot spawn voice recognition thread"),
         }
     }
 
     fn feed(&mut self, samples: &[i16]) {
-        if let Some(running) = &self.current {
-            let _ = running.commands.send(Command::Audio(samples.to_vec()));
+        if let Some(running) = &self.current
+            && let Err(mpsc::TrySendError::Full(_)) =
+                running.commands.try_send(Command::Audio(samples.to_vec()))
+        {
+            tracing::debug!("voice audio queue full, dropping frame");
         }
     }
 
     fn finish(&mut self) {
         if let Some(running) = &self.current {
-            let _ = running.commands.send(Command::Finish);
+            running.finished.store(true, Ordering::Release);
+            let _ = running.commands.try_send(Command::Finish);
         }
     }
 
@@ -101,5 +125,49 @@ impl Transcriber for VolcengineTranscriber {
 impl Drop for VolcengineTranscriber {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn feed_is_bounded_and_nonblocking_when_queue_fills() {
+        let (tx, rx) = mpsc::sync_channel(COMMAND_CAPACITY);
+        let running = Running {
+            commands: tx,
+            events: mpsc::channel().1,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            finished: Arc::new(AtomicBool::new(false)),
+        };
+        let mut transcriber = VolcengineTranscriber::new(VolcengineConfig::new("k", "r"));
+        transcriber.current = Some(running);
+
+        // 不消费接收端，连续喂入远超容量的帧，绝不阻塞且只保留有界帧数
+        for _ in 0..1000 {
+            transcriber.feed(&[1i16; 320]);
+        }
+        let mut count = 0;
+        while rx.try_recv().is_ok() {
+            count += 1;
+        }
+        assert_eq!(count, COMMAND_CAPACITY);
+    }
+
+    #[test]
+    fn zero_sample_rate_fails_fast_without_network_or_hang() {
+        let mut transcriber = VolcengineTranscriber::new(VolcengineConfig::new("k", "r"));
+        transcriber.start(0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if let Some(ev) = transcriber.poll() {
+                assert!(matches!(ev, TranscriptEvent::Error(_)));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("expected fast error for zero sample rate");
     }
 }

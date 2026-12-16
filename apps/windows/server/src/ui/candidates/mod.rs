@@ -17,11 +17,11 @@ use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, REC
 use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, KillTimer,
-    LoadCursorW, MSG, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetTimer,
-    SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, IsWindowVisible,
+    KillTimer, LoadCursorW, MSG, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SetTimer, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEWHEEL,
+    WM_NCHITTEST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -49,17 +49,28 @@ const ANIMATION_TIMER: usize = 1;
 /// 光标行与候选窗之间的间隙（逻辑像素）。
 const CARET_GAP: i32 = 2;
 
+static SYSTEM_DARK: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+
+fn cached_system_dark() -> &'static std::sync::atomic::AtomicBool {
+    SYSTEM_DARK.get_or_init(|| std::sync::atomic::AtomicBool::new(system_prefers_dark()))
+}
+
 /// 按外观模式解析深浅；`System` 读系统主题。
 pub(super) fn resolve_dark(mode: Appearance) -> bool {
     match mode {
         Appearance::Light => false,
         Appearance::Dark => true,
-        Appearance::System => system_prefers_dark(),
+        Appearance::System => cached_system_dark().load(std::sync::atomic::Ordering::Relaxed),
     }
 }
 
 /// `HKCU\...\Themes\Personalize\AppsUseLightTheme` 为 0 是深色；读不到当浅色。
+#[cfg(test)]
+static REGISTRY_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn system_prefers_dark() -> bool {
+    #[cfg(test)]
+    REGISTRY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     windows_registry::CURRENT_USER
         .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
         .and_then(|key| key.get_u32("AppsUseLightTheme"))
@@ -69,6 +80,7 @@ fn system_prefers_dark() -> bool {
 /// 候选窗口。内容经 `UpdateLayeredWindow` 一次贴上，窗口过程只走默认处理。
 pub(crate) struct CandidateWindow {
     hwnd: HWND,
+    surface: layered::Surface,
 
     /// 绘制内容。
     data: RefCell<RenderData>,
@@ -88,6 +100,9 @@ pub(crate) struct CandidateWindow {
     /// 最近一次贴图时窗口左上角的屏幕坐标；动画帧贴在同一处。
     position: Cell<(i32, i32)>,
 
+    /// 最近一次显示用的光标矩形；系统深浅色切换时按原位重画。
+    anchor: Cell<Option<RECT>>,
+
     /// 旁边的键位提示窗口；建不成为 `None`，不显示键位提示。
     key_hint_window: Option<KeyHintWindow>,
 
@@ -106,6 +121,7 @@ impl CandidateWindow {
             ..Default::default()
         })?;
         let dpi = unsafe { GetDpiForSystem() }.max(96);
+        let _ = cached_system_dark();
         let dark = resolve_dark(Appearance::default());
         let data = RefCell::new(RenderData::empty(Rc::new(Theme::new(dpi, dark))));
         // NOACTIVATE：显示时不抢应用焦点。鼠标只在候选与译词上收，其余穿透（见 [`click`]）。
@@ -134,12 +150,14 @@ impl CandidateWindow {
             .ok();
         Ok(Self {
             hwnd,
+            surface: layered::Surface::default(),
             data,
             dpi: Cell::new(dpi),
             dark: Cell::new(dark),
             logged_dpi: Cell::new(None),
             painter,
             position: Cell::new((0, 0)),
+            anchor: Cell::new(None),
             key_hint_window,
             key_hint: RefCell::new(None),
         })
@@ -151,19 +169,32 @@ impl CandidateWindow {
         *self.key_hint.borrow_mut() = key_hint;
     }
 
-    /// 换了主题：键位提示的渲染器也装上新主题的字体。
+    /// 换了主题（设置或系统深浅色）：可见的候选窗按原位重画，键位提示与右键菜单也换新外观。
     pub(crate) fn theme_changed(&self) {
         if let (Some(window), Some(painter)) =
             (&self.key_hint_window, self.painter.borrow().as_ref())
         {
             window.set_theme(painter.theme());
         }
+        if let Some(anchor) = self.anchor.get() {
+            self.sync_theme(anchor);
+            if unsafe { IsWindowVisible(self.hwnd) }.as_bool() {
+                self.render(anchor);
+            }
+        }
+        menu::refresh(self.dark.get(), self.dpi.get());
     }
 
     /// 按光标矩形定位并显示：贴光标下方（放不下放上方），四周留出阴影。
     pub(crate) fn show(&self, anchor: RECT) {
         menu::close();
+        self.anchor.set(Some(anchor));
         self.sync_theme(anchor);
+        self.render(anchor);
+    }
+
+    /// 按当前主题与 DPI 画好这一帧并贴上。
+    fn render(&self, anchor: RECT) {
         let rendered = {
             let data = self.data.borrow();
             self.painter.borrow_mut().as_mut().and_then(|painter| {
@@ -187,7 +218,8 @@ impl CandidateWindow {
                 }
                 let overhang = rendered.visible_overhang();
                 let overhang = (overhang.0 as i32, overhang.1 as i32);
-                let (content_x, content_y) = place(anchor, content, overhang);
+                let (content_x, content_y) =
+                    place_at_dpi(anchor, content, overhang, self.dpi.get());
                 let position = (
                     content_x - rendered.content_x as i32,
                     content_y - rendered.content_y as i32,
@@ -195,7 +227,7 @@ impl CandidateWindow {
                 self.position.set(position);
                 self.schedule(rendered.next_frame);
                 click::set_hits(rendered.hits.clone(), (content_x, content_y));
-                layered::present(self.hwnd, &rendered.pixmap, position).map(|()| {
+                layered::present(&self.surface, self.hwnd, &rendered.pixmap, position).map(|()| {
                     Some(RECT {
                         left: content_x,
                         top: content_y,
@@ -260,9 +292,10 @@ impl CandidateWindow {
             return Err(Error::from(E_INVALIDARG));
         }
         // GDI 画法的投影顶影为 0，只有底边那一圈要避
-        let (content_x, content_y) = place(anchor, content, (0, margin));
+        let (content_x, content_y) = place_at_dpi(anchor, content, (0, margin), self.dpi.get());
         let data = self.data.borrow();
         layered::composite(
+            &self.surface,
             self.hwnd,
             &Layered {
                 content,
@@ -314,7 +347,12 @@ impl CandidateWindow {
             self.stop_animation();
             return;
         };
-        let _ = layered::present(self.hwnd, &rendered.pixmap, self.position.get());
+        let _ = layered::present(
+            &self.surface,
+            self.hwnd,
+            &rendered.pixmap,
+            self.position.get(),
+        );
         self.schedule(rendered.next_frame);
     }
 
@@ -340,10 +378,7 @@ impl CandidateWindow {
     /// DPI 取光标所在显示器的：窗口藏着时改了缩放（或睡眠唤醒后多显示器重排），
     /// `GetDpiForWindow` 会停在旧值，候选字就大小不对（#146）。
     fn sync_theme(&self, anchor: RECT) {
-        let caret = POINT {
-            x: anchor.left,
-            y: anchor.top,
-        };
+        let caret = anchor_probe_point(anchor);
         let monitor_dpi = monitor::dpi_near(caret);
         let window_dpi = unsafe { GetDpiForWindow(self.hwnd) };
         let dpi = match (monitor_dpi, window_dpi) {
@@ -393,19 +428,37 @@ impl Drop for CandidateWindow {
     }
 }
 
+fn anchor_probe_point(anchor: RECT) -> POINT {
+    POINT {
+        x: anchor.left + (anchor.right - anchor.left) / 2,
+        y: anchor.top + (anchor.bottom - anchor.top) / 2,
+    }
+}
+
+fn scaled_caret_gap(dpi: u32) -> i32 {
+    ((CARET_GAP * dpi.max(96) as i32) + 48) / 96
+}
+
 /// 内容左上角：贴光标下方，放不下放上方，再放不下贴屏幕内；都夹在所在显示器工作区里。
 /// `overhang` 是位图在内容区上、下伸出去、看得见的像素（投影、装饰），按主题而定：
 /// 贴下方让开上沿那截，贴上方让开下沿那截，投影才不会罩在输入行刚打的字上（微信聊天框实测）。
 pub(super) fn place(anchor: RECT, content: (i32, i32), overhang: (i32, i32)) -> (i32, i32) {
-    let work = monitor::work_area_near(POINT {
-        x: anchor.left,
-        y: anchor.top,
-    });
+    place_at_dpi(anchor, content, overhang, 96)
+}
+
+pub(super) fn place_at_dpi(
+    anchor: RECT,
+    content: (i32, i32),
+    overhang: (i32, i32),
+    dpi: u32,
+) -> (i32, i32) {
+    let work = monitor::work_area_near(anchor_probe_point(anchor));
+    let gap = scaled_caret_gap(dpi);
     let x = anchor
         .left
         .clamp(work.left, (work.right - content.0).max(work.left));
-    let below = anchor.bottom + CARET_GAP + overhang.0.max(0);
-    let above = anchor.top - CARET_GAP - overhang.1.max(0) - content.1;
+    let below = anchor.bottom + gap + overhang.0.max(0);
+    let above = anchor.top - gap - overhang.1.max(0) - content.1;
     let y = if below + content.1 <= work.bottom {
         below
     } else if above >= work.top {
@@ -418,28 +471,53 @@ pub(super) fn place(anchor: RECT, content: (i32, i32), overhang: (i32, i32)) -> 
 
 /// 分层窗口无需 `WM_PAINT`；鼠标交给 [`click`]，设置变更顺带同步输入法图标，其余全交默认处理。
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => click::hit_test(lparam),
-        WM_MOUSEACTIVATE => click::mouse_activate(),
-        WM_LBUTTONDOWN => {
-            click::button_down();
-            LRESULT(0)
+    qingjian_platform::ffi::guard(LRESULT(0), || {
+        match msg {
+            WM_NCHITTEST => click::hit_test(lparam),
+            WM_MOUSEACTIVATE => click::mouse_activate(),
+            WM_LBUTTONDOWN => {
+                click::button_down();
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                click::wheel(wparam);
+                LRESULT(0)
+            }
+            // 按下吞掉（不让默认处理生出 WM_CONTEXTMENU），抬起时弹菜单
+            WM_RBUTTONDOWN => LRESULT(0),
+            WM_RBUTTONUP => {
+                click::right_button_up();
+                LRESULT(0)
+            }
+            // 深浅色切换以 WM_SETTINGCHANGE 广播到顶层窗口，候选窗口常驻（隐藏也收得到），由它带着改写输入法图标
+            WM_SETTINGCHANGE | windows::Win32::UI::WindowsAndMessaging::WM_THEMECHANGED => {
+                cached_system_dark()
+                    .store(system_prefers_dark(), std::sync::atomic::Ordering::Relaxed);
+                super::taskbar_icon::sync();
+                super::request_theme_refresh();
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
-        WM_MOUSEWHEEL => {
-            click::wheel(wparam);
-            LRESULT(0)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::{REGISTRY_READS, cached_system_dark, resolve_dark};
+    use qingjian_platform::Appearance;
+
+    #[test]
+    fn cached_system_appearance_does_not_read_registry_on_keystrokes() {
+        let _ = cached_system_dark();
+        let baseline = REGISTRY_READS.load(Ordering::Relaxed);
+        for _ in 0..1000 {
+            std::hint::black_box(resolve_dark(Appearance::System));
         }
-        // 按下吞掉（不让默认处理生出 WM_CONTEXTMENU），抬起时弹菜单
-        WM_RBUTTONDOWN => LRESULT(0),
-        WM_RBUTTONUP => {
-            click::right_button_up();
-            LRESULT(0)
-        }
-        // 深浅色切换以 WM_SETTINGCHANGE 广播到顶层窗口，候选窗口常驻（隐藏也收得到），由它带着改写输入法图标
-        WM_SETTINGCHANGE => {
-            super::taskbar_icon::sync();
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        let after = REGISTRY_READS.load(Ordering::Relaxed) - baseline;
+        assert_eq!(after, 0);
+        eprintln!("Registry lookups across 1000 system-theme resolutions: 1000 -> {after}");
     }
 }

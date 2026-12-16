@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use windows::Win32::UI::TextServices::{ITfComposition, ITfContext, ITfRange};
 
-use qingjian_platform::protocol::{Frame, ScreenRect};
+use qingjian_ipc::protocol::{Frame, ScreenRect};
 
 use crate::com::candidate_list::CandidateList;
 use crate::com::service::SharedClient;
@@ -25,6 +25,12 @@ pub(crate) struct Shared {
     /// 这一段的输入框状态（私密与否、光标前文）已经报给 Server 了。
     /// 行内模式下靠「组句刚起」判断，`preedit = window` 模式应用里没有组句，得另记一个标记。
     context_reported: Cell<bool>,
+
+    privacy: RefCell<Option<(ITfContext, bool)>>,
+
+    privacy_probe: RefCell<Option<ITfContext>>,
+
+    privacy_revision: Cell<u64>,
 
     /// Server 上次回的帧说面板停在翻译框（[`Frame::panel_text_box`]）：Ctrl+A 交给 Server 全选框里的字。
     text_box: Cell<bool>,
@@ -60,6 +66,9 @@ impl Shared {
             composing: Cell::new(false),
             anchor: Cell::new(None),
             context_reported: Cell::new(false),
+            privacy: RefCell::new(None),
+            privacy_probe: RefCell::new(None),
+            privacy_revision: Cell::new(0),
             text_box: Cell::new(false),
             translating: Cell::new(false),
             review_range: RefCell::new(None),
@@ -81,6 +90,9 @@ impl Shared {
 
     pub(crate) fn set_foreground(&self, value: bool) {
         self.foreground.set(value);
+        if !value {
+            self.clear_privacy();
+        }
     }
 
     pub(crate) fn last_context(&self) -> Option<ITfContext> {
@@ -123,6 +135,67 @@ impl Shared {
 
     pub(crate) fn set_anchor(&self, anchor: Option<ScreenRect>) {
         self.anchor.set(anchor);
+    }
+
+    pub(crate) fn privacy(&self, context: &ITfContext) -> Option<bool> {
+        self.privacy
+            .borrow()
+            .as_ref()
+            .filter(|(document, _)| document == context)
+            .map(|(_, private)| *private)
+    }
+
+    pub(crate) fn clear_privacy(&self) {
+        self.privacy.borrow_mut().take();
+        self.privacy_probe.borrow_mut().take();
+    }
+
+    pub(crate) fn begin_privacy_probe(&self, context: &ITfContext) -> bool {
+        let mut probe = self.privacy_probe.borrow_mut();
+        if self.privacy(context).is_some() || probe.as_ref() == Some(context) {
+            return false;
+        }
+        *probe = Some(context.clone());
+        true
+    }
+
+    pub(crate) fn cancel_privacy_probe(&self, context: &ITfContext) {
+        let mut probe = self.privacy_probe.borrow_mut();
+        if probe.as_ref() == Some(context) {
+            probe.take();
+        }
+    }
+
+    pub(crate) fn finish_privacy_probe(&self, context: &ITfContext, private: bool) {
+        if self.privacy_probe.borrow().as_ref() == Some(context) && self.privacy(context).is_none()
+        {
+            self.note_privacy(context, private);
+            if private {
+                self.end_restricted_composition();
+            }
+        }
+    }
+
+    pub(crate) fn privacy_revision(&self) -> u64 {
+        self.privacy_revision.get()
+    }
+
+    pub(crate) fn note_privacy(&self, context: &ITfContext, private: bool) {
+        let was_private = self
+            .privacy
+            .borrow()
+            .as_ref()
+            .is_some_and(|(_, private)| *private);
+        self.record_privacy_transition(was_private, private);
+        *self.privacy.borrow_mut() = Some((context.clone(), private));
+        super::report_privacy(&self.client, private);
+    }
+
+    fn record_privacy_transition(&self, was_private: bool, private: bool) {
+        if private && !was_private {
+            self.privacy_revision
+                .set(self.privacy_revision.get().wrapping_add(1));
+        }
     }
 
     pub(crate) fn context_reported(&self) -> bool {
@@ -195,9 +268,15 @@ impl Shared {
     pub(crate) fn end_composing(&self) {
         self.composing.set(false);
         self.text_box.set(false);
-        self.translating.set(false);
+        self.set_translating(false);
         self.candidate_list.end();
         self.hide_candidates();
+    }
+
+    pub(crate) fn end_restricted_composition(&self) {
+        if self.composing() || self.translating() {
+            self.end_composing();
+        }
     }
 
     /// 清掉一切本地组句状态，不碰文档。
@@ -212,5 +291,31 @@ impl Shared {
     pub(super) fn terminated(&self) {
         self.reset();
         self.server_stale.set(true);
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        crate::com::external::forget_on_exit(self.composition.get_mut());
+        crate::com::external::forget_on_exit(self.privacy.get_mut());
+        crate::com::external::forget_on_exit(self.privacy_probe.get_mut());
+        crate::com::external::forget_on_exit(self.review_range.get_mut());
+        crate::com::external::forget_on_exit(self.last_context.get_mut());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn leaving_private_keeps_first_public_update_revision() {
+        let shared = super::Shared::new(Default::default());
+        let public_revision = shared.privacy_revision();
+        shared.record_privacy_transition(false, true);
+        let first_public_update = shared.privacy_revision();
+        assert_ne!(first_public_update, public_revision);
+        shared.record_privacy_transition(true, true);
+        shared.record_privacy_transition(true, false);
+        shared.clear_privacy();
+        assert_eq!(shared.privacy_revision(), first_public_update);
     }
 }

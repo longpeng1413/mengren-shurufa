@@ -138,7 +138,11 @@ impl PhraseWorker {
                 if self.suspension.record(&error, Instant::now(), "整段翻译") {
                     self.forget(language, &texts);
                 } else {
-                    tracing::warn!(language = language.code(), asked = texts.len(), %error, "整段翻译失败");
+                    tracing::warn!(
+                        language = language.code(),
+                        asked = texts.len(),
+                        "Phrase translation failed"
+                    );
                 }
             }
         }

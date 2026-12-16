@@ -337,3 +337,157 @@ fn clear_supersedes_items_with_future_timestamps() {
     stamps.sort_unstable();
     assert_eq!(stamps, [(true, 500), (true, 10_001)]);
 }
+
+#[test]
+fn item_lookup_uses_the_local_key_and_skips_deleted() {
+    let mut store = store(10);
+    store.add(&plain("hello"), 1).unwrap();
+    let listed = store.search("", ClipFilter::All, 1).unwrap().remove(0);
+    let found = store.item(&listed.id).unwrap().expect("found by local id");
+    assert_eq!(found.id, listed.id);
+    assert_eq!(found.text, "hello");
+    assert!(store.item("missing").unwrap().is_none());
+    store.delete(&listed.id, 2).unwrap();
+    assert!(store.item(&listed.id).unwrap().is_none());
+}
+
+#[test]
+fn a_write_connection_waits_for_a_busy_database() {
+    let path = std::env::temp_dir().join(format!("qj-clip-busy-write-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut writer = ClipStore::open(&path, 10).unwrap();
+        writer.add(&plain("first"), 1).unwrap();
+        let mut contender = ClipStore::open(&path, 10).unwrap();
+        let transaction = writer.connection.transaction().unwrap();
+        transaction
+            .execute("INSERT INTO meta (key, value) VALUES ('busy', '1')", [])
+            .unwrap();
+        let handle = std::thread::spawn(move || {
+            let result = contender.add(&plain("second"), 2);
+            (contender, result)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        transaction.commit().unwrap();
+        let (contender, result) = handle.join().unwrap();
+        result.unwrap();
+        assert_eq!(texts(&contender, ""), ["second", "first"]);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_read_only_connection_waits_for_a_busy_database() {
+    let path = std::env::temp_dir().join(format!("qj-clip-busy-read-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut store = ClipStore::open(&path, 10).unwrap();
+        store.add(&plain("fixture"), 1).unwrap();
+        drop(store);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let reader_path = path.clone();
+        let handle = std::thread::spawn(move || {
+            let reader = ClipStore::open_read_only(&reader_path).unwrap();
+            texts(&reader, "")
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        writer.execute_batch("COMMIT").unwrap();
+        assert_eq!(handle.join().unwrap(), ["fixture"]);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn readonly_connection_observes_commits_without_creating_a_database() {
+    let path = std::env::temp_dir().join(format!("qj-clip-cache-read-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    assert!(ClipStore::open_read_only(&path).is_err());
+    {
+        let mut writer = ClipStore::open(&path, 10).unwrap();
+        let reader = ClipStore::open_read_only(&path).unwrap();
+        let version = reader.data_version().unwrap();
+        writer.add(&plain("fixture"), 1).unwrap();
+        assert_ne!(reader.data_version().unwrap(), version);
+        assert_eq!(texts(&reader, ""), ["fixture"]);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
+fn remove_database(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let target = if suffix.is_empty() {
+            path.to_path_buf()
+        } else {
+            std::path::PathBuf::from(format!("{}{suffix}", path.display()))
+        };
+        let _ = std::fs::remove_file(target);
+    }
+}
+
+#[test]
+fn wal_mode_and_synchronous_normal_are_enabled() {
+    let path = std::env::temp_dir().join(format!("qj-clip-wal-{}.db", std::process::id()));
+    remove_database(&path);
+    {
+        let store = ClipStore::open(&path, 10).unwrap();
+        let journal: String = store
+            .connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        let sync: i64 = store
+            .connection
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync, 1);
+        let secure: i64 = store
+            .connection
+            .query_row("PRAGMA secure_delete", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(secure, 1);
+    }
+    {
+        let reader = ClipStore::open_read_only(&path).unwrap();
+        let journal: String = reader
+            .connection
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+    }
+    remove_database(&path);
+}
+
+#[test]
+fn wal_readers_keep_reading_while_writer_commits() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let path = std::env::temp_dir().join(format!("qj-clip-wal-rw-{}.db", std::process::id()));
+    remove_database(&path);
+    {
+        let mut writer = ClipStore::open(&path, 200).unwrap();
+        writer.add(&plain("seed"), 1).unwrap();
+        drop(writer);
+        let reader_path = path.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let reader_done = done.clone();
+        let reader = std::thread::spawn(move || {
+            let store = ClipStore::open_read_only(&reader_path).unwrap();
+            while !reader_done.load(Ordering::Relaxed) {
+                let items = store.search("", ClipFilter::All, 200).unwrap();
+                assert!(!items.is_empty());
+            }
+        });
+        let mut writer = ClipStore::open(&path, 200).unwrap();
+        for index in 0..50 {
+            writer
+                .add(&plain(&format!("concurrent-{index}")), 10 + index)
+                .unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().unwrap();
+        assert_eq!(texts(&writer, "").len(), 51);
+    }
+    remove_database(&path);
+}

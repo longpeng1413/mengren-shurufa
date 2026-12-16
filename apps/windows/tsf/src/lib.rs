@@ -6,6 +6,11 @@
 //! - [`client`]：引擎层，连 Server 的管道客户端，平台无关部分可脱离 Windows 端到端测。
 //! - `com`（`cfg(windows)`）：COM 入口、TSF 接口实现、编辑会话 / 组句、云联想轮询、自注册。
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
+
 pub mod client;
 #[cfg(windows)]
 mod com;

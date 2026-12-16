@@ -64,6 +64,7 @@
     <string name="private_input_empty">No private content is ready, or it was used or expired. Check delivery results on the sending device.</string>
     <string name="private_input_unavailable">Enable private receiving and use it in an input field while the device is unlocked.</string>
     <string name="private_input_failed">Input failed and private content was cleared. Send it again.</string>
+    <string name="private_input_fill_failed">Fill failed. The private content is still kept; tap to fill again.</string>
     <string name="private_receive_enabled">Receive private content from paired devices</string>
     <string name="private_receive_note">Receive while unlocked and keep in memory for two minutes. Tap the keyboard suggestion when ready to fill. No preparation needed. Cleared on screen off or disabling reception.</string>
     <string name="private_fill_hint">Private content ready · Tap to fill</string>

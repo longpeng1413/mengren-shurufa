@@ -19,7 +19,7 @@ pub(super) enum Stage {
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::dispatch) struct InPlace {
-    pub(super) session: SessionId,
+    pub(in crate::dispatch) session: SessionId,
 
     pub(super) request: u64,
 

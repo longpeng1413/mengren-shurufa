@@ -395,132 +395,128 @@ unsafe extern "system" fn procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if message != 0 && message == TASKBAR_CREATED.load(Ordering::Relaxed) {
-        tray::add(window);
-        return LRESULT(0);
-    }
-    match message {
-        tray::CALLBACK => {
-            match lparam.0 as u32 {
-                WM_LBUTTONUP => open_from_tray(),
-                WM_RBUTTONUP => tray_menu(window),
-                _ => {}
-            }
-            LRESULT(0)
+    qingjian_ipc::ffi::guard(LRESULT(0), || {
+        if message != 0 && message == TASKBAR_CREATED.load(Ordering::Relaxed) {
+            tray::add(window);
+            return LRESULT(0);
         }
-        WM_COPYDATA => {
-            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-            if cds.dwData == VOICE_CAST_MAGIC
-                && cds.cbData > 0
-                && cds.cbData <= 16 * 1024
-                && !cds.lpData.is_null()
-            {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
-                };
-                if let Ok(text) = std::str::from_utf8(bytes)
-                    && !text.trim().is_empty()
+        match message {
+            tray::CALLBACK => {
+                match lparam.0 as u32 {
+                    WM_LBUTTONUP => open_from_tray(),
+                    WM_RBUTTONUP => tray_menu(window),
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_COPYDATA => {
+                let cds = lparam.0 as *const COPYDATASTRUCT;
+                if cds.is_null() || !cds.is_aligned() {
+                    return LRESULT(0);
+                }
+                let cds = unsafe { &*cds };
+                if cds.dwData == VOICE_CAST_MAGIC
+                    && cds.cbData > 0
+                    && cds.cbData <= 16 * 1024
+                    && !cds.lpData.is_null()
                 {
-                    send(Signal::VoiceCast(text.to_owned()));
-                    return LRESULT(1);
-                }
-            }
-            LRESULT(0)
-        }
-        WM_CLIPBOARDUPDATE => {
-            use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
-            let sequence = unsafe { GetClipboardSequenceNumber() };
-            static LAST_SEQUENCE: AtomicU32 = AtomicU32::new(0);
-            if sequence != 0 && LAST_SEQUENCE.swap(sequence, Ordering::Relaxed) == sequence {
-                return LRESULT(0);
-            }
-            send_private(false);
-            let capture = WATCH.with_borrow(|state| {
-                read_capture(
-                    |source| {
-                        state
-                            .as_ref()
-                            .is_none_or(|(watch, _)| watch.settings.records(source))
-                    },
-                    |paths| {
-                        if unsafe { GetClipboardSequenceNumber() } == sequence {
-                            send(Signal::FileCopy(paths));
-                        }
-                    },
-                )
-            });
-            if let Some(capture) = capture
-                && unsafe { GetClipboardSequenceNumber() } == sequence
-            {
-                send(Signal::Copied(capture));
-            }
-            LRESULT(0)
-        }
-        // 消息窗口收不到广播，这条只有托盘窗口会收到
-        WM_SETTINGCHANGE if changed_color_mode(lparam) => {
-            tray::refresh(window);
-            LRESULT(0)
-        }
-        WM_TIMER => {
-            check_config(window);
-            LRESULT(0)
-        }
-        WM_HOTKEY => {
-            let shared = WATCH.with_borrow(|state| {
-                state.as_ref().is_some_and(|(watch, _)| {
-                    equivalent(watch.settings.private_hotkey, watch.settings.hotkey)
-                })
-            });
-            if wparam.0 == SEND_HOTKEY_ID as usize {
-                send_private(true);
-            } else if wparam.0 == PRIVATE_HOTKEY_ID as usize {
-                super::private::input_current();
-            } else if !shared || !super::private::input() {
-                send(hotkey_signal());
-            }
-            LRESULT(0)
-        }
-        0x02B1 => {
-            match wparam.0 {
-                2 | 4 | 6 | 7 => super::private::lock(),
-                8 => {
-                    super::private::unlock();
-                    send(Signal::Reconnect);
-                }
-                _ => {}
-            }
-            LRESULT(0)
-        }
-        0x0218 => {
-            match wparam.0 {
-                4 => super::private::suspend(),
-                7 | 18 => {
-                    if !super::private::session_unlocked() {
-                        super::private::lock();
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
+                    };
+                    if let Ok(text) = std::str::from_utf8(bytes)
+                        && !text.trim().is_empty()
+                    {
+                        send(Signal::VoiceCast(text.to_owned()));
+                        return LRESULT(1);
                     }
-                    super::private::resume();
+                }
+                LRESULT(0)
+            }
+            WM_CLIPBOARDUPDATE => {
+                use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+                let sequence = unsafe { GetClipboardSequenceNumber() };
+                static LAST_SEQUENCE: AtomicU32 = AtomicU32::new(0);
+                if sequence != 0 && LAST_SEQUENCE.swap(sequence, Ordering::Relaxed) == sequence {
+                    return LRESULT(0);
+                }
+                send_private(false);
+                let capture = WATCH.with_borrow(|state| {
+                    read_capture(
+                        |source| {
+                            state
+                                .as_ref()
+                                .is_none_or(|(watch, _)| watch.settings.records(source))
+                        },
+                        |paths| {
+                            if unsafe { GetClipboardSequenceNumber() } == sequence {
+                                send(Signal::FileCopy(paths));
+                            }
+                        },
+                    )
+                });
+                if let Some(capture) = capture
+                    && unsafe { GetClipboardSequenceNumber() } == sequence
+                {
+                    send(Signal::Copied(capture));
+                }
+                LRESULT(0)
+            }
+            // 消息窗口收不到广播，这条只有托盘窗口会收到
+            WM_SETTINGCHANGE if setting_notification(wparam, lparam) => {
+                tray::refresh(window);
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                check_config(window);
+                LRESULT(0)
+            }
+            WM_HOTKEY => {
+                let shared = WATCH.with_borrow(|state| {
+                    state.as_ref().is_some_and(|(watch, _)| {
+                        equivalent(watch.settings.private_hotkey, watch.settings.hotkey)
+                    })
+                });
+                if wparam.0 == SEND_HOTKEY_ID as usize {
+                    send_private(true);
+                } else if wparam.0 == PRIVATE_HOTKEY_ID as usize {
+                    super::private::input_current();
+                } else if !shared || !super::private::input() {
+                    send(hotkey_signal());
+                }
+                LRESULT(0)
+            }
+            0x02B1 => {
+                if apply_wts_session_change(wparam.0, super::private::session_unlocked) {
                     send(Signal::Reconnect);
                 }
-                _ => {}
+                LRESULT(0)
             }
-            LRESULT(1)
+            0x0218 => {
+                match wparam.0 {
+                    4 => super::private::suspend(),
+                    7 | 18 => {
+                        if !super::private::session_unlocked() {
+                            super::private::lock();
+                        }
+                        super::private::resume();
+                        send(Signal::Reconnect);
+                    }
+                    _ => {}
+                }
+                LRESULT(1)
+            }
+            0x0011 | 0x0016 => {
+                super::private::lock();
+                LRESULT(1)
+            }
+            _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
         }
-        0x0011 | 0x0016 => {
-            super::private::lock();
-            LRESULT(1)
-        }
-        _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
-    }
+    })
 }
 
-/// 系统切换深浅色时广播的设置名。
-fn changed_color_mode(lparam: LPARAM) -> bool {
-    if lparam.0 == 0 {
-        return false;
-    }
-    // SAFETY: 这条消息的 lParam 不为空时是系统给的、以 0 结尾的 UTF-16 字符串。
-    let name = unsafe { PCWSTR(lparam.0 as *const u16).to_string() };
-    name.is_ok_and(|name| name == "ImmersiveColorSet")
+/// 主题变动时重新读系统设置；消息里的字符串地址不可当作可信内存。
+fn setting_notification(wparam: WPARAM, lparam: LPARAM) -> bool {
+    wparam.0 == 0 && lparam.0 as usize >= 0x10000 && (lparam.0 as *const u16).is_aligned()
 }
 
 fn send(signal: Signal) {
@@ -589,4 +585,61 @@ fn cursor_monitor() -> (WorkArea, f32) {
         }
     }
     (area, scale)
+}
+
+/// 处理 `WM_WTSSESSION_CHANGE` 会话状态迁移；返回是否已确认解锁并需要触发重连。
+fn apply_wts_session_change(event: usize, mut is_session_unlocked: impl FnMut() -> bool) -> bool {
+    match event {
+        // WTS_CONSOLE_DISCONNECT (2) | WTS_REMOTE_DISCONNECT (4) | WTS_SESSION_LOGOFF (6) | WTS_SESSION_LOCK (7)
+        2 | 4 | 6 | 7 => {
+            super::private::lock();
+            false
+        }
+        // WTS_CONSOLE_CONNECT (1) | WTS_REMOTE_CONNECT (3) | WTS_SESSION_LOGON (5) | WTS_SESSION_UNLOCK (8)
+        1 | 3 | 5 | 8 if is_session_unlocked() => {
+            super::private::unlock();
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_wts_session_change;
+    use crate::system::windows::private;
+
+    #[test]
+    fn wts_remote_and_console_connect_unlock_when_session_is_active() {
+        let _guard = private::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for disconnect_event in [2usize, 4, 6, 7] {
+            private::unlock();
+            assert!(!private::is_locked());
+            assert!(!apply_wts_session_change(disconnect_event, || true));
+            assert!(
+                private::is_locked(),
+                "event {disconnect_event} must lock private input"
+            );
+        }
+
+        // 会话仍处于锁屏态时，连入事件不得误解锁
+        for connect_event in [1usize, 3, 5, 8] {
+            private::lock();
+            assert!(!apply_wts_session_change(connect_event, || false));
+            assert!(
+                private::is_locked(),
+                "event {connect_event} must keep locked when session is still locked"
+            );
+
+            // 会话确认已解锁（例如 RDP / 远控连入或切回物理控制台）时，立即解锁并请求重连
+            assert!(apply_wts_session_change(connect_event, || true));
+            assert!(
+                !private::is_locked(),
+                "event {connect_event} must unlock when session is unlocked"
+            );
+        }
+        private::lock();
+    }
 }

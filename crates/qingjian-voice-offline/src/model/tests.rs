@@ -81,3 +81,26 @@ fn published_files_add_up() {
             .ends_with("sensevoice-int8-2024-07-17/model.int8.onnx")
     );
 }
+
+#[test]
+fn delete_cooperates_with_cross_process_download_lock() {
+    let root = temp_root("delete-lock");
+    let model = small_model(&root);
+    std::fs::create_dir_all(model.dir()).unwrap();
+    std::fs::write(model.model_path(), b"abc").unwrap();
+    std::fs::write(model.tokens_path(), b"a").unwrap();
+    let marker = model.dir().join(SpeechModel::VERIFIED);
+    std::fs::write(&marker, b"ok").unwrap();
+
+    let held_lock = super::download::acquire_dir_lock(&model.dir()).unwrap();
+    let err = model
+        .delete()
+        .expect_err("delete must fail while lock is held");
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    assert!(model.installed(), "files and marker must remain intact");
+
+    drop(held_lock);
+    model.delete().unwrap();
+    assert!(!model.dir().exists());
+    assert!(!root.exists());
+}

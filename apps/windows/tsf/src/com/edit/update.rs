@@ -12,7 +12,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{Error, Result, implement};
 
-use qingjian_platform::foreground::InputFocus;
+use qingjian_ipc::foreground::InputFocus;
 
 use crate::com::composition::{Shared, apply};
 use crate::com::log::log;
@@ -22,7 +22,7 @@ use crate::com::service::SharedClient;
 #[implement(ITfEditSession)]
 pub(crate) struct UpdateSession {
     /// 目标文档上下文。
-    context: ITfContext,
+    context: crate::com::external::External<ITfContext>,
 
     /// 引擎层：量到光标矩形后报给 Server 摆候选窗口。
     engine: SharedClient,
@@ -37,38 +37,49 @@ pub(crate) struct UpdateSession {
     preedit: String,
 
     focus: Option<InputFocus>,
+
+    privacy_revision: u64,
+
+    _module_ref: crate::com::module_ref::ModuleRefGuard,
 }
 
 impl ITfEditSession_Impl for UpdateSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        // 从框架的 C++ 调进来：panic 不能越过 FFI。
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            if let Some(focus) = self.focus
-                && (InputFocus::current() != Some(focus)
-                    || crate::com::service::focused_document().as_ref() != Some(&self.context))
-            {
-                return Ok(());
+        crate::com::ffi::ffi_guard_result(|| {
+            // 从框架的 C++ 调进来：panic 不能越过 FFI。
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                // 较早的键应答可能在隐私异步检查之后才拿到编辑锁。
+                if self.privacy_revision != self.shared.privacy_revision() {
+                    return Ok(());
+                }
+                if let Some(focus) = self.focus
+                    && (InputFocus::current() != Some(focus)
+                        || crate::com::service::focused_document().as_ref() != Some(&*self.context)
+                        || super::scope_is_private(&self.context, ec))
+                {
+                    return Ok(());
+                }
+                apply(
+                    &self.shared,
+                    &self.engine,
+                    &self.context,
+                    ec,
+                    self.commit.as_deref(),
+                    &self.preedit,
+                )
+            }));
+            match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => {
+                    log(format_args!("Composition update failed: {error}"));
+                    Err(error)
+                }
+                Err(_) => {
+                    log("组句更新回调 panic（已兜住）");
+                    Err(Error::from(E_FAIL))
+                }
             }
-            apply(
-                &self.shared,
-                &self.engine,
-                &self.context,
-                ec,
-                self.commit.as_deref(),
-                &self.preedit,
-            )
-        }));
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => {
-                log(&format!("组句更新失败: {error}"));
-                Err(error)
-            }
-            Err(_) => {
-                log("组句更新回调 panic（已兜住）");
-                Err(Error::from(E_FAIL))
-            }
-        }
+        })
     }
 }
 
@@ -82,8 +93,10 @@ pub(crate) fn request_update(
     preedit: String,
 ) -> Result<()> {
     let session = UpdateSession {
-        context: context.clone(),
+        _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+        context: crate::com::external::External::new(context.clone()),
         engine,
+        privacy_revision: shared.privacy_revision(),
         shared,
         commit,
         preedit,
@@ -102,8 +115,10 @@ pub(crate) fn request_focused_update(
     focus: InputFocus,
 ) -> Result<()> {
     let session = UpdateSession {
-        context: context.clone(),
+        _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+        context: crate::com::external::External::new(context.clone()),
         engine,
+        privacy_revision: shared.privacy_revision(),
         shared,
         commit: Some(commit),
         preedit: String::new(),

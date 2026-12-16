@@ -164,6 +164,9 @@ impl InputHistory {
 
     /// 一键清除所有应用的记录。
     pub fn clear(&mut self) {
+        for entry in self.entries.values_mut() {
+            zeroize::Zeroize::zeroize(&mut entry.text);
+        }
         self.entries.clear();
     }
 }

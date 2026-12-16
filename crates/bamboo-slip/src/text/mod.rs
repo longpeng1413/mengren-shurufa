@@ -3,6 +3,7 @@
 mod decoration;
 pub mod font;
 mod measure_key;
+mod shaped_cache;
 mod size;
 mod style;
 
@@ -24,9 +25,12 @@ pub use style::TextStyle;
 
 use font::{FamilyList, FamilyTable};
 use measure_key::MeasureKey;
+use shaped_cache::ShapedCache;
 
 /// 量宽缓存的上限，满了整个清掉（设置页一屏的文字在几百条以内）。
 const MEASURED_LIMIT: usize = 4096;
+const SHAPED_LIMIT: usize = 512;
+const MAX_SHAPED_BYTES: usize = 8 * 1024;
 
 /// 截短文字时补在末尾的省略号。
 const ELLIPSIS: &str = "…";
@@ -39,7 +43,9 @@ pub struct TextPainter {
     cache: SwashCache,
 
     /// 复用的单行缓冲。
-    buffer: Buffer,
+    buffer: Arc<Buffer>,
+    shaped: ShapedCache,
+    pub(crate) shadows: crate::scene::shadow_cache::ShadowCache,
 
     /// 每张字体的字距表（没有的记 `None`），按字形所用字体各查各的，与 CoreText 一致。
     tracking: HashMap<ID, Option<Trak>>,
@@ -61,6 +67,10 @@ pub struct TextPainter {
 
     /// 给字族补的缺档字重，加载了新字体就重补。
     weight_aliases: WeightAliases,
+
+    /// 测试里数从零整形的次数；命中复用来源的不算。
+    #[cfg(test)]
+    shaped_from_scratch: usize,
 }
 
 impl TextPainter {
@@ -72,7 +82,9 @@ impl TextPainter {
         Self {
             font_system,
             cache: SwashCache::new(),
-            buffer,
+            buffer: Arc::new(buffer),
+            shaped: ShapedCache::new(SHAPED_LIMIT),
+            shadows: Default::default(),
             tracking: HashMap::new(),
             gamma_tables: HashMap::new(),
             families: None,
@@ -80,6 +92,8 @@ impl TextPainter {
             loaded: HashSet::new(),
             measured: HashMap::new(),
             weight_aliases,
+            #[cfg(test)]
+            shaped_from_scratch: 0,
         }
     }
 
@@ -111,6 +125,7 @@ impl TextPainter {
             self.weight_aliases.refresh(self.font_system.db_mut());
             self.families = None;
             self.measured.clear();
+            self.shaped.clear();
         }
     }
 
@@ -141,6 +156,7 @@ impl TextPainter {
             .collect();
         self.families = Some(Arc::clone(families));
         self.measured.clear();
+        self.shaped.clear();
     }
 
     /// 光学字号（点）：SF 这类带 `opsz` 轴的字体在小字号用文本视觉尺寸，CoreText 对系统字体自动做，这里要显式给。
@@ -148,6 +164,7 @@ impl TextPainter {
     pub fn set_optical_size(&mut self, points: Option<f32>) {
         self.font_system.set_optical_size(points);
         self.measured.clear();
+        self.shaped.clear();
     }
 
     /// 一段文字的宽高（像素），一行到底。高度就是行高。
@@ -162,11 +179,24 @@ impl TextPainter {
         style: &TextStyle,
         width: Option<f32>,
     ) -> TextSize {
-        let key = MeasureKey::new(text, style, width);
+        self.measure_colored(text, style, width, &[])
+    }
+
+    pub(crate) fn measure_colored(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        width: Option<f32>,
+        spans: &[(Range<usize>, crate::color::Color)],
+    ) -> TextSize {
+        if !cacheable(text, spans) {
+            return self.measure_uncached(text, style, width, spans);
+        }
+        let key = MeasureKey::new(text, style, width, spans);
         if let Some(size) = self.measured.get(&key) {
             return *size;
         }
-        let size = self.measure_uncached(text, style, width);
+        let size = self.measure_uncached(text, style, width, spans);
         if self.measured.len() >= MEASURED_LIMIT {
             self.measured.clear();
         }
@@ -174,8 +204,14 @@ impl TextPainter {
         size
     }
 
-    fn measure_uncached(&mut self, text: &str, style: &TextStyle, wrap: Option<f32>) -> TextSize {
-        self.shape(text, style, wrap);
+    fn measure_uncached(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        wrap: Option<f32>,
+        spans: &[(Range<usize>, crate::color::Color)],
+    ) -> TextSize {
+        self.shape_colored(text, style, wrap, spans);
         let mut width = 0.0_f32;
         let mut baseline = None;
         let mut lines = 0_u16;
@@ -280,14 +316,13 @@ impl TextPainter {
                 match image.content {
                     SwashContent::Mask => {
                         let table = gamma_table(&mut self.gamma_tables, style.gamma);
-                        let data: Vec<u8> = image.data.iter().map(|&c| table[c as usize]).collect();
                         let color = glyph
                             .color_opt
                             .filter(|_| !spans.is_empty())
                             .map_or(style.color, |c| {
                                 crate::color::Color::rgba(c.r(), c.g(), c.b(), c.a())
                             });
-                        canvas.blend_mask(gx, gy, w, h, &data, color);
+                        canvas.blend_glyph((gx, gy, w, h), &image.data, color, table);
                     }
                     SwashContent::Color => canvas.blend_rgba(gx, gy, w, h, &image.data),
                     // 没有申请亚像素格式，不会出现
@@ -395,6 +430,55 @@ impl TextPainter {
         width: Option<f32>,
         spans: &[(Range<usize>, crate::color::Color)],
     ) {
+        let key = cacheable(text, spans).then(|| MeasureKey::new(text, style, width, spans));
+        if let Some(cached) = key
+            .as_ref()
+            .and_then(|key| self.shaped.get(&(key.clone(), false)))
+        {
+            self.buffer = cached;
+            return;
+        }
+        let metrics = Metrics::new(style.size, style.line_height);
+        // 不折行（MaxContent）整形出来的缓冲也能给固定宽度复用：先按内容排好，再按宽度重排。
+        let source_key = key.as_ref().map(|key| (key.without_width(), true));
+        let source = if width.is_some() {
+            source_key.as_ref().and_then(|key| self.shaped.get(key))
+        } else {
+            None
+        };
+        if let Some(source) = source {
+            self.buffer = Arc::new((*source).clone());
+            let buffer = Arc::make_mut(&mut self.buffer);
+            buffer.set_size(width, None);
+            buffer.shape_until_scroll(&mut self.font_system, false);
+        } else {
+            self.shape_new(text, style, width, spans, metrics);
+        }
+        if let Some(key) = key {
+            if let Some(source_key) = source_key {
+                let buffer = Arc::clone(&self.buffer);
+                self.shaped.entry_or_insert(source_key, buffer);
+            }
+            self.shaped.insert((key, false), Arc::clone(&self.buffer));
+        }
+    }
+
+    fn shape_new(
+        &mut self,
+        text: &str,
+        style: &TextStyle,
+        width: Option<f32>,
+        spans: &[(Range<usize>, crate::color::Color)],
+        metrics: Metrics,
+    ) {
+        #[cfg(test)]
+        {
+            self.shaped_from_scratch += 1;
+        }
+        if Arc::get_mut(&mut self.buffer).is_none() {
+            self.buffer = Arc::new(Buffer::new(&mut self.font_system, metrics));
+        }
+        let buffer = Arc::make_mut(&mut self.buffer);
         let family = match self.resolved.get(usize::from(style.family.0)) {
             Some(Some(name)) => Family::Name(name),
             _ => UI_FAMILY,
@@ -408,13 +492,12 @@ impl TextPainter {
                 Style::Normal
             })
             .color(style.color.to_cosmic());
-        self.buffer
-            .set_metrics(Metrics::new(style.size, style.line_height));
-        self.buffer.set_size(width, None);
+        buffer.set_metrics(metrics);
+        buffer.set_size(width, None);
         if spans.is_empty() {
-            self.buffer.set_text(text, &attrs, Shaping::Advanced, None);
+            buffer.set_text(text, &attrs, Shaping::Advanced, None);
         } else {
-            self.buffer.set_rich_text(
+            buffer.set_rich_text(
                 spans.iter().map(|(range, color)| {
                     (&text[range.clone()], attrs.clone().color(color.to_cosmic()))
                 }),
@@ -423,8 +506,12 @@ impl TextPainter {
                 None,
             );
         }
-        self.buffer.shape_until_scroll(&mut self.font_system, false);
+        buffer.shape_until_scroll(&mut self.font_system, false);
     }
+}
+
+fn cacheable(text: &str, spans: &[(Range<usize>, crate::color::Color)]) -> bool {
+    text.len() <= MAX_SHAPED_BYTES && spans.len() <= 256
 }
 
 /// 文件能解析、有 swash 能画的轮廓（见 [`drawable`]）就加载进字体库；返回是否加载了。
@@ -476,3 +563,6 @@ fn gamma_table(cache: &mut HashMap<u32, Box<[u8; 256]>>, gamma: f32) -> &[u8; 25
         Box::new(table)
     })
 }
+
+#[cfg(test)]
+mod tests;

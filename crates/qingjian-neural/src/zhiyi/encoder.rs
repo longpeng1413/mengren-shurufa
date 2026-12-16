@@ -40,7 +40,7 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
-    pub fn load(w: &Weights, sliding: &[bool], device: &Device) -> Result<Self> {
+    pub fn load(w: &Weights<'_>, sliding: &[bool], device: &Device) -> Result<Self> {
         let mut layers = Vec::with_capacity(sliding.len());
         for (i, &sliding) in sliding.iter().enumerate() {
             let p = format!("encoder.layers.{i}");

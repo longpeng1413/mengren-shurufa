@@ -128,7 +128,7 @@ fn apply_rows(args: &Args, rows: &[(&String, &Mined)]) -> Result<(), CliError> {
         for (text, syllables) in &full {
             learner.learn_word(text, syllables);
         }
-        learner.flush();
+        learner.flush_blocking();
         println!("# 并入用户词 {} 条", full.len());
     } else {
         println!(

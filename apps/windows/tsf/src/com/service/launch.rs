@@ -108,7 +108,7 @@ pub(super) fn launch_server() -> LaunchOutcome {
         log("已请求启动 qingjian-server");
         LaunchOutcome::Requested
     } else {
-        log(&format!(
+        log(format_args!(
             "启动 qingjian-server 失败，返回值 {}",
             code.0 as isize
         ));

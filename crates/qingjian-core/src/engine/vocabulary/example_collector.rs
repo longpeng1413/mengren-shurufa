@@ -72,7 +72,12 @@ impl ExampleCollector {
     }
 
     pub fn clear(&mut self) {
-        self.sentence.clear();
+        use zeroize::Zeroize;
+        self.sentence.zeroize();
+        for (_, word, source) in &mut self.waiting {
+            word.zeroize();
+            source.zeroize();
+        }
         self.waiting.clear();
         self.pieces = 0;
     }

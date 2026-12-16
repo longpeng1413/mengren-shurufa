@@ -8,12 +8,11 @@ use std::collections::BTreeMap;
 
 use decay::{DEFAULT_HALF_LIFE_DAYS, Decay};
 use foldhash::HashMap;
-use std::io::Write;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use qingjian_core::sentence::{Context, UserNgram};
-use qingjian_core::storage::{read_text_lossy, write_atomic};
-use qingjian_core::{Candidate, Forgotten, Learner};
+use qingjian_core::sentence::UserNgram;
+use qingjian_core::storage::{read_text_lossy, write_atomic_str};
 use qingjian_dictionary::{Dictionary, WordList};
 
 use crate::error::LearningError;
@@ -101,8 +100,11 @@ pub struct FrequencyLearner {
     /// 个人英文词：小写编码 → (第一次敲的写法, 带衰减的次数)。回车原样上屏的英文词、选过的英文候选。
     english: BTreeMap<String, (String, Decay)>,
 
-    /// 个人英文词组成的词表，随 `english` 重建。
+    /// 个人英文词组成的词表，随 `english` 增量维护或按天同步。
     english_list: Option<WordList>,
+
+    /// `english_list` 上次计算有效衰减词频时的 unix 天数。
+    english_list_day: u64,
 
     /// 个人英文词自上次保存后是否有变化。
     english_dirty: bool,
@@ -118,14 +120,18 @@ pub struct FrequencyLearner {
 
     /// 降权表自上次保存后是否有变化。
     demoted_dirty: bool,
+
+    /// 本实例是否已向后台持久化队列投递过任务，`Drop` 时确保落盘。
+    pending_async: bool,
 }
 
 impl Default for FrequencyLearner {
     fn default() -> Self {
+        let now = decay::today();
         Self {
             counts: HashMap::default(),
             half_life_days: DEFAULT_HALF_LIFE_DAYS,
-            today: Cell::new(decay::today()),
+            today: Cell::new(now),
             dirty: false,
             path: None,
             words: BTreeMap::default(),
@@ -137,11 +143,13 @@ impl Default for FrequencyLearner {
             choices_dirty: false,
             english: BTreeMap::default(),
             english_list: None,
+            english_list_day: now,
             english_dirty: false,
             typos: HashMap::default(),
             typos_dirty: false,
             demoted: HashMap::default(),
             demoted_dirty: false,
+            pending_async: false,
         }
     }
 }
@@ -198,8 +206,12 @@ impl FrequencyLearner {
 
     /// 衰减半衰期（天）；0 为不衰减。回放调参用（`--tune decay-days=`）。
     pub fn set_half_life_days(&mut self, days: f64) {
+        let changed = (self.half_life_days - days).abs() > f64::EPSILON;
         self.half_life_days = days;
         self.tick();
+        if changed && !self.english.is_empty() {
+            self.rebuild_english();
+        }
     }
 
     /// 从文件加载，之后 [`Learner::flush`] 会写回同一个文件。
@@ -209,6 +221,7 @@ impl FrequencyLearner {
     /// 编码坏掉的字节按替换字符读进来交给按行解析处理。只有真正的 io 错误（权限、坏盘）才返回 `Err`，
     /// 这时壳该退回只在内存里学习，别拿空表覆盖用户的文件。
     pub fn from_path(path: impl Into<PathBuf>) -> Result<Self, LearningError> {
+        crate::persist::flush_blocking();
         let path = path.into();
         let mut learner = Self::default();
         let mtime = decay::mtime_day(&path);
@@ -243,6 +256,9 @@ impl FrequencyLearner {
         }
         if let Some(source) = read_text_lossy(Self::english_days_path(&path).as_path())? {
             learner.load_english_days(&source);
+            if !learner.english.is_empty() {
+                learner.rebuild_english();
+            }
         }
         let typos_path = Self::typos_path(&path);
         let typos_mtime = decay::mtime_day(&typos_path);
@@ -295,7 +311,7 @@ impl FrequencyLearner {
         self.counts.is_empty()
     }
 
-    pub fn save_to(&mut self, path: impl AsRef<Path>) -> Result<(), LearningError> {
+    pub(super) fn render_counts(&mut self) -> (String, String) {
         let now = self.today.get();
         let half_life = self.half_life_days;
         // 衰减只影响排序权重，记录不清；真要清等冷了一年（`COLD_DAYS`），文件与内存一起
@@ -307,26 +323,23 @@ impl FrequencyLearner {
                 .cmp(&a.1.effective(now, half_life))
                 .then_with(|| a.0.cmp(b.0))
         });
-        write_atomic(path.as_ref(), |file| {
-            writeln!(file, "# 青简用户词频：词\\t选择次数")?;
-            for (text, entry) in rows {
-                writeln!(file, "{text}\t{}", entry.count)?;
-            }
-            Ok(())
-        })?;
+        let mut main = String::from("# 青简用户词频：词\\t选择次数\n");
+        for (text, entry) in rows {
+            let _ = writeln!(main, "{text}\t{}", entry.count);
+        }
+        let mut days = String::from("# 青简用户词频最近使用日：词\\t天数（unix 天）\n");
+        for (text, entry) in &self.counts {
+            let _ = writeln!(days, "{text}\t{}", entry.last_used);
+        }
+        (main, days)
+    }
+
+    pub fn save_to(&mut self, path: impl AsRef<Path>) -> Result<(), LearningError> {
+        crate::persist::flush_blocking();
+        let (main, days) = self.render_counts();
+        write_atomic_str(path.as_ref(), &main)?;
         let days_path = Self::days_path(path.as_ref());
-        let days: Vec<(&String, u64)> = self
-            .counts
-            .iter()
-            .map(|(text, e)| (text, e.last_used))
-            .collect();
-        write_atomic(&days_path, |file| {
-            writeln!(file, "# 青简用户词频最近使用日：词\\t天数（unix 天）")?;
-            for (text, day) in days {
-                writeln!(file, "{text}\t{day}")?;
-            }
-            Ok(())
-        })?;
+        write_atomic_str(&days_path, &days)?;
         self.dirty = false;
         Ok(())
     }
@@ -340,6 +353,25 @@ impl FrequencyLearner {
             || self.choices_dirty
             || self.typos_dirty
             || self.demoted_dirty
+    }
+
+    /// 将当前所有脏表入队并阻塞等待后台持久化完成，确保磁盘文件 100% 就绪。
+    pub fn flush_blocking(&mut self) {
+        if self.has_unsaved() {
+            qingjian_core::Learner::flush(self);
+        }
+        if self.pending_async {
+            crate::persist::flush_blocking();
+            self.pending_async = false;
+        }
+    }
+}
+
+impl Drop for FrequencyLearner {
+    fn drop(&mut self) {
+        if self.path.is_some() && (self.has_unsaved() || self.pending_async) {
+            self.flush_blocking();
+        }
     }
 }
 

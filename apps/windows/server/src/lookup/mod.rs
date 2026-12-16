@@ -26,6 +26,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// 划词翻译开着没有。
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
+static PRIVATE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_private(private: bool) {
+    if PRIVATE.swap(private, Ordering::AcqRel) != private && private {
+        hide();
+        watch::close_ctrl_card();
+    }
+}
+
+pub(crate) fn is_private() -> bool {
+    PRIVATE.load(Ordering::Acquire)
+}
+
 /// 图标正显示着。
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 

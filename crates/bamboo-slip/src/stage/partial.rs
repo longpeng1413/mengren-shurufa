@@ -23,7 +23,7 @@ pub(super) struct Partial {
     marks: Vec<SplitMark>,
 
     /// 上一帧的整张位图。
-    frame: Pixmap,
+    frame: Canvas,
 
     /// 各动画节点上一帧占的整像素矩形（`left, top, right, bottom`）。
     bounds: Vec<Option<(i32, i32, i32, i32)>>,
@@ -86,7 +86,6 @@ impl Stage {
             damage.extend(union);
             partial.bounds[index] = now_bounds;
         }
-        let mut frame = Canvas::from_pixmap(partial.frame.clone());
         for (left, top, right, bottom) in damage {
             let (left, top) = (left.max(0), top.max(0));
             let (right, bottom) = (right.min(size.0 as i32), bottom.min(size.1 as i32));
@@ -111,10 +110,9 @@ impl Stage {
                     )?;
                 }
             }
-            frame.replace(left, top, &patch.into_pixmap());
+            partial.frame.replace(left, top, patch.pixmap());
         }
-        let pixmap = frame.into_pixmap();
-        partial.frame = pixmap.clone();
+        let pixmap = partial.frame.pixmap().clone();
         let (x, y) = retained.origin;
         Ok(Some(Painted {
             pixmap,
@@ -162,8 +160,12 @@ impl Stage {
             bounds: vec![whole; marks.len()],
             segments,
             marks,
-            frame: Canvas::new(size.0, size.1)?.into_pixmap(),
+            frame: Canvas::new(size.0, size.1)?,
         };
         Ok(partial)
     }
 }
+
+#[cfg(test)]
+#[path = "partial_tests.rs"]
+mod tests;

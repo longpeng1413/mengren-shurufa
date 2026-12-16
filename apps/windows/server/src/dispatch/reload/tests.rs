@@ -7,7 +7,7 @@ use qingjian_core::Engine;
 use qingjian_dictionary::{Dictionary, import};
 use qingjian_platform::{Config, NumpadDigit};
 
-use super::CONFIG_POLL_INTERVAL;
+use super::{CONFIG_POLL_INTERVAL, mtime};
 use crate::dispatch::{DataDirs, Router, RouterConfig};
 
 fn poll(router: &mut Router) {
@@ -178,6 +178,46 @@ fn dictionary_changes_do_not_retry_broken_config() {
     modified_at(&config_path, 300);
     poll(&mut router);
     assert_eq!(router.config.page_size, 9);
+    drop(router);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn phrase_v2_file_updates_the_watched_snapshot() {
+    let dir = std::env::temp_dir().join(format!("qingjian-reload-v2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    std::fs::write(&config_path, "").unwrap();
+    let config = Config::load(&config_path).unwrap();
+    let mut router = Router::new(
+        Engine::new(Dictionary::default()),
+        RouterConfig::from(&config),
+    );
+    router.watch_config(
+        &config,
+        config_path,
+        dir.clone(),
+        DataDirs {
+            user_root: Some(dir.clone()),
+            ..DataDirs::default()
+        },
+    );
+    let path = dir.join("phrase-sync-v2.json");
+    assert_eq!(router.reload.as_ref().unwrap().phrase_mtimes[2], None);
+
+    std::fs::write(&path, "[]").unwrap();
+    modified_at(&path, 100);
+    poll(&mut router);
+    let first = router.reload.as_ref().unwrap().phrase_mtimes[2];
+    assert_eq!(first, mtime(&path));
+
+    std::fs::write(&path, "[]").unwrap();
+    modified_at(&path, 200);
+    poll(&mut router);
+    let second = router.reload.as_ref().unwrap().phrase_mtimes[2];
+    assert_eq!(second, mtime(&path));
+    assert_ne!(first, second);
     drop(router);
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -39,7 +39,11 @@ impl CandleForward {
             .iter()
             .map(|kind| kind == "sliding_attention")
             .collect();
-        let weights = Weights::load(&dir.join("model.safetensors"), &device)?;
+        let path = dir.join("model.safetensors");
+        // SAFETY: 权重只整体替换；张量加载完成前保持映射存活。
+        let bytes = unsafe { qingjian_format::map_read_only(&path) }
+            .map_err(|source| NeuralError::Io { path, source })?;
+        let weights = Weights::load(&bytes, &device)?;
         Ok(Self {
             encoder: Encoder::load(&weights, &sliding, &device)?,
             head: ChoiceHead::load(&weights)?,

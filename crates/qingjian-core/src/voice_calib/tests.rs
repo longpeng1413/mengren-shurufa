@@ -720,3 +720,67 @@ fn no_backspace_does_not_mislearn_pure_han_and_trims_rule_punct() {
     let hotwords = lex2.prompt_hotwords(10);
     assert_eq!(hotwords, vec!["UU远程".to_owned(), "币安".to_owned()]);
 }
+
+#[test]
+fn voice_hotwords_merges_four_local_sources_with_priority_and_limit() {
+    struct UserWordLearner {
+        words: Dictionary,
+    }
+
+    impl crate::Learner for UserWordLearner {
+        fn record(&mut self, _candidate: &crate::Candidate) {}
+        fn weight(&self, text: &str) -> u32 {
+            match text {
+                "高频词" => 15,
+                "低频词" => 2,
+                _ => 0,
+            }
+        }
+        fn user_words(&self) -> Option<&Dictionary> {
+            Some(&self.words)
+        }
+    }
+
+    let user_words =
+        Dictionary::parse("低频词\tdi pin ci\t50\n高频词\tgao pin ci\t10\n币安\tbi an\t99\n")
+            .unwrap();
+    let mut learner = MemoryVoiceLearner::default();
+    learner.record_correction("猛仁", "猛人交易");
+    learner.record_correction("猛仁", "猛人交易");
+
+    let mut engine = Engine::new(test_dict())
+        .with_learner(Box::new(UserWordLearner { words: user_words }))
+        .with_voice_learner(Box::new(learner));
+    engine.set_voice_lexicon(VoiceLexicon::parse("显式词 => GitHub\n币安\n"));
+    engine
+        .set_custom_phrases(vec![
+            CustomPhrase::new("", "github\n短语热词\n"),
+            CustomPhrase::new("mr", "编码短语"),
+            CustomPhrase {
+                enabled: false,
+                ..CustomPhrase::new("", "禁用短语")
+            },
+        ])
+        .unwrap();
+
+    // 顺序必须为：1. voice_lexicon -> 2. voice_learner -> 3. custom_phrases (已去重 github) -> 4. user_words (高频优先)
+    assert_eq!(
+        engine.voice_hotwords(6),
+        vec![
+            "GitHub".to_owned(),
+            "币安".to_owned(),
+            "猛人交易".to_owned(),
+            "短语热词".to_owned(),
+            "编码短语".to_owned(),
+            "高频词".to_owned(),
+        ]
+    );
+    // 截断生效且不含被低频或禁用挤占的词
+    assert_eq!(
+        engine.voice_hotwords_csv(3).as_deref(),
+        Some("GitHub,币安,猛人交易")
+    );
+    // 私密模式绝不泄露任何热词
+    engine.set_private(true);
+    assert!(engine.voice_hotwords(32).is_empty());
+}

@@ -14,7 +14,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{Interface, Result};
 
-use qingjian_platform::protocol::{Frame, PreeditKind};
+use qingjian_ipc::protocol::{Frame, PreeditKind};
 
 pub(crate) use self::shared::Shared;
 use self::sink::CompositionSink;
@@ -41,8 +41,17 @@ pub(crate) fn apply(
     commit: Option<&str>,
     preedit: &str,
 ) -> Result<()> {
-    if let Some(text) = commit {
-        commit_text(shared, context, ec, text)?;
+    use crate::com::context::{empty_context, keyboard_disabled_only};
+    let empty = empty_context(context);
+    if empty || keyboard_disabled_only(context) {
+        if empty {
+            shared.clear_privacy();
+            report_privacy(engine, false);
+        } else {
+            shared.note_privacy(context, true);
+        }
+        shared.end_restricted_composition();
+        return end_composition(shared, ec);
     }
     // 一段组句里只问一次输入框状态。行内模式看组句刚起；`preedit = window` 模式应用里根本没有组句，
     // 得另用一个标记，否则每敲一键都要重读一遍光标前文、重报一次私密状态。
@@ -51,29 +60,41 @@ pub(crate) fn apply(
         shared.set_context_reported(true);
     }
     let input = report_input.then(|| input_context(context, ec));
+    if let Some(input) = &input {
+        let entering_private = input.private && shared.privacy(context) != Some(true);
+        shared.note_privacy(context, input.private);
+        if entering_private {
+            shared.end_restricted_composition();
+            return end_composition(shared, ec);
+        }
+    }
+    if let Some(text) = commit {
+        commit_text(shared, context, ec, text)?;
+    }
     if preedit.is_empty() {
         end_composition(shared, ec)?;
     } else {
         update_preedit(shared, context, ec, preedit)?;
     }
     shared.set_preedit(preedit);
-    if let Some(InputContext { private, before }) = input {
-        report_privacy(engine, private);
-        if let Some(before) = before {
-            report_surrounding(engine, before);
-        }
+    if let Some(InputContext {
+        before: Some(before),
+        ..
+    }) = input
+    {
+        report_surrounding(engine, before);
     }
     report_caret(shared, engine, context, ec);
     Ok(())
 }
 
 /// 告诉 Server 输入框私密与否（客户端只在变了时真发）；引擎正被别处借着（罕见）就算了，下段组句再报。
-fn report_privacy(engine: &SharedClient, private: bool) {
+pub(crate) fn report_privacy(engine: &SharedClient, private: bool) {
     if let Ok(mut guard) = engine.try_borrow_mut()
         && let Some(client) = guard.as_mut()
         && let Err(error) = client.set_private(private)
     {
-        super::log::log(&format!("报私密状态失败: {error}"));
+        super::log::warn(format_args!("Could not report input privacy: {error}"));
     }
 }
 
@@ -84,8 +105,8 @@ fn report_surrounding(engine: &SharedClient, before: String) {
         && let Some(client) = guard.as_mut()
     {
         match client.surrounding(before) {
-            Ok(()) => super::log::log(&format!("送光标前文 {chars} 字")),
-            Err(error) => super::log::log(&format!("送光标前文失败: {error}")),
+            Ok(()) => super::log::log(format_args!("送光标前文 {chars} 字")),
+            Err(error) => super::log::log(format_args!("送光标前文失败: {error}")),
         }
     }
 }
@@ -128,7 +149,7 @@ fn report_caret(shared: &Shared, engine: &SharedClient, context: &ITfContext, ec
         && let Some(client) = guard.as_mut()
         && let Err(error) = client.position_candidates(rect)
     {
-        super::log::log(&format!("上报候选窗口位置失败: {error}"));
+        super::log::log(format_args!("上报候选窗口位置失败: {error}"));
     }
 }
 
@@ -148,7 +169,7 @@ fn commit_text(shared: &Shared, context: &ITfContext, ec: u32, text: &str) -> Re
             if let Some(range) = shared.take_review_range() {
                 match unsafe { range.SetText(ec, 0, &utf16) } {
                     Ok(()) => return move_selection_to_end(context, ec, &range),
-                    Err(error) => super::log::log(&format!(
+                    Err(error) => super::log::log(format_args!(
                         "翻译评审：替换记下的选区失败，改在当前选区插入: {error}"
                     )),
                 }

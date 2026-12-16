@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::thread;
 
 use qingjian_core::Language;
-use qingjian_platform::protocol::{KeyEvent, KeyModifiers, KeyOutcome, SessionId};
+use qingjian_ipc::protocol::{KeyEvent, KeyModifiers, KeyOutcome, SessionId};
 use qingjian_tsf::client::{EngineClient, KeyReply, KeyResponse};
 use qingjian_windows_server::{AssemblySpec, Router, RouterConfig, assembly, ipc};
 

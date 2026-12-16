@@ -35,8 +35,8 @@ data class GameKeyboard(
         const val KEY_SIZE = "game_size"
         const val KEY_GLOSSES = "game_glosses"
         const val KEY_APPS = "game_apps"
-        private const val KEY_SEEN = "game_seen"
-        private const val KEY_POSITION_PREFIX = "game_position:"
+        internal const val KEY_SEEN = "game_seen"
+        internal const val KEY_POSITION_PREFIX = "game_position:"
 
         const val TRANSPARENCY_MAX = 70
         private const val DEFAULT_TRANSPARENCY = 40
@@ -95,7 +95,7 @@ data class GameKeyboard(
         }
 
         fun savePosition(context: Context, packageName: String, x: Float, y: Float) {
-            Settings.preferences(context).edit().putString(KEY_POSITION_PREFIX + packageName, "$x,$y").commit()
+            Settings.preferences(context).edit().putString(KEY_POSITION_PREFIX + packageName, "$x,$y").apply()
         }
     }
 }

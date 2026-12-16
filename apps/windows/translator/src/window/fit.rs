@@ -126,17 +126,21 @@ pub(super) fn measure(hwnd: HWND, font: HFONT, text: &str, width: i32) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let mut wide: Vec<u16> = text.replace('\n', "\r\n").encode_utf16().collect();
+    let mut wide = draw_text_buffer(text);
+    let len = wide.len() - 1;
     let mut rect = RECT {
         right: width.max(1),
         ..Default::default()
     };
     unsafe {
         let dc = GetDC(Some(hwnd));
+        if dc.is_invalid() {
+            return 0;
+        }
         let old = SelectObject(dc, font.into());
         DrawTextW(
             dc,
-            &mut wide,
+            &mut wide[..len],
             &mut rect,
             DT_CALCRECT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX | DT_EXPANDTABS,
         );
@@ -144,4 +148,44 @@ pub(super) fn measure(hwnd: HWND, font: HFONT, text: &str, width: i32) -> i32 {
         ReleaseDC(Some(hwnd), dc);
     }
     rect.bottom - rect.top
+}
+
+/// DrawTextW 的换行按 Windows 文本框处理，尾部保留显式 NUL。
+pub(super) fn draw_text_buffer(text: &str) -> Vec<u16> {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draw_text_buffer, measure};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::HFONT;
+
+    #[test]
+    fn measurement_normalizes_line_endings_and_skips_empty_text() {
+        let text = draw_text_buffer("a\r\nb\nc\rd");
+        assert_eq!(*text.last().expect("NUL sentinel"), 0);
+        assert_eq!(
+            String::from_utf16_lossy(&text[..text.len() - 1]),
+            "a\r\nb\r\nc\r\nd"
+        );
+        assert_eq!(draw_text_buffer(""), [0]);
+        assert_eq!(measure(HWND::default(), HFONT::default(), "", 1), 0);
+    }
+    #[test]
+    fn measures_crlf_and_lf_equally_using_win32() {
+        use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject};
+        use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+        let window = unsafe { GetDesktopWindow() };
+        let font = HFONT(unsafe { GetStockObject(DEFAULT_GUI_FONT) }.0);
+        let one = measure(window, font, "test", 200);
+        let two = measure(window, font, "test\r\nline", 200);
+        assert!(one > 0 && two > one);
+        assert_eq!(two, measure(window, font, "test\nline", 200));
+    }
 }

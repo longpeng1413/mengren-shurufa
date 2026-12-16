@@ -15,6 +15,8 @@ const TAG_LENGTH: usize = 16;
 
 const MAX_CHUNK: usize = MAX_NOISE_MESSAGE - TAG_LENGTH;
 
+const MAX_PREALLOC: usize = 256 * 1024;
+
 /// 图片原始字节外留出记录头空间，接收仍按分块增长，不按远端长度预分配。
 pub(crate) const MAX_MESSAGE: usize = crate::relay::MAX_CONTENT_BYTES + 1024 * 1024;
 
@@ -33,8 +35,8 @@ impl<S: Read + Write> SecureChannel<S> {
         psk: Option<&[u8; 32]>,
         initiator: bool,
     ) -> Result<Self, SyncError> {
-        let mut builder =
-            snow::Builder::new(noise_params(psk.is_some())).local_private_key(&identity.private)?;
+        let mut builder = snow::Builder::new(noise_params(psk.is_some())?)
+            .local_private_key(&identity.private)?;
         if let Some(psk) = psk {
             builder = builder.psk(3, psk)?;
         }
@@ -72,21 +74,43 @@ impl<S: Read + Write> SecureChannel<S> {
     }
 
     pub fn send(&mut self, message: &[u8]) -> Result<(), SyncError> {
-        if message.len() > MAX_MESSAGE {
+        self.send_parts(&[message])
+    }
+
+    /// 把几段数据当作一条消息发送，不为拼接整条消息另分配缓冲。
+    pub fn send_parts(&mut self, parts: &[&[u8]]) -> Result<(), SyncError> {
+        let total = parts
+            .iter()
+            .try_fold(0_usize, |total, part| total.checked_add(part.len()))
+            .ok_or_else(|| SyncError::Protocol("message too large".to_owned()))?;
+        if total > MAX_MESSAGE {
             return Err(SyncError::Protocol("message too large".to_owned()));
         }
-        let length = u32::try_from(message.len())
+        let length = u32::try_from(total)
             .map_err(|_| SyncError::Protocol("message too large".to_owned()))?;
         let mut buffer = vec![0_u8; MAX_NOISE_MESSAGE];
         // 将多块密文帧合并成整块写出，减少小消息多系统调用和多余 flush 带来的 RTT 延迟
-        let mut batch = Vec::with_capacity((message.len() + 64).min(256 * 1024));
+        let mut batch = Vec::with_capacity((total + 64).min(256 * 1024));
         self.append_chunk(&length.to_be_bytes(), &mut buffer, &mut batch)?;
-        for chunk in message.chunks(MAX_CHUNK) {
-            self.append_chunk(chunk, &mut buffer, &mut batch)?;
-            if batch.len() >= 256 * 1024 {
-                self.stream.write_all(&batch)?;
-                batch.clear();
+        let mut chunk = Vec::with_capacity(MAX_CHUNK);
+        for part in parts {
+            let mut offset = 0;
+            while offset < part.len() {
+                let take = (MAX_CHUNK - chunk.len()).min(part.len() - offset);
+                chunk.extend_from_slice(&part[offset..offset + take]);
+                offset += take;
+                if chunk.len() == MAX_CHUNK {
+                    self.append_chunk(&chunk, &mut buffer, &mut batch)?;
+                    if batch.len() >= 256 * 1024 {
+                        self.stream.write_all(&batch)?;
+                        batch.clear();
+                    }
+                    chunk.clear();
+                }
             }
+        }
+        if !chunk.is_empty() {
+            self.append_chunk(&chunk, &mut buffer, &mut batch)?;
         }
         if !batch.is_empty() {
             self.stream.write_all(&batch)?;
@@ -129,6 +153,20 @@ impl<S: Read + Write> SecureChannel<S> {
         limit: usize,
         progress: &mut dyn FnMut(u64, u64),
     ) -> Result<Vec<u8>, SyncError> {
+        let total = self.receive_start(limit)?;
+        let mut message = zeroize::Zeroizing::new(Vec::with_capacity(total.min(MAX_PREALLOC)));
+        self.receive_body(total, progress, &mut |chunk| {
+            message.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        if message.as_slice() == super::NOT_PAIRED {
+            let _ = self.send(super::NOT_PAIRED_ACK);
+        }
+        Ok(std::mem::take(&mut *message))
+    }
+
+    /// 读外层长度头并校验上限；内容由 [`Self::receive_body`] 分块交回。
+    pub(crate) fn receive_start(&mut self, limit: usize) -> Result<usize, SyncError> {
         let mut buffer = zeroize::Zeroizing::new(vec![0_u8; MAX_NOISE_MESSAGE]);
         let header = self.receive_chunk(&mut buffer)?;
         let header: [u8; 4] = buffer[..header]
@@ -138,25 +176,28 @@ impl<S: Read + Write> SecureChannel<S> {
         if total > limit {
             return Err(SyncError::Protocol("message too large".to_owned()));
         }
-        // 不按对方报的长度预留：内容到了才长
-        let capacity = if limit <= crate::private::MAX_SECRET_BYTES + 8 {
-            total
-        } else {
-            0
-        };
-        let mut message = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
-        while message.len() < total {
+        Ok(total)
+    }
+
+    /// 读取 [`Self::receive_start`] 之后的正文分块；整条消息的总长由调用方校验过。
+    pub(crate) fn receive_body(
+        &mut self,
+        total: usize,
+        progress: &mut dyn FnMut(u64, u64),
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), SyncError>,
+    ) -> Result<(), SyncError> {
+        let mut buffer = zeroize::Zeroizing::new(vec![0_u8; MAX_NOISE_MESSAGE]);
+        let mut received = 0_usize;
+        while received < total {
             let length = self.receive_chunk(&mut buffer)?;
-            if length == 0 || message.len() + length > total {
+            if length == 0 || received + length > total {
                 return Err(SyncError::Protocol("bad message chunk".to_owned()));
             }
-            message.extend_from_slice(&buffer[..length]);
-            progress(message.len() as u64, total as u64);
+            received += length;
+            on_chunk(&buffer[..length])?;
+            progress(received as u64, total as u64);
         }
-        if message.as_slice() == super::NOT_PAIRED {
-            let _ = self.send(super::NOT_PAIRED_ACK);
-        }
-        Ok(std::mem::take(&mut *message))
+        Ok(())
     }
 
     fn receive_chunk(&mut self, buffer: &mut [u8]) -> Result<usize, SyncError> {

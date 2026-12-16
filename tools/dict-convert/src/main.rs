@@ -21,6 +21,8 @@
 //!
 //! 输出默认写到仓库根目录 `data/generated/`（gitignore）。
 
+#![forbid(unsafe_code)]
+
 mod args;
 mod bigram;
 mod cedict;

@@ -26,9 +26,31 @@ pub struct ModelConfig {
 impl ModelConfig {
     /// 解析 `config.json` 的正文；`path` 只用来报错。
     pub(crate) fn from_json(text: &str, path: &Path) -> Result<Self, NeuralError> {
-        serde_json::from_str(text).map_err(|source| NeuralError::Json {
+        let config: Self = serde_json::from_str(text).map_err(|source| NeuralError::Json {
             path: path.to_owned(),
             source,
-        })
+        })?;
+        if config.context < 2 || config.n_head == 0 {
+            return Err(NeuralError::Corrupt(
+                "invalid Hanzhang context length or attention head count",
+            ));
+        }
+        Ok(config)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_contexts_shorter_than_two_and_missing_attention_heads() {
+    let json = |context, heads| {
+        format!(r#"{{"vocab_size":8,"n_layer":1,"n_embd":4,"n_head":{heads},"context":{context}}}"#,)
+    };
+    let path = Path::new("config.json");
+    for (context, heads) in [(0, 1), (1, 1), (2, 0)] {
+        assert!(matches!(
+            ModelConfig::from_json(&json(context, heads), path),
+            Err(NeuralError::Corrupt(_))
+        ));
+    }
+    assert!(ModelConfig::from_json(&json(2, 1), path).is_ok());
 }

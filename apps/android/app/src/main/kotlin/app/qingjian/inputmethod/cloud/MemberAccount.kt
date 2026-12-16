@@ -1,6 +1,7 @@
 package app.qingjian.inputmethod.cloud
 
 import android.content.Context
+import app.qingjian.inputmethod.core.AppLog
 import app.qingjian.inputmethod.core.Native
 import org.json.JSONObject
 import java.util.UUID
@@ -18,6 +19,8 @@ object MemberAccount {
     fun load(context: Context): JSONObject? = runCatching {
         val sealed = SecretStore.prefs(context).getString(ACCOUNT, null) ?: return null
         JSONObject(SecretStore.open(sealed) ?: return null)
+    }.onFailure {
+        AppLog.warn("member account load failed: ${it.javaClass.simpleName}")
     }.getOrNull()
 
     @Synchronized fun save(context: Context, account: JSONObject, model: String) {
@@ -51,6 +54,8 @@ object MemberAccount {
                         SecretStore.prefs(app).edit().putString(ACCOUNT, SecretStore.seal(result.toString())).apply()
                     }
                 }
+            }.onFailure {
+                AppLog.warn("member token refresh failed: ${it.javaClass.simpleName}")
             }
         }, 0, 60, TimeUnit.SECONDS)
     }

@@ -6,6 +6,34 @@ useDefault = true
 [[allowlists]]
 description = "Exact dummy key used by the upstream log-redaction regression test"
 condition = "AND"
-paths = ['''(^|/)crates/qingjian-platform/src/logs/secrets/mod\.rs$''']
+paths = ['''(^|/)crates/qingjian-ipc/src/logs/secrets/mod\.rs$''']
 regexTarget = "match"
 regexes = ['''KEY=sk-test-0123456789abcdef''']
+
+[[rules]]
+id = "qingjian-index-signing-key"
+description = "Update index signing key assignment"
+regex = '''(?i)\bQINGJIAN_INDEX_SIGNING_KEY\s*=\s*["']?([a-z0-9+/=_-]{24,})'''
+secretGroup = 1
+
+[[rules]]
+id = "qingjian-provider-secret"
+description = "Youdao and voice credentials"
+regex = '''(?im)(?:\b(?:youdao\.secret|voice\.api_key)[ \t]*=|^[ \t]*\[(?:predict\.youdao|voice)\][^\r\n]*\r?\n(?:[ \t]*(?:[^\[\s\r\n][^\r\n]*)?\r?\n)*?^[ \t]*(?:secret|api_key)[ \t]*=)[ \t]*["']([^"'\r\n]+)["']'''
+secretGroup = 1
+
+[[rules.allowlists]]
+description = "Settings locale message keys"
+paths = ['''(^|/)apps/settings/locales/.*\.toml$''']
+
+[[rules.allowlists]]
+description = "Exact diagnostic and transfer unit-test fixtures"
+condition = "AND"
+paths = ['''(^|/)(apps/settings/src/system/action\.rs|crates/qingjian-platform/src/config/transfer\.rs)$''']
+regexTarget = "secret"
+regexes = ['''^fixture-(voice|youdao)$''']
+
+[[rules]]
+id = "qingjian-private-path"
+description = "Private repository content"
+path = '''(?i)(^|/)mengren/private(/|$)'''

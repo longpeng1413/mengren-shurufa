@@ -29,11 +29,6 @@ impl Router {
                         "DLL 与 Server 的协议版本不同（应用还没重启、用着旧 DLL？），照常服务"
                     );
                 }
-                // 同一会话重开（DLL 断线重连）：从干净状态起。
-                if self.focused == Some(session) {
-                    self.reset_composition();
-                    self.focused = None;
-                }
                 self.sessions.insert(
                     session,
                     SessionInfo {
@@ -44,6 +39,12 @@ impl Router {
                         protocol,
                     },
                 );
+                // 同一会话重开（DLL 断线重连）：从干净状态起。
+                if self.focused == Some(session) {
+                    self.focused = None;
+                    self.apply_privacy(false);
+                    self.reset_composition();
+                }
                 // 按键行为设置回一次，让 DLL 不必自己读配置文件。**只回给会读这条回包的 DLL**：
                 // 更老的 DLL 的 `open` 是只写不读，多回一条会被它当成下一次 `Poll` 的应答而报错，
                 // 那条连接就废了（老 DLL 在没重启的应用里还会活很久）。它们从 `ModeSync` 那一拍
@@ -57,7 +58,11 @@ impl Router {
             ClientMessage::Poll { session } => Some(self.handle_poll(session)),
             ClientMessage::Commit { session } => {
                 let text = self.commit_raw_for(session);
-                tracing::debug!(?session, ?text, "焦点离开，结束组句");
+                tracing::debug!(
+                    ?session,
+                    chars = text.as_ref().map_or(0, |text| text.chars().count()),
+                    "Composition ended on focus loss"
+                );
                 Some(ServerMessage::Committed { session, text })
             }
             ClientMessage::Surrounding { session, text } => {
@@ -111,9 +116,11 @@ impl Router {
                 self.activate_mode(session);
                 self.handle_ime_active();
                 self.note_selection_reader(session, reads_selection, in_place_review);
+                self.sync_lookup_privacy();
                 // 读选区请求与进评审只交给空闲轮询那次同步（它声明能读选区并会处理）：
                 // 失焦时补的同步不处理这两项，交给它就丢了
-                let (window_read, review_read, start_review) = if reads_selection {
+                let private = self.sessions.get(&session).is_some_and(|info| info.private);
+                let (window_read, review_read, start_review) = if reads_selection && !private {
                     let window_read = self.translator_read_request(session);
                     let review_read = if window_read.is_none() {
                         self.in_place_read_request(session)
@@ -125,7 +132,7 @@ impl Router {
                     (None, None, false)
                 };
                 Some(ServerMessage::ModeSync {
-                    commit: if accepts_commit {
+                    commit: if accepts_commit && !private {
                         self.take_async_commit(session)
                     } else {
                         None
@@ -143,6 +150,16 @@ impl Router {
             ClientMessage::ImeSwitched { session } => {
                 tracing::debug!(?session, "切成了别的输入法");
                 self.handle_ime_switched();
+                let reset_privacy = self.focused.is_none() || self.focused == Some(session);
+                if reset_privacy {
+                    self.focused = None;
+                }
+                self.set_privacy(session, false);
+                if reset_privacy {
+                    self.apply_privacy(false);
+                } else {
+                    self.sync_lookup_privacy();
+                }
                 None
             }
             ClientMessage::Indicator { session, command } => {
@@ -164,6 +181,7 @@ impl Router {
                 None
             }
             ClientMessage::CloseSession { session } => {
+                let was_private = self.sessions.get(&session).is_some_and(|info| info.private);
                 self.voice_abort_session(session);
                 self.forget_selection_reader(session);
                 self.sessions.remove(&session);
@@ -171,10 +189,14 @@ impl Router {
                     self.mode_session = None;
                 }
                 if self.focused == Some(session) {
-                    self.reset_composition();
                     self.focused = None;
+                    self.apply_privacy(false);
+                    self.reset_composition();
                 }
-                self.flush_learning();
+                self.sync_lookup_privacy();
+                if !was_private && !self.is_private() {
+                    self.flush_learning();
+                }
                 tracing::debug!(?session, "会话关闭");
                 None
             }
@@ -188,7 +210,8 @@ impl Router {
         if self.translation.is_some() {
             return self.handle_translation_review(session, &event);
         }
-        if self.engine.composition().is_empty()
+        if !self.is_private()
+            && self.engine.composition().is_empty()
             && !self.panel_open()
             && self.matches_translate_panel_combo(&event)
             && self.open_translate_panel()
@@ -200,12 +223,13 @@ impl Router {
                 session,
                 outcome: KeyOutcome::Consumed,
                 commit: None,
-                frame: self.current_frame(),
+                frame: self.dll_frame_from(shown),
                 english: None,
             };
         }
         // 只开有道、不开 AI 云联想时也能翻译选中文字：看翻译通道，不看云联想开关
-        if self.engine.composition().is_empty()
+        if !self.is_private()
+            && self.engine.composition().is_empty()
             && !self.panel_open()
             && self.engine.translation_enabled()
             && self.matches_translate_combo(&event)
@@ -241,14 +265,14 @@ impl Router {
         let commit = commit.filter(|text| !text.is_empty());
         self.poll_prediction();
         self.engine.tick_panel_translation(Instant::now());
-        // 自绘窗吃未降级的帧；发给 DLL 的那份按老协议降级（见 composed 的 current_frame）
+        // 自绘窗吃未降级的帧；直接由同一帧派生给 DLL 的协议帧，消灭双帧重算。
         let shown = self.self_drawn_frame();
         self.reconcile_candidates(&shown);
         ServerMessage::KeyResult {
             session,
             outcome,
             commit,
-            frame: self.current_frame(),
+            frame: self.dll_frame_from(shown),
             english: None,
         }
     }
@@ -267,7 +291,7 @@ impl Router {
             self.engine.tick_panel_translation(Instant::now());
             let shown = self.self_drawn_frame();
             self.reconcile_candidates(&shown);
-            self.current_frame()
+            self.dll_frame_from(shown)
         } else {
             Frame::default()
         };

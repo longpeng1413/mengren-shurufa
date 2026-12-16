@@ -8,6 +8,11 @@
 //! 数值一律小端、原生对齐；本 crate 在大端机器上拒绝编译。字符串分节打开时校验一次 UTF-8。
 //! 数据文件只整体替换（写临时文件再改名），从不就地修改。
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
+
 #[cfg(target_endian = "big")]
 compile_error!("qingjian-format 的 .qj 文件是小端布局零拷贝读取，不支持大端机器");
 
@@ -18,7 +23,7 @@ mod layout;
 mod view;
 
 pub use error::FormatError;
-pub use file::{Container, Writer};
+pub use file::{Container, Writer, map_read_only};
 pub use layout::{FORMAT_VERSION, Header, Kind, MAGIC, Metadata, SectionEntry};
 pub use view::{Table, Text};
 

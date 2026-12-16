@@ -10,8 +10,9 @@ pub use sync::{ImageDecoder, StoreReplica};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::capture::{Capture, ClipFormat, FORMAT_PNG, MAX_TEXT_CHARS, text_kind};
 use crate::error::ClipboardError;
@@ -23,6 +24,9 @@ const MAX_STORED_BYTES: i64 = 512 * 1024 * 1024;
 
 /// 表结构的版本。版本 2 的库就地迁移，更旧的直接重建。
 const SCHEMA_VERSION: i64 = 3;
+
+/// 面板、同步与查询共用同一个库文件，写冲突时先等一等而不是立刻失败。
+const BUSY_TIMEOUT: Duration = Duration::from_millis(4000);
 
 const SCHEMA: &str = "
 DROP TABLE IF EXISTS items;
@@ -86,9 +90,43 @@ impl ClipStore {
         Self::with_connection(Connection::open(path)?, limit)
     }
 
+    /// 同一连接上用于检测其他连接提交的变更。
+    pub fn data_version(&self) -> Result<i64, ClipboardError> {
+        Ok(self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    /// 后台面板缓存只读取已初始化的数据库，不执行建表、升级或身份写入。
+    pub fn open_read_only(path: &Path) -> Result<Self, ClipboardError> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON")?;
+        let device_id = connection.query_row(
+            "SELECT value FROM meta WHERE key = 'device_id'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Self {
+            connection,
+            device_id,
+            limit: 1,
+            byte_limit: MAX_STORED_BYTES,
+        })
+    }
+
     fn with_connection(connection: Connection, limit: usize) -> Result<Self, ClipboardError> {
-        // 删掉的内容要从文件里抹掉，不只是标记成可复用
-        connection.execute_batch("PRAGMA secure_delete = ON")?;
+        connection.busy_timeout(BUSY_TIMEOUT)?;
+        // WAL 让只读面板与同步写入并行；secure_delete 让删掉的内容从文件里抹掉。
+        let journal_mode: String =
+            connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            connection.query_row("PRAGMA journal_mode = WAL", [], |row| {
+                row.get::<_, String>(0)
+            })?;
+        }
+        connection.execute_batch("PRAGMA synchronous = NORMAL; PRAGMA secure_delete = ON")?;
         let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         if version == 2 {
             sync::migrate_from_v2(&connection)?;
@@ -127,29 +165,54 @@ impl ClipStore {
         if capture.is_empty() || capture.text.chars().count() > MAX_TEXT_CHARS {
             return Ok(());
         }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::insert_capture(
+            &transaction,
+            &self.device_id,
+            self.limit,
+            self.byte_limit,
+            capture,
+            now,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn insert_capture(
+        connection: &Connection,
+        device_id: &str,
+        limit: usize,
+        byte_limit: i64,
+        capture: &Capture,
+        now: i64,
+    ) -> Result<(), ClipboardError> {
+        if capture.is_empty() || capture.text.chars().count() > MAX_TEXT_CHARS {
+            return Ok(());
+        }
         let text = capture.text.as_str();
         let fingerprint = capture.fingerprint();
-        let transaction = self.connection.transaction()?;
-        let moved = transaction.execute(
+        let moved = connection.execute(
             "UPDATE items SET updated_at = ?1 WHERE fingerprint = ?2 AND deleted = 0",
             params![now, fingerprint],
         )?;
         if moved == 0 {
-            let sequence: i64 = transaction.query_row(
+            let sequence: i64 = connection.query_row(
                 "INSERT INTO meta (key, value) VALUES ('sequence', '1')
                  ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
                  RETURNING CAST(value AS INTEGER)",
                 [],
                 |row| row.get(0),
             )?;
-            let id = format!("{}-{sequence:x}", self.device_id);
-            transaction.execute(
+            let id = format!("{device_id}-{sequence:x}");
+            connection.execute(
                 "INSERT INTO items
                  (id, device_id, kind, text, source, fingerprint, created_at, updated_at, sync_id)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
                 params![
                     id,
-                    self.device_id,
+                    device_id,
                     capture.kind.key(),
                     text,
                     capture.source,
@@ -159,26 +222,27 @@ impl ClipStore {
                 ],
             )?;
             for format in &capture.formats {
-                transaction.execute(
+                connection.execute(
                     "INSERT INTO formats (item_id, name, data) VALUES (?1, ?2, ?3)",
                     params![id, format.name, format.data],
                 )?;
             }
         }
-        Self::evict_by_count(&transaction, self.limit, now)?;
-        Self::evict_by_size(&transaction, self.byte_limit, now)?;
-        transaction.execute(
+        Self::evict_by_count(connection, limit, now)?;
+        Self::evict_by_size(connection, byte_limit, now)?;
+        connection.execute(
             "DELETE FROM formats WHERE item_id IN (SELECT id FROM items WHERE deleted = 1)",
             [],
         )?;
-        transaction.commit()?;
         Ok(())
     }
 
     /// 改最大条数；改小了立刻删掉多出来的旧记录，不等下次复制。
     pub fn set_limit(&mut self, limit: usize, now: i64) -> Result<(), ClipboardError> {
         self.limit = limit.max(1);
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         Self::evict_by_count(&transaction, self.limit, now)?;
         transaction.execute(
             "DELETE FROM formats WHERE item_id IN (SELECT id FROM items WHERE deleted = 1)",
@@ -311,7 +375,9 @@ impl ClipStore {
     pub fn edit_text(&mut self, id: &str, text: &str, now: i64) -> Result<(), ClipboardError> {
         let text: String = text.chars().take(MAX_TEXT_CHARS).collect();
         let capture = Capture::text(text.clone(), String::new(), Vec::new());
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         sync::leave_tombstone(&transaction, id, now)?;
         transaction.execute(
             "UPDATE items SET text = ?1, kind = ?2, fingerprint = ?3, updated_at = ?4, sync_id = ?5
@@ -330,10 +396,24 @@ impl ClipStore {
         Ok(())
     }
 
+    /// 按本地主键找没删的那一条。
+    pub fn item(&self, id: &str) -> Result<Option<ClipItem>, ClipboardError> {
+        Ok(self
+            .connection
+            .query_row(
+                &format!("{SELECT_ITEM} WHERE id = ?1 AND deleted = 0"),
+                [id],
+                read_item,
+            )
+            .optional()?)
+    }
+
     /// 全部删掉，留下删除标记；再把释放出来的页收掉，文件不留痕迹。
     /// 删除标记的时间至少比原记录晚 1 毫秒，对方设备时钟偏快时同步合并仍以删除为准（与 [`Self::delete`] 一致）。
     pub fn clear(&mut self, now: i64) -> Result<(), ClipboardError> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "UPDATE items SET text = '', source = '', fingerprint = '', deleted = 1, forgotten = 1, updated_at = MAX(?1, updated_at + 1)
              WHERE deleted = 0",
@@ -347,7 +427,9 @@ impl ClipStore {
 
     /// 删掉一条：清空内容、留下删除标记。
     pub fn delete(&mut self, id: &str, now: i64) -> Result<(), ClipboardError> {
-        let transaction = self.connection.transaction()?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(
             "UPDATE items SET text = '', source = '', fingerprint = '', deleted = 1, updated_at = MAX(?1, updated_at + 1)
              WHERE id = ?2",

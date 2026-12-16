@@ -30,9 +30,8 @@ pub struct Container {
 impl Container {
     /// 打开并校验：魔数、版本、种类、分节表边界、`META` 可解析。
     pub fn open(path: &Path, expected: Kind) -> Result<Self, FormatError> {
-        let file = File::open(path)?;
-        // SAFETY: 数据文件只整体替换（写临时文件再改名），从不就地修改；映射期间内容不变。
-        let map = unsafe { Mmap::map(&file)? };
+        // SAFETY: 数据文件只整体替换，映射的数据不会就地修改。
+        let map = unsafe { super::map_read_only(path)? };
         // `advise` 是 unix 专有（memmap2 里 `Advice` gated 在 cfg(unix)）：Windows 上跳过，只少一个预读提示。
         #[cfg(unix)]
         let _ = map.advise(memmap2::Advice::WillNeed);
@@ -70,8 +69,12 @@ impl Container {
             });
         }
         let count = header.section_count as usize;
+        let table_end = count
+            .checked_mul(SectionEntry::SIZE)
+            .and_then(|bytes| Header::SIZE.checked_add(bytes))
+            .ok_or(FormatError::Truncated)?;
         let table_bytes = map
-            .get(Header::SIZE..Header::SIZE + count * SectionEntry::SIZE)
+            .get(Header::SIZE..table_end)
             .ok_or(FormatError::Truncated)?;
         let entries =
             <[SectionEntry]>::ref_from_bytes(table_bytes).map_err(|_| FormatError::Truncated)?;
@@ -79,12 +82,18 @@ impl Container {
         for entry in entries {
             let offset = usize::try_from(entry.offset).map_err(|_| FormatError::Truncated)?;
             let length = usize::try_from(entry.length).map_err(|_| FormatError::Truncated)?;
-            if offset % SECTION_ALIGN != 0
+            if offset < table_end
+                || offset % SECTION_ALIGN != 0
                 || offset.checked_add(length).is_none_or(|end| end > map.len())
             {
                 return Err(FormatError::Truncated);
             }
-            sections.insert(entry.tag, (offset, length));
+            if sections.insert(entry.tag, (offset, length)).is_some() {
+                return Err(FormatError::Malformed {
+                    tag: entry.tag,
+                    reason: "duplicate section tag",
+                });
+            }
         }
         let &(offset, length) = sections
             .get(&META_TAG)
@@ -210,6 +219,47 @@ mod tests {
             Container::open(&garbage.0, Kind::Dictionary),
             Err(FormatError::BadMagic)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn requires_replacement_while_mapped() {
+        let (path, metadata) = sample("protected-replacement");
+        let first = Container::open(&path.0, Kind::Dictionary).expect("initial map");
+        let text = first.text(*b"TEXT").expect("mapped text");
+        drop(first);
+
+        let write = std::fs::OpenOptions::new().write(true).open(&path.0);
+        assert_eq!(
+            write
+                .expect_err("live mapping blocks in-place writes")
+                .raw_os_error(),
+            Some(32)
+        );
+
+        let result = Writer::new(Kind::Dictionary, &metadata)
+            .expect("replacement writer")
+            .section(*b"TEXT", b"replacement")
+            .write_to(&path.0);
+        // ReplaceFile 与 MoveFileEx 在 Windows 上对映射中的旧目标有不同限制。
+        // 无论替换成功与否，现有映射都必须保留旧内容。
+        assert_eq!(&*text, "你好 world");
+        drop(text);
+        if let Err(FormatError::Io(error)) = &result {
+            assert!(matches!(error.raw_os_error(), Some(5 | 32 | 1224)));
+            Writer::new(Kind::Dictionary, &metadata)
+                .expect("retry writer")
+                .section(*b"TEXT", b"replacement")
+                .write_to(&path.0)
+                .expect("write after unmap");
+        } else {
+            result.expect("replace mapped file");
+        }
+        let second = Container::open(&path.0, Kind::Dictionary).expect("replacement map");
+        assert_eq!(
+            &*second.text(*b"TEXT").expect("replacement text"),
+            "replacement"
+        );
     }
 
     /// 测试用的临时文件路径，drop 时删除。

@@ -159,10 +159,12 @@ impl Engine {
 
     /// 降得了权的：自定义短语按权重排，不走降权。
     pub fn demotable(&self, candidate: &Candidate) -> bool {
-        !matches!(candidate.kind, CandidateKind::Custom(_)) && !self.composition.scope().is_empty()
+        !self.private
+            && !matches!(candidate.kind, CandidateKind::Custom(_))
+            && !self.composition.scope().is_empty()
     }
 
-    /// 在当前输入串下把这个候选降权一次（往后挪一格）。私密输入、关了学习时照做。
+    /// 普通输入中将当前候选降权一次（往后挪一格）；可独立于自动学习开关使用。
     pub fn demote(&mut self, candidate: &Candidate) {
         let text = self.stored_text(candidate);
         let input = self.composition.scope().to_owned();

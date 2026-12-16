@@ -36,7 +36,6 @@ impl Suspension {
         }
         self.until = Some(now + ACCOUNT_PAUSE);
         tracing::warn!(
-            %error,
             pause_minutes = ACCOUNT_PAUSE.as_secs() / 60,
             "{what}失败：账户不可用（余额不足或密钥无效），暂停云端请求，改配置或到期后再试"
         );

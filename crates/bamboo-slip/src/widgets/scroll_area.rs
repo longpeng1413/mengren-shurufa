@@ -24,6 +24,8 @@ pub struct ScrollArea {
     style: Style,
 
     horizontal: bool,
+
+    virtualized: bool,
 }
 
 impl ScrollArea {
@@ -31,6 +33,7 @@ impl ScrollArea {
         Self {
             style,
             horizontal: false,
+            virtualized: false,
         }
     }
 
@@ -40,6 +43,12 @@ impl ScrollArea {
             horizontal: true,
             ..self
         }
+    }
+
+    /// 内容依赖滚动位置（例如按视口虚拟化），滚动后由使用方重建范围。
+    pub fn virtualized(mut self) -> Self {
+        self.virtualized = true;
+        self
     }
 
     /// 包住 `content`（已建好的节点，缺省竖着滚）。返回视口节点。
@@ -70,6 +79,7 @@ impl ScrollArea {
             &[content],
         )?;
         let mut children = vec![moved];
+        let mut scroll_thumb = None;
         let along = |pair: (f32, f32)| if self.horizontal { pair.0 } else { pair.1 };
         if let Some(extent) = extent.filter(|extent| along(extent.max()) > 0.0) {
             let (viewport, total) = (along(extent.viewport), along(extent.content));
@@ -121,6 +131,11 @@ impl ScrollArea {
                 solid(Some(shown), None, theme.px(thick / 2.0)),
                 &[],
             )?;
+            scroll_thumb = Some((
+                thumb,
+                self.horizontal,
+                (track - length) / along(extent.max()),
+            ));
             ui.fade(thumb, key.child("bar"), theme.flip, Easing::Ease);
             // 轨道比滑块宽，好点中；平时看不见，指针放上去滑块才变粗
             let reach = theme.px(BAR) + inset * 2.0;
@@ -186,7 +201,13 @@ impl ScrollArea {
             &children,
         )?;
         ui.scene().set_clip(viewport, 0.0);
-        ui.interact(viewport, key, Interact::new().scrolls(moved));
+        let interaction = Interact::new().scrolls(moved);
+        let interaction = if self.virtualized {
+            interaction
+        } else {
+            interaction.retain_scroll(scroll_thumb)
+        };
+        ui.interact(viewport, key, interaction);
         Ok(viewport)
     }
 }

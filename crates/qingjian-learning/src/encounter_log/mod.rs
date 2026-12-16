@@ -16,14 +16,22 @@ use crate::error::LearningError;
 
 pub const ENCOUNTER_LOG_FILE: &str = "vocab-log.tsv";
 
-/// 追加一批；文件不存在就建。
-pub fn append(path: &Path, encounters: &[LoggedEncounter]) -> Result<(), LearningError> {
-    if encounters.is_empty() {
-        return Ok(());
-    }
+/// 将一批相遇记录格式化为 TSV 行文本。
+pub(crate) fn format_lines(encounters: &[LoggedEncounter]) -> String {
     let mut text = String::new();
     for encounter in encounters {
         line(&mut text, encounter);
+    }
+    text
+}
+
+/// 供后台持久化线程直接把格式化好的行追加写入磁盘。
+pub(crate) fn append_raw(path: &Path, text: &str) -> Result<(), LearningError> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
     }
     let mut file = std::fs::OpenOptions::new()
         .create(true)
@@ -33,8 +41,22 @@ pub fn append(path: &Path, encounters: &[LoggedEncounter]) -> Result<(), Learnin
     Ok(())
 }
 
+/// 追加一批；文件不存在就建。同步调用前先排空后台队列保证顺序一致。
+pub fn append(path: &Path, encounters: &[LoggedEncounter]) -> Result<(), LearningError> {
+    if encounters.is_empty() {
+        return Ok(());
+    }
+    crate::persist::flush_blocking();
+    append_raw(path, &format_lines(encounters))
+}
+
 /// 整读，按文件里的顺序（时间先后）；坏行跳过。读不了返回空。
 pub fn read(path: &Path) -> Vec<LoggedEncounter> {
+    crate::persist::flush_blocking();
+    read_without_flush(path)
+}
+
+fn read_without_flush(path: &Path) -> Vec<LoggedEncounter> {
     let text = match read_text_lossy(path) {
         Ok(Some(text)) => text,
         Ok(None) => return Vec::new(),
@@ -47,12 +69,21 @@ pub fn read(path: &Path) -> Vec<LoggedEncounter> {
 }
 
 /// 删掉某门语言的全部记录（整个重写）。
+#[cfg(test)]
 pub fn remove_language(path: &Path, language: Language) -> Result<(), LearningError> {
+    crate::persist::flush_blocking();
+    remove_language_sync(path, language)
+}
+
+pub(crate) fn remove_language_sync(path: &Path, language: Language) -> Result<(), LearningError> {
     if !path.exists() {
         return Ok(());
     }
     let mut text = String::new();
-    for encounter in read(path).iter().filter(|e| e.language != language) {
+    for encounter in read_without_flush(path)
+        .iter()
+        .filter(|e| e.language != language)
+    {
         line(&mut text, encounter);
     }
     write_atomic_str(path, &text)?;

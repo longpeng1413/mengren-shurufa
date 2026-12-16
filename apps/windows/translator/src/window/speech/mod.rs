@@ -2,6 +2,7 @@
 //!
 //! 本机有哪些语言的声音在窗口每次切到前台时重查（窗口收起后进程会留十分钟，用户也可能开着窗口去装语音）；没有声音又不能联网读的语言不朗读（用默认中文声音硬读出来是错的），
 //! 由窗口底部的小字说明。原文、译文的倍速档位与朗读来源各存一个小文件。
+mod mci;
 mod online;
 mod repeat;
 mod side;
@@ -165,20 +166,28 @@ impl Speech {
     }
 
     /// 定时器里调：开着循环且上一遍读完了，就接着读下一遍。
-    pub fn tick(&mut self) {
-        let speaking = self.speaking();
-        if let Some((side, text, language)) = self.repeat.next(speaking, std::time::Instant::now())
+    pub fn tick(&mut self) -> Option<Outcome> {
+        let now = std::time::Instant::now();
+        if let Some(failure) = self.online.poll_health(now) {
+            self.repeat.clear();
+            return Some(failure);
+        }
+        let local = self.speaking();
+        let online = self.online.active();
+        let heard = local || self.online.started_playback();
+        if let Some((side, text, language)) = self.repeat.next(heard, local || online, !online, now)
         {
             tracing::info!(?side, "speech repeat round");
-            if self.start(side, &text, &language).is_err() {
+            if !matches!(self.start(side, &text, &language), Ok(true)) {
                 self.repeat.clear();
             }
         }
+        None
     }
 
     /// 读 `text`；同一边正在读（或循环中等着读下一遍）时再点就停。开着循环时读够次数。
     pub fn read(&mut self, side: Side, text: &str, lang: &str) -> Result<()> {
-        if self.last == Some(side) && (self.speaking() || self.repeat.side() == Some(side)) {
+        if self.last == Some(side) && self.busy() {
             self.stop();
             return Ok(());
         }
@@ -201,13 +210,16 @@ impl Speech {
             .map(|(_, token)| token.clone());
         match token {
             Some(token) => {
-                if self.voice.is_none() {
-                    self.voice = Some(unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL) }?);
-                }
-                let voice = self.voice.as_ref().unwrap();
+                let rate = SPEEDS[self.speed(side)].1;
+                let voice = match &self.voice {
+                    Some(voice) => voice,
+                    None => self
+                        .voice
+                        .insert(unsafe { CoCreateInstance(&SpVoice, None, CLSCTX_ALL) }?),
+                };
                 unsafe {
                     voice.SetVoice(&token)?;
-                    voice.SetRate(SPEEDS[self.speed(side)].1)?;
+                    voice.SetRate(rate)?;
                     voice.Speak(&HSTRING::from(text), SPEAK_FLAGS, None)?;
                 }
             }
@@ -223,18 +235,27 @@ impl Speech {
 
     /// 窗口收到 [`VOICE_IN`]。
     pub fn online_ready(&mut self) -> Option<Outcome> {
-        self.online.ready()
+        let outcome = self.online.ready();
+        if outcome.is_some() {
+            self.repeat.clear();
+        }
+        outcome
     }
 
     /// 窗口收到 [`MM_MCINOTIFY`]。
-    pub fn online_notify(&mut self, flag: usize) {
-        self.online.notify(flag);
+    pub fn online_notify(&mut self, flag: u32, device: u32) -> Option<Outcome> {
+        let outcome = self.online.notify(flag, device);
+        if outcome.is_some() {
+            self.repeat.clear();
+        }
+        outcome
+    }
+
+    pub fn busy(&self) -> bool {
+        self.online.active() || self.speaking() || self.repeat.side().is_some()
     }
 
     fn speaking(&self) -> bool {
-        if self.online.active() {
-            return true;
-        }
         let Some(voice) = &self.voice else {
             return false;
         };

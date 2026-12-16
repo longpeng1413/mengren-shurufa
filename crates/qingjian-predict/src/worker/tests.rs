@@ -37,7 +37,7 @@ fn with_worker(
     interval_ms: u64,
     status_code: u16,
     test: impl FnOnce(
-        &mpsc::Sender<Option<PredictionRequest>>,
+        &tokio::sync::mpsc::UnboundedSender<Option<PredictionRequest>>,
         &mpsc::Receiver<Prediction>,
         &mpsc::Receiver<(Instant, Value)>,
     ),
@@ -122,7 +122,13 @@ fn with_worker(
                 )
             };
             let body = body.to_string();
-            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.read(&mut [0u8; 1]);
         }
     });
     let config = PredictConfig {
@@ -130,7 +136,7 @@ fn with_worker(
         timeout_ms: 2000,
         ..PredictConfig::default()
     };
-    let (requests, request_rx) = mpsc::channel();
+    let (requests, request_rx) = tokio::sync::mpsc::unbounded_channel();
     let (response_tx, responses) = mpsc::channel();
     let worker = Worker::new(
         request_rx,
@@ -260,4 +266,199 @@ fn thinking_rejection_keeps_the_explicit_single_fallback() {
         );
         assert!(calls.recv_timeout(Duration::from_millis(100)).is_err());
     });
+}
+
+#[test]
+fn inflight_slow_request_aborts_under_50ms_on_cancel() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (in_flight_tx, in_flight_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 512];
+        let _ = stream.read(&mut buf);
+        in_flight_tx.send(()).unwrap();
+        // 模拟半开慢响应：长久挂住连接
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let config = PredictConfig {
+        base_url: format!("http://{addr}"),
+        timeout_ms: 5_000,
+        ..PredictConfig::default()
+    };
+    let (requests, request_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (response_tx, responses) = mpsc::channel();
+    let worker = Worker::new(
+        request_rx,
+        response_tx,
+        ChatClient::new(&config, "test".into()),
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let worker_handle = std::thread::spawn(move || worker.run().unwrap());
+
+    requests.send(Some(request(1, true))).unwrap();
+    in_flight_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // 发出取消信号后，丢弃发送端并等待 worker 线程退出，验证 < 50ms 立即中止
+    let started = Instant::now();
+    requests.send(None).unwrap();
+    drop(requests);
+    worker_handle.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(50),
+        "cancel took {:?}",
+        started.elapsed()
+    );
+    assert!(responses.try_recv().is_err());
+
+    let _ = release_tx.send(());
+    server.join().unwrap();
+}
+
+#[test]
+fn newer_same_kind_request_preempts_half_open_slow_inflight_under_100ms() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (first_arrived_tx, first_arrived_rx) = mpsc::channel();
+    let (release_hang_tx, release_hang_rx) = mpsc::channel();
+
+    let server = std::thread::spawn(move || {
+        // 第 1 条连接：正常秒回，完成首航验证
+        {
+            let (mut s0, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s0.read(&mut buf);
+            let body = serde_json::json!({
+                "id": "t0", "object": "chat.completion", "created": 0, "model": "test",
+                "choices": [{"index": 0, "finish_reason": "stop",
+                    "message": {"role": "assistant", "content":
+                        r#"{"words":[{"text":"初始","pinyin":"chu shi"}]}"#}}]
+            })
+            .to_string();
+            let _ = write!(
+                s0,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s0.shutdown(std::net::Shutdown::Write);
+        }
+
+        // 第 2 条连接：模拟半开慢服务挂死不回包（timeout_ms 高达 5000ms）
+        let (mut hung_stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = hung_stream.read(&mut buf);
+        first_arrived_tx.send(()).unwrap();
+        let hung_holder = std::thread::spawn(move || {
+            let _ = release_hang_rx.recv_timeout(Duration::from_secs(5));
+            drop(hung_stream);
+        });
+
+        // 第 3 条连接：被新请求抢占后立即发起的新连接，秒回最新候选
+        let (mut fast_stream, _) = listener.accept().unwrap();
+        fast_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&fast_stream);
+        let mut length = 0usize;
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((name, val)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = val.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut req_body = vec![0u8; length];
+        reader.read_exact(&mut req_body).unwrap();
+        let req_json: Value = serde_json::from_slice(&req_body).unwrap();
+        assert!(
+            req_json["messages"][1]["content"]
+                .as_str()
+                .unwrap()
+                .contains("mengren")
+        );
+
+        let body = serde_json::json!({
+            "id": "t2", "object": "chat.completion", "created": 0, "model": "test",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content":
+                    r#"{"words":[{"text":"猛人","pinyin":"meng ren"}]}"#}}]
+        })
+        .to_string();
+        let _ = write!(
+            fast_stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = fast_stream.shutdown(std::net::Shutdown::Write);
+        let _ = hung_holder.join();
+    });
+
+    let config = PredictConfig {
+        base_url: format!("http://{addr}"),
+        timeout_ms: 5_000,
+        ..PredictConfig::default()
+    };
+    let (requests, request_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (response_tx, responses) = mpsc::channel();
+    let worker = Worker::new(
+        request_rx,
+        response_tx,
+        ChatClient::new(&config, "test".into()),
+        Duration::ZERO,
+        Duration::ZERO,
+    );
+    let worker_handle = std::thread::spawn(move || worker.run().unwrap());
+
+    // 先完成首包
+    let mut r0 = request(1, true);
+    r0.letters = "chushi".into();
+    r0.pinyin = "chu'shi".into();
+    requests.send(Some(r0)).unwrap();
+    assert_eq!(
+        responses
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .sequence,
+        1
+    );
+
+    // 发出请求 #2，落入半开慢连接
+    let mut slow = request(2, true);
+    slow.letters = "mengr".into();
+    slow.pinyin = "meng'r".into();
+    requests.send(Some(slow)).unwrap();
+    first_arrived_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap();
+
+    // 紧接着发出同类新请求 #3：必须立即抢占中止半开慢请求 #2，并在 < 100ms 内拿到 #3 的结果！
+    let preempt_started = Instant::now();
+    let mut newer = request(3, true);
+    newer.letters = "mengren".into();
+    newer.pinyin = "meng'ren".into();
+    requests.send(Some(newer)).unwrap();
+
+    let reply = responses
+        .recv_timeout(Duration::from_secs(1))
+        .expect("newer request must preempt hung request quickly");
+    let elapsed = preempt_started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "preemption took {elapsed:?}, expected < 100ms"
+    );
+    assert_eq!(reply.sequence, 3);
+    assert_eq!(reply.words[0].text, "猛人");
+
+    drop(requests);
+    let _ = release_hang_tx.send(());
+    worker_handle.join().unwrap();
+    server.join().unwrap();
 }

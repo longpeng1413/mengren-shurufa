@@ -141,7 +141,8 @@ class InputPanel(
 
     /** 剪贴板面板开着时重读（系统剪贴板刚记进一条）。 */
     fun refreshClipboard() {
-        if (openPanel == PanelKind.CLIPBOARD || openPanel == PanelKind.PHRASES) open(openPanel!!)
+        val current = openPanel
+        if (current == PanelKind.CLIPBOARD || current == PanelKind.PHRASES) open(current)
     }
 
     /** 候选展开开着时换上这一帧的拼音与候选。 */

@@ -12,17 +12,19 @@ use crate::com::display_attribute;
 /// 系统按 `GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER` 类别来查组句样式（内联下划线）。
 impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
     fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        Ok(display_attribute::enumerator())
+        crate::com::ffi::ffi_guard_result(|| Ok(display_attribute::enumerator()))
     }
 
     fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
-        if guid.is_null() || !guid.is_aligned() {
-            return Err(E_POINTER.into());
-        }
-        if unsafe { *guid } == display_attribute::GUID_DISPLAY_ATTRIBUTE_INPUT {
-            Ok(display_attribute::info())
-        } else {
-            Err(E_INVALIDARG.into())
-        }
+        crate::com::ffi::ffi_guard_result(|| {
+            if guid.is_null() || !guid.is_aligned() {
+                return Err(E_POINTER.into());
+            }
+            if unsafe { *guid } == display_attribute::GUID_DISPLAY_ATTRIBUTE_INPUT {
+                Ok(display_attribute::info())
+            } else {
+                Err(E_INVALIDARG.into())
+            }
+        })
     }
 }

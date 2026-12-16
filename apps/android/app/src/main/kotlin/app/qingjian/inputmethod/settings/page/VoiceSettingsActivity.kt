@@ -184,7 +184,7 @@ class VoiceSettingsActivity : PageActivity() {
                 if (Native.voiceLexiconSave(userDir, input.text.toString())) {
                     Engine.reloadPhrasesAll(this)
                     Engine.reloadVoiceLexiconAll()
-                    ClipboardSync.changed()
+                    ClipboardSync.phrasesChanged()
                     toast(getString(R.string.voice_saved))
                     rebuild()
                 }
@@ -233,7 +233,7 @@ class VoiceSettingsActivity : PageActivity() {
                         if (ok) {
                             Engine.reloadPhrasesAll(this)
                             Engine.reloadVoiceLexiconAll()
-                            ClipboardSync.changed()
+                            ClipboardSync.phrasesChanged()
                             rebuild()
                         }
                     }

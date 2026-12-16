@@ -23,6 +23,8 @@ pub struct OfflineTranscriber {
     hotwords_csv: Option<CString>,
 
     current: Option<Running>,
+
+    start_error: Option<OfflineError>,
 }
 
 impl OfflineTranscriber {
@@ -31,6 +33,7 @@ impl OfflineTranscriber {
             config,
             hotwords_csv: None,
             current: None,
+            start_error: None,
         }
     }
 }
@@ -43,6 +46,10 @@ impl Transcriber for OfflineTranscriber {
 
     fn start(&mut self, sample_rate: u32) {
         self.cancel();
+        if let Err(error) = crate::recognizer::validate_sample_rate(sample_rate) {
+            self.start_error = Some(error);
+            return;
+        }
         let (commands, command_receiver) = mpsc::channel();
         let (event_sender, events) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -86,12 +93,16 @@ impl Transcriber for OfflineTranscriber {
     }
 
     fn cancel(&mut self) {
+        self.start_error = None;
         if let Some(running) = self.current.take() {
             running.cancelled.store(true, Ordering::Relaxed);
         }
     }
 
     fn poll(&mut self) -> Option<TranscriptEvent> {
+        if let Some(error) = self.start_error.take() {
+            return Some(TranscriptEvent::Error(error.describe()));
+        }
         let running = self.current.as_ref()?;
         match running.events.try_recv() {
             Ok(event) => {
@@ -133,4 +144,23 @@ impl Drop for OfflineTranscriber {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+#[cfg(test)]
+#[test]
+fn invalid_rate_reports_error_immediately_without_creating_a_worker() {
+    let model = crate::SpeechModel::new(std::path::Path::new("missing-test-voice-model"));
+    let mut transcriber = OfflineTranscriber::new(OfflineConfig::new(model, None));
+    for rate in [0, 7_999, 192_001] {
+        transcriber.start(rate);
+        assert!(transcriber.current.is_none());
+        assert!(matches!(
+            transcriber.poll(),
+            Some(TranscriptEvent::Error(_))
+        ));
+        assert!(transcriber.poll().is_none());
+    }
+    transcriber.start(0);
+    transcriber.cancel();
+    assert!(transcriber.poll().is_none());
 }

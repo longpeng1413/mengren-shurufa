@@ -1,7 +1,10 @@
 //! 量宽缓存的键：只含影响宽度的部分（颜色、描边、压线、gamma 不影响）。
 
+use std::ops::Range;
+
 use super::TextStyle;
 use super::font::{FamilyId, FontWeight};
+use crate::color::Color;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct MeasureKey {
@@ -14,14 +17,30 @@ pub(super) struct MeasureKey {
 
     italic: bool,
 
+    wrap: bool,
+
     family: FamilyId,
 
     /// 折行宽度的位模式；不折行为 `None`。
     width: Option<u32>,
+
+    spans: Vec<(Range<usize>, Color)>,
 }
 
 impl MeasureKey {
-    pub(super) fn new(text: &str, style: &TextStyle, width: Option<f32>) -> Self {
+    pub(super) fn without_width(&self) -> Self {
+        Self {
+            width: None,
+            ..self.clone()
+        }
+    }
+
+    pub(super) fn new(
+        text: &str,
+        style: &TextStyle,
+        width: Option<f32>,
+        spans: &[(Range<usize>, Color)],
+    ) -> Self {
         Self {
             text: text.to_owned(),
             metrics: [
@@ -31,8 +50,10 @@ impl MeasureKey {
             ],
             weight: style.weight,
             italic: style.italic,
+            wrap: style.wrap,
             family: style.family,
             width: width.map(f32::to_bits),
+            spans: spans.to_vec(),
         }
     }
 }

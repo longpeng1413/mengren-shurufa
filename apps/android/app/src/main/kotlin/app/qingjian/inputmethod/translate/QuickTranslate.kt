@@ -66,6 +66,13 @@ class QuickTranslate(private val engine: Engine, private val output: () -> Input
         engine.cancelTranslation()
     }
 
+    /** 换到私密输入框时丢弃翻译状态，无需访问新的输入连接。 */
+    fun abandon() {
+        stop()
+        source = ""
+        bar = null
+    }
+
     /** 确认：输入框里的译文落定。 */
     fun finish() {
         stop()

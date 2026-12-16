@@ -13,7 +13,7 @@ const DEFAULT_COUNT: u32 = 3;
 /// 两遍之间停多久。
 const GAP: Duration = Duration::from_millis(400);
 
-/// 开读后多久还没听到声音就不再等（联网朗读要先下载）。
+/// 本地朗读多久还没听到声音就不再等，联网的下载与播放由 Online 负责。
 const START_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// 记住开关与次数的文件（`on 3` / `off 3`）。
@@ -95,17 +95,25 @@ impl Repeat {
     }
 
     /// 定时器里调：上一遍读完、隔够了，回下一遍要读的那一边、文字、语言。
-    pub fn next(&mut self, speaking: bool, now: Instant) -> Option<(Side, String, String)> {
+    pub fn next(
+        &mut self,
+        heard: bool,
+        busy: bool,
+        check_start_timeout: bool,
+        now: Instant,
+    ) -> Option<(Side, String, String)> {
         let pending = self.pending.as_mut()?;
-        if speaking {
-            pending.heard = true;
-            pending.idle_since = None;
-            return None;
-        }
+        pending.heard |= heard;
         if !pending.heard {
-            if now.duration_since(pending.started) > START_TIMEOUT {
+            if check_start_timeout
+                && now.saturating_duration_since(pending.started) >= START_TIMEOUT
+            {
                 self.pending = None;
             }
+            return None;
+        }
+        if busy {
+            pending.idle_since = None;
             return None;
         }
         let since = *pending.idle_since.get_or_insert(now);
@@ -161,16 +169,24 @@ mod tests {
         let t = Instant::now();
         let at = |ms: u64| t + Duration::from_millis(ms);
         repeat.arm(Side::Source, "hello", "en", t);
-        assert_eq!(repeat.next(false, at(100)), None, "not started yet");
-        assert_eq!(repeat.next(true, at(200)), None);
-        assert_eq!(repeat.next(false, at(900)), None, "just finished");
-        let second = repeat.next(false, at(1400));
+        assert_eq!(
+            repeat.next(false, false, true, at(100)),
+            None,
+            "not started yet"
+        );
+        assert_eq!(repeat.next(true, true, true, at(200)), None);
+        assert_eq!(
+            repeat.next(false, false, true, at(900)),
+            None,
+            "just finished"
+        );
+        let second = repeat.next(false, false, true, at(1400));
         assert_eq!(second.map(|item| item.1), Some("hello".to_owned()));
         assert_eq!(repeat.side(), Some(Side::Source));
-        assert_eq!(repeat.next(true, at(1500)), None);
-        assert_eq!(repeat.next(false, at(2000)), None);
+        assert_eq!(repeat.next(true, true, true, at(1500)), None);
+        assert_eq!(repeat.next(false, false, true, at(2000)), None);
         assert!(
-            repeat.next(false, at(2500)).is_some(),
+            repeat.next(false, false, true, at(2500)).is_some(),
             "third and last round"
         );
         assert_eq!(repeat.side(), None);
@@ -188,7 +204,42 @@ mod tests {
         assert_eq!(repeat.side(), None);
         repeat.on = true;
         repeat.arm(Side::Result, "x", "en", t);
-        assert_eq!(repeat.next(false, t + Duration::from_secs(7)), None);
+        assert_eq!(
+            repeat.next(false, true, true, t + Duration::from_secs(7)),
+            None
+        );
         assert_eq!(repeat.side(), None, "gave up: never heard");
+    }
+    #[test]
+    fn repeat_waits_for_online_first_audio_past_local_timeout() {
+        let t = Instant::now();
+        let mut repeat = Repeat {
+            on: true,
+            count: 2,
+            pending: None,
+        };
+        repeat.arm(Side::Source, "hello", "en", t);
+        assert!(
+            repeat
+                .next(false, true, false, t + Duration::from_secs(8))
+                .is_none()
+        );
+        assert_eq!(repeat.side(), Some(Side::Source));
+
+        assert!(
+            repeat
+                .next(true, true, false, t + Duration::from_secs(9))
+                .is_none()
+        );
+        assert!(
+            repeat
+                .next(true, false, true, t + Duration::from_secs(10))
+                .is_none()
+        );
+        assert!(
+            repeat
+                .next(true, false, true, t + Duration::from_secs(11))
+                .is_some()
+        );
     }
 }

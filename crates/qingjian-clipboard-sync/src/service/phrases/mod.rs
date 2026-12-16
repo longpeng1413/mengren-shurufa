@@ -10,7 +10,7 @@ pub(crate) use state::PhraseState;
 use super::{IO_TIMEOUT, SyncEvent, SyncService, device_id_of, lock, state::Shared};
 use crate::channel::{Opening, SecureChannel, accept, connect_mode};
 use crate::{Peer, SyncError};
-use qingjian_learning::{Phrase, SyncedPhrases};
+use qingjian_learning::{Phrase, SyncedPhrase, SyncedPhrases};
 use sha2::{Digest, Sha256};
 use std::{
     io::{Read, Write},
@@ -43,6 +43,22 @@ pub(in crate::service) fn snapshot(shared: &Shared) -> Result<Vec<u8>, SyncError
     let mut phrases = SyncedPhrases::new(&state.directory).merged(&state.source.snapshot()?)?;
     phrases.sort_by_key(SyncedPhrases::id);
     let bytes = serde_json::to_vec(&phrases).map_err(|_| SyncError::Handshake)?;
+    if bytes.len() > MAX_BYTES {
+        return Err(SyncError::Handshake);
+    }
+    Ok(bytes)
+}
+
+/// V2 完整字段与墓碑的快照；只发给 Hello 里声明支持本能力的对端。
+pub(in crate::service) fn snapshot_v2(shared: &Shared) -> Result<Vec<u8>, SyncError> {
+    let guard = lock(&shared.phrases);
+    let Some(state) = guard.as_ref() else {
+        return Ok(b"[]".to_vec());
+    };
+    let mut entries =
+        SyncedPhrases::new(&state.directory).v2_snapshot(&state.source.snapshot()?)?;
+    entries.sort_by(|left, right| left.id.cmp(&right.id));
+    let bytes = serde_json::to_vec(&entries).map_err(|_| SyncError::Handshake)?;
     if bytes.len() > MAX_BYTES {
         return Err(SyncError::Handshake);
     }
@@ -141,11 +157,46 @@ pub(in crate::service) fn apply_remote_phrases(
     let mut guard = lock(&shared.phrases);
     let state = guard.as_mut().ok_or(SyncError::Handshake)?;
     let count = SyncedPhrases::new(&state.directory).receive(&phrases)?;
-    state.received.insert(id, remote_digest.to_vec());
+    state.received.insert(id.clone(), remote_digest.to_vec());
     drop(guard);
     drop(book);
     if count > 0 {
         shared.emit(SyncEvent::PhrasesReceived { count });
+        shared
+            .sessions
+            .broadcast_except(&id, || super::session::PeerCmd::PushPhrases);
+    }
+    Ok(())
+}
+
+pub(in crate::service) fn apply_remote_phrases_v2(
+    shared: &Shared,
+    remote_key: &[u8; 32],
+    remote_digest: &[u8],
+    bytes: &[u8],
+) -> Result<(), SyncError> {
+    if Sha256::digest(bytes).as_slice() != remote_digest {
+        return Err(SyncError::Handshake);
+    }
+    let entries: Vec<SyncedPhrase> =
+        serde_json::from_slice(bytes).map_err(|_| SyncError::Handshake)?;
+    // 解除配对与入库串行，认证后被撤销的连接不能再写短语。
+    let book = lock(&shared.book);
+    if !book.contains(remote_key) {
+        return Err(SyncError::UnknownPeer);
+    }
+    let id = device_id_of(remote_key);
+    let mut guard = lock(&shared.phrases);
+    let state = guard.as_mut().ok_or(SyncError::Handshake)?;
+    let count = SyncedPhrases::new(&state.directory).receive_v2(&entries)?;
+    state.received.insert(id.clone(), remote_digest.to_vec());
+    drop(guard);
+    drop(book);
+    if count > 0 {
+        shared.emit(SyncEvent::PhrasesReceived { count });
+        shared
+            .sessions
+            .broadcast_except(&id, || super::session::PeerCmd::PushPhrases);
     }
     Ok(())
 }

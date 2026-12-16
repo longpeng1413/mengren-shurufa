@@ -238,10 +238,13 @@ pub(crate) fn load_glossary(
 ) -> Result<LayeredTranslator, ServerError> {
     let bundled = Glossary::from_path(language, path)?;
     let personal = match user_dir {
-        Some(dir) => PersonalGlossary::open(
-            language,
-            dir.join(format!("user-glossary-{}.tsv", language.code())),
-        ),
+        Some(dir) => {
+            qingjian_learning::flush_blocking();
+            PersonalGlossary::open(
+                language,
+                dir.join(format!("user-glossary-{}.tsv", language.code())),
+            )
+        }
         None => PersonalGlossary::in_memory(language),
     };
     if !personal.is_empty() {
@@ -251,7 +254,8 @@ pub(crate) fn load_glossary(
             "个人释义表已加载"
         );
     }
-    Ok(LayeredTranslator::new(bundled, personal))
+    Ok(LayeredTranslator::new(bundled, personal)
+        .with_async_persistence(qingjian_learning::write_atomic_async))
 }
 
 /// 几张 emoji 表合成一张；坏的跳过。

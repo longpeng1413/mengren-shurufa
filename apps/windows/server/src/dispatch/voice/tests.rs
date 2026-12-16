@@ -515,3 +515,156 @@ fn text_from_dead_silence_is_discarded_with_a_mic_hint() {
         }
     }
 }
+
+#[test]
+fn remote_cast_survives_ticks_with_native_foreground_and_delivers_final() {
+    use qingjian_platform::windows_text::tr;
+    use std::sync::Mutex;
+
+    let mut router = router();
+    let notes = Notes::default();
+    router.set_voice_sink(Box::new(notes.clone()));
+    // 模拟 Windows 真机注入了 foreground 回调，且当前焦点在一个非猛人 TSF 会话窗口（SessionId(99) 未注册）
+    router.set_voice_foreground(|| {
+        Some(InputFocus {
+            session: SessionId(99),
+            window: 0x1234,
+        })
+    });
+    let cast_delivered = Arc::new(Mutex::new(Vec::<String>::new()));
+    let delivered_sink = Arc::clone(&cast_delivered);
+    router.voice.cast_sender = Some(Arc::new(move |text| {
+        delivered_sink.lock().unwrap().push(text.to_owned());
+        true
+    }));
+
+    router.handle_hotkey_voice(true);
+    assert!(router.recording());
+    assert!(
+        router
+            .voice
+            .active
+            .as_ref()
+            .is_some_and(|active| active.remote_cast && active.focus.is_none())
+    );
+
+    // 连续多拍 tick：绝不能因为 focus == None 而被 focus_matches 误杀取消
+    for _ in 0..5 {
+        router.advance_voice();
+        assert!(router.recording(), "remote_cast session must survive ticks");
+    }
+
+    router.handle_hotkey_voice(false);
+    router.advance_voice();
+    assert!(router.voice.active.is_none());
+    assert_eq!(
+        cast_delivered.lock().unwrap().as_slice(),
+        &["语音文字".to_owned()]
+    );
+    assert!(notes.last().is_none());
+
+    // 若投递失败，必须通过面板向用户提示 voice_insert_failed
+    router.voice.cast_sender = Some(Arc::new(|_| false));
+    router.handle_hotkey_voice(true);
+    router.advance_voice();
+    router.handle_hotkey_voice(false);
+    router.advance_voice();
+    assert_eq!(notes.last().as_deref(), Some(tr("voice_insert_failed")));
+}
+
+#[test]
+fn remote_desktop_foreground_prefers_remote_cast_over_local_tsf_session() {
+    use super::cast::is_remote_desktop_process;
+    use std::sync::Mutex;
+
+    for remote in [
+        "uuremote.exe",
+        "UURemote",
+        "C:\\Program Files\\NetEase\\UU_Remote.exe",
+        "mstsc.exe",
+        "ToDesk.exe",
+        "SunloginClient.exe",
+        "rustdesk.exe",
+        "parsec.exe",
+        "Moonlight.exe",
+        "AnyDesk.exe",
+        "TeamViewer.exe",
+    ] {
+        assert!(
+            is_remote_desktop_process(remote),
+            "expected remote client: {remote}"
+        );
+    }
+    for normal in ["Code.exe", "notepad.exe", "chrome.exe", "WeChat.exe", ""] {
+        assert!(
+            !is_remote_desktop_process(normal),
+            "unexpected remote match: {normal}"
+        );
+    }
+
+    let mut router = router();
+    let remote_session = SessionId(7);
+    let local_session = SessionId(8);
+    router.handle(ClientMessage::OpenSession {
+        session: remote_session,
+        app: Some("UURemote.exe".into()),
+        protocol: PROTOCOL_VERSION,
+    });
+    router.handle(ClientMessage::OpenSession {
+        session: local_session,
+        app: Some("notepad.exe".into()),
+        protocol: PROTOCOL_VERSION,
+    });
+
+    let cast_texts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cast_sink = Arc::clone(&cast_texts);
+    router.voice.cast_sender = Some(Arc::new(move |text| {
+        cast_sink.lock().unwrap().push(text.to_owned());
+        true
+    }));
+
+    // 远控窗口在前台，即便它创建了本地 TSF 会话，也必须优先走 remote_cast 直输远端
+    router.set_voice_foreground(|| {
+        Some(InputFocus {
+            session: SessionId(7),
+            window: 500,
+        })
+    });
+    router.handle_hotkey_voice(true);
+    assert!(
+        router
+            .voice
+            .active
+            .as_ref()
+            .is_some_and(|active| active.remote_cast),
+        "remote desktop session must enter remote_cast"
+    );
+    router.advance_voice();
+    router.handle_hotkey_voice(false);
+    router.advance_voice();
+    assert_eq!(cast_texts.lock().unwrap().len(), 1);
+    assert!(router.take_async_commit(remote_session).is_none());
+
+    // 切回本地普通编辑器窗口，则照常走本机 TSF 会话上屏
+    router.set_voice_foreground(|| {
+        Some(InputFocus {
+            session: SessionId(8),
+            window: 600,
+        })
+    });
+    router.handle_hotkey_voice(true);
+    assert!(
+        router
+            .voice
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.remote_cast && active.session == local_session)
+    );
+    router.handle_hotkey_voice(false);
+    router.advance_voice();
+    assert_eq!(
+        router.take_async_commit(local_session).as_deref(),
+        Some("语音文字")
+    );
+    assert_eq!(cast_texts.lock().unwrap().len(), 1);
+}

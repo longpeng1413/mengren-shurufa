@@ -8,8 +8,6 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{Result, implement};
 
-use qingjian_platform::protocol::ScreenRect;
-
 use super::anchor::{anchor_rect, mouse_screen_rect, selection_range};
 use crate::com::composition::Shared;
 use crate::com::log::log;
@@ -34,7 +32,7 @@ pub(crate) enum SelectionUse {
 #[implement(ITfEditSession)]
 pub(crate) struct SelectionSession {
     /// 目标文档上下文。
-    context: ITfContext,
+    context: crate::com::external::External<ITfContext>,
 
     /// 引擎层：把选区文本发给 Server。
     engine: SharedClient,
@@ -46,31 +44,59 @@ pub(crate) struct SelectionSession {
     request: u64,
 
     purpose: SelectionUse,
+
+    _module_ref: crate::com::module_ref::ModuleRefGuard,
 }
 
 impl ITfEditSession_Impl for SelectionSession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
-        let read = read_selection(&self.context, ec, self.purpose);
-        let unreadable = read.is_none();
-        let (text, rect, range) = match read {
-            Some((text, rect, range)) => (text, rect, Some(range)),
-            None => (String::new(), mouse_screen_rect(), None),
-        };
-        let has_text = !text.trim().is_empty();
-        // 发成功再置本地评审态，免得卡在无窗口的评审里。
-        if let Ok(mut guard) = self.engine.try_borrow_mut()
-            && let Some(client) = guard.as_mut()
-        {
-            match client.selection(self.request, text, rect, unreadable) {
-                Ok(_) if has_text && self.purpose == SelectionUse::Review => match range {
-                    Some(range) => self.shared.start_review(range),
-                    None => self.shared.set_translating(true),
-                },
-                Ok(_) => {}
-                Err(error) => log(&format!("回选区给 Server 失败: {error}")),
+        crate::com::ffi::ffi_guard_result(|| {
+            let range = selection_range(&self.context, ec);
+            let empty = crate::com::context::empty_context(&self.context);
+            let protected = !empty
+                && (crate::com::context::keyboard_disabled_only(&self.context)
+                    || range.as_ref().is_some_and(|range| {
+                        super::surrounding::private_input(&self.context, ec, range)
+                    }));
+            if protected {
+                crate::com::composition::report_privacy(&self.engine, true);
             }
-        }
-        Ok(())
+            let read = if protected || empty {
+                None
+            } else {
+                range.map(|range| {
+                    let rect = anchor_rect(&self.context, ec, &range);
+                    (range_text(&range, ec, self.purpose), rect, range)
+                })
+            };
+            let unreadable = !protected && read.is_none();
+            let (text, rect, range) = match read {
+                Some((text, rect, range)) => (text, rect, Some(range)),
+                None => (String::new(), mouse_screen_rect(), None),
+            };
+            let has_text = !text.trim().is_empty();
+            let mut review_started = false;
+            // 发成功再置本地评审态，免得卡在无窗口的评审里。
+            if let Ok(mut guard) = self.engine.try_borrow_mut()
+                && let Some(client) = guard.as_mut()
+            {
+                match client.selection(self.request, text, rect, unreadable) {
+                    Ok(_) if has_text && self.purpose == SelectionUse::Review => {
+                        match range {
+                            Some(range) => self.shared.start_review(range),
+                            None => self.shared.set_translating(true),
+                        }
+                        review_started = true;
+                    }
+                    Ok(_) => {}
+                    Err(error) => log(format_args!("回选区给 Server 失败: {error}")),
+                }
+            }
+            if review_started {
+                crate::com::service::on_timer_demand_changed();
+            }
+            Ok(())
+        })
     }
 }
 
@@ -84,7 +110,8 @@ pub(crate) fn request_selection(
     purpose: SelectionUse,
 ) -> Result<()> {
     let session = SelectionSession {
-        context: context.clone(),
+        _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+        context: crate::com::external::External::new(context.clone()),
         engine,
         shared,
         request,
@@ -93,26 +120,13 @@ pub(crate) fn request_selection(
     super::update::request(context, client_id, session.into(), TF_ES_READ)
 }
 
-/// 取不到选区（文档不给读）回 `None`；选区为空或过长时文本为空串（原地翻译过长给空串，翻译窗口截断）。
-/// 一并交回选区范围，原地翻译接受时替换它。
-fn read_selection(
-    context: &ITfContext,
-    ec: u32,
-    purpose: SelectionUse,
-) -> Option<(String, ScreenRect, ITfRange)> {
-    let range = selection_range(context, ec)?;
-    let rect = anchor_rect(context, ec, &range);
-    let text = range_text(&range, ec, purpose);
-    Some((text, rect, range))
-}
-
 /// 编辑会话都没要到（网页正文这类非可编辑内容会拒绝）：直接告诉 Server 读不了，免得它干等到超时。
 pub(crate) fn report_unreadable(engine: &SharedClient, request: u64) {
     if let Ok(mut guard) = engine.try_borrow_mut()
         && let Some(client) = guard.as_mut()
         && let Err(error) = client.selection(request, String::new(), mouse_screen_rect(), true)
     {
-        log(&format!("回读不了的选区给 Server 失败: {error}"));
+        log(format_args!("回读不了的选区给 Server 失败: {error}"));
     }
 }
 

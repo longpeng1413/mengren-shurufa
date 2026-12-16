@@ -91,6 +91,11 @@ impl Assets {
                     })
             };
             if let Err(problem) = loaded {
+                #[cfg(not(feature = "embedded-theme-images"))]
+                if problem == MISSING {
+                    tracing::debug!(id = file.meta.id, path, "主题图片{problem}，不画");
+                    continue;
+                }
                 tracing::warn!(id = file.meta.id, path, "主题图片{problem}，不画");
             }
         }

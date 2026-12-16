@@ -69,6 +69,7 @@ pub fn run(args: &Args, engine: &mut Engine) -> Result<(), CliError> {
             engine.learner_mut().forget(&row.text);
         }
         engine.learner_mut().flush();
+        qingjian_learning::flush_blocking();
         if let Some(path) = &args.user_dict {
             verify_purged(path, &rows)?;
         }

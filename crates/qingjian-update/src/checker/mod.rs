@@ -104,7 +104,11 @@ impl Checker {
 
     /// 参与比较的版本号：`QINGJIAN_UPDATE_VERSION` 可以顶替壳的版本号（拿 `-dev` 包测提示用）。
     pub fn effective_version(current: &str) -> String {
-        std::env::var("QINGJIAN_UPDATE_VERSION").unwrap_or_else(|_| current.to_owned())
+        #[cfg(any(debug_assertions, test))]
+        if let Ok(version) = std::env::var("QINGJIAN_UPDATE_VERSION") {
+            return version;
+        }
+        current.to_owned()
     }
 
     /// `current` 是不是本地开发包（或版本号读不懂），这种不检查；已按 [`Self::effective_version`] 顶替。

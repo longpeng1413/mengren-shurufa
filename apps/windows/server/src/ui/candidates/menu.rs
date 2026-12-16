@@ -7,8 +7,9 @@ use std::cell::RefCell;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetCursorPos, HTCLIENT, HTTRANSPARENT, IDC_ARROW, LoadCursorW,
-    MA_NOACTIVATE, SW_HIDE, SW_SHOWNA, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
+    CreateWindowExW, DefWindowProcW, GetCursorPos, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
+    IDC_ARROW, LoadCursorW, MA_NOACTIVATE, SW_HIDE, SW_SHOWNA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
     WM_NCHITTEST, WM_RBUTTONDOWN, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
@@ -29,6 +30,7 @@ static CLASS: WindowClass = WindowClass::new();
 
 struct Menu {
     hwnd: HWND,
+    surface: layered::Surface,
 
     /// 菜单用自己的渲染器：与候选窗共用会打断候选窗的过渡动画。第一次弹时才建；建不成为 `Some(None)`。
     renderer: Option<Option<Renderer>>,
@@ -80,6 +82,7 @@ pub(super) fn install() -> Result<()> {
     MENU.with(|menu| {
         *menu.borrow_mut() = Some(Menu {
             hwnd,
+            surface: layered::Surface::default(),
             renderer: None,
             open: None,
             hovered: None,
@@ -129,6 +132,37 @@ pub(super) fn open(menu: CandidateMenu, dark: bool, dpi: u32) {
         && present()
     {
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
+    }
+}
+
+/// 系统深浅色或 DPI 换了：菜单开着就按新外观重画并重贴。
+pub(super) fn refresh(dark: bool, dpi: u32) {
+    let hwnd = MENU.with(|cell| {
+        let mut cell = cell.try_borrow_mut().ok()?;
+        let state = cell.as_mut()?;
+        state.open.as_ref()?;
+        state.dark = dark;
+        state.dpi = dpi;
+        state.render().is_some().then_some(state.hwnd)
+    });
+    let Some(hwnd) = hwnd else {
+        return;
+    };
+    if !present() {
+        return;
+    }
+    if let Err(error) = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        )
+    } {
+        tracing::warn!(%error, "failed to raise candidate menu");
     }
 }
 
@@ -200,7 +234,7 @@ fn present() -> bool {
         let Some(rendered) = &state.rendered else {
             return false;
         };
-        layered::present(state.hwnd, &rendered.pixmap, state.position).is_ok()
+        layered::present(&state.surface, state.hwnd, &rendered.pixmap, state.position).is_ok()
     })
 }
 
@@ -262,44 +296,46 @@ fn pick() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        // 投影那圈穿透，只有卡片本身收鼠标
-        WM_NCHITTEST => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let inside = MENU.with(|cell| {
-                cell.try_borrow().ok().and_then(|cell| {
-                    let state = cell.as_ref()?;
-                    let rendered = state.rendered.as_ref()?;
-                    let left = state.position.0 + rendered.content_x as i32;
-                    let top = state.position.1 + rendered.content_y as i32;
-                    Some(
-                        x >= left
-                            && x < left + rendered.content_width as i32
-                            && y >= top
-                            && y < top + rendered.content_height as i32,
-                    )
+    qingjian_platform::ffi::guard(LRESULT(0), || {
+        match msg {
+            // 投影那圈穿透，只有卡片本身收鼠标
+            WM_NCHITTEST => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let inside = MENU.with(|cell| {
+                    cell.try_borrow().ok().and_then(|cell| {
+                        let state = cell.as_ref()?;
+                        let rendered = state.rendered.as_ref()?;
+                        let left = state.position.0 + rendered.content_x as i32;
+                        let top = state.position.1 + rendered.content_y as i32;
+                        Some(
+                            x >= left
+                                && x < left + rendered.content_width as i32
+                                && y >= top
+                                && y < top + rendered.content_height as i32,
+                        )
+                    })
+                });
+                LRESULT(if inside == Some(true) {
+                    HTCLIENT as isize
+                } else {
+                    HTTRANSPARENT as isize
                 })
-            });
-            LRESULT(if inside == Some(true) {
-                HTCLIENT as isize
-            } else {
-                HTTRANSPARENT as isize
-            })
+            }
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_MOUSEMOVE => {
+                hover(hwnd, item_under_cursor());
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                hover(hwnd, None);
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
+                pick();
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_MOUSEMOVE => {
-            hover(hwnd, item_under_cursor());
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            hover(hwnd, None);
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
-            pick();
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    })
 }

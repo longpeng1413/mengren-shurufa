@@ -182,10 +182,14 @@ impl Settings {
     }
 
     pub(super) fn write_phrases(&mut self, list: &[CustomPhrase]) -> Result<(), String> {
-        Config::set_custom_phrases(&self.path, list)?;
+        qingjian_core::custom_phrase::validate_phrases(list)?;
         if let Some(dir) = self.path.parent() {
             use qingjian_learning::{Phrase, SyncedPhrases};
+            let sync = SyncedPhrases::new(dir);
             let present: Vec<_> = list.iter().map(Phrase::from_custom).collect();
+            let present = sync
+                .with_existing_groups(&present)
+                .map_err(|e| e.to_string())?;
             let removed: Vec<_> = self
                 .config
                 .custom_phrases
@@ -193,10 +197,9 @@ impl Settings {
                 .filter(|p| !list.iter().any(|q| q.code == p.code && q.text == p.text))
                 .map(Phrase::from_custom)
                 .collect();
-            SyncedPhrases::new(dir)
-                .hide(&removed, &present)
-                .map_err(|e| e.to_string())?;
+            sync.hide(&removed, &present).map_err(|e| e.to_string())?;
         }
+        Config::set_custom_phrases(&self.path, list)?;
         self.reload();
         Ok(())
     }

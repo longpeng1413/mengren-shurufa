@@ -9,8 +9,13 @@ use crate::system::{self, Payload};
 
 impl ClipboardApp {
     /// 这一条要写回系统剪贴板的内容，并把它挪到最前。
-    fn take_payload(&mut self, index: usize) -> Option<Payload> {
-        let item = self.items.get(index)?;
+    pub(super) fn take_payload(&mut self, index: usize) -> Option<Payload> {
+        let selected = self.items.get(index)?;
+        let item = self
+            .store
+            .item(&selected.id)
+            .inspect_err(|error| tracing::warn!(%error, "Clipboard item could not be refreshed"))
+            .ok()??;
         let formats = self
             .store
             .formats(&item.id)
@@ -18,13 +23,14 @@ impl ClipboardApp {
             .ok()?;
         let payload = Payload {
             kind: item.kind,
-            text: item.text.clone(),
+            text: item.text,
             formats,
         };
         if let Err(error) = self.store.touch(&item.id, now_millis()) {
             tracing::warn!(%error, "clipboard touch failed");
         }
         self.link.changed();
+        self.reload();
         Some(payload)
     }
 
@@ -66,9 +72,13 @@ impl ClipboardApp {
                 }
                 self.link.changed();
                 self.thumbnails.remove(&id);
-                let selected = self.selected;
+                self.size_labels.remove(&id);
+                // 本地先移除，界面立刻反映；后台回包按世代校验后再覆盖。
+                let mut items: Vec<_> = self.items.iter().cloned().collect();
+                items.retain(|item| item.id != id);
+                self.items = items.into();
+                self.selected = self.selected.min(self.items.len().saturating_sub(1));
                 self.reload();
-                self.selected = selected.min(self.items.len().saturating_sub(1));
             }
             _ => {}
         }

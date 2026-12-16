@@ -21,6 +21,147 @@ pub struct WordList {
 }
 
 impl WordList {
+    /// 从 `(小写编码, 原样词, 词频)` 序列直接构建词表，跳过 TSV 文本拼装与解析。
+    /// 同一编码出现多次时保留第一条。
+    pub fn from_entries<'a>(
+        items: impl IntoIterator<Item = (&'a str, &'a str, u32)>,
+    ) -> Result<Self, DictionaryError> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut rows: Vec<(String, &'a str, u32)> = Vec::new();
+        for (raw_code, word, frequency) in items {
+            if word.is_empty() {
+                continue;
+            }
+            let code = if raw_code.is_empty() {
+                word.to_ascii_lowercase()
+            } else {
+                raw_code.to_ascii_lowercase()
+            };
+            if seen.insert(code.clone()) {
+                rows.push((code, word, frequency));
+            }
+        }
+        drop(seen);
+        Self::build_sorted_rows(rows)
+    }
+
+    fn build_sorted_rows(mut rows: Vec<(String, &str, u32)>) -> Result<Self, DictionaryError> {
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut text = String::with_capacity(rows.iter().map(|(code, _, _)| code.len()).sum());
+        let mut entries = Vec::with_capacity(rows.len());
+        for (code, word, frequency) in rows {
+            let entry = Self::push_text_entry(&mut text, &code, word, frequency)?;
+            entries.push(entry);
+        }
+        text.shrink_to_fit();
+        tracing::debug!(words = entries.len(), "英文词表加载完成");
+        Ok(Self { text, entries })
+    }
+
+    fn push_text_entry(
+        text: &mut String,
+        code: &str,
+        word: &str,
+        frequency: u32,
+    ) -> Result<Entry, DictionaryError> {
+        let too_long = || DictionaryError::Line {
+            line: 0,
+            reason: "word longer than 65535 bytes",
+        };
+        let code_len = u16::try_from(code.len()).map_err(|_| too_long())?;
+        let word_len = u16::try_from(word.len()).map_err(|_| too_long())?;
+        let add_bytes = if word == code {
+            code.len()
+        } else {
+            code.len().saturating_add(word.len())
+        };
+        if text.len().saturating_add(add_bytes) > u32::MAX as usize {
+            return Err(DictionaryError::Line {
+                line: 0,
+                reason: "word list buffer exceeds 4 GiB",
+            });
+        }
+        let code_start = text.len() as u32;
+        text.push_str(code);
+        let word_start = if word == code {
+            code_start
+        } else {
+            let start = text.len() as u32;
+            text.push_str(word);
+            start
+        };
+        Ok(Entry {
+            code_start,
+            code_len,
+            word_start,
+            word_len,
+            frequency,
+        })
+    }
+
+    /// 增量插入或更新一条英文词（编码按 ASCII 小写归一化）：
+    /// 编码已存在且展示词未变时原地更新 `frequency`（零分配）；新词追加至尾部缓冲并保持二分序。
+    pub fn upsert(
+        &mut self,
+        code: &str,
+        word: &str,
+        frequency: u32,
+    ) -> Result<(), DictionaryError> {
+        if code.is_empty() || word.is_empty() {
+            return Ok(());
+        }
+        let normalized;
+        let code = if code.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            normalized = code.to_ascii_lowercase();
+            normalized.as_str()
+        } else {
+            code
+        };
+        let search = self
+            .entries
+            .binary_search_by(|entry| self.code(entry).cmp(code));
+        match search {
+            Ok(index) => {
+                if self.word(&self.entries[index]) == word {
+                    self.entries[index].frequency = frequency;
+                } else {
+                    let updated = Self::push_text_entry(&mut self.text, code, word, frequency)?;
+                    self.entries[index] = updated;
+                }
+                Ok(())
+            }
+            Err(index) => {
+                let entry = Self::push_text_entry(&mut self.text, code, word, frequency)?;
+                self.entries.insert(index, entry);
+                Ok(())
+            }
+        }
+    }
+
+    /// 按小写编码移除词条；存在并移除返回 `true`。
+    pub fn remove(&mut self, code: &str) -> bool {
+        let normalized;
+        let code = if code.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            normalized = code.to_ascii_lowercase();
+            normalized.as_str()
+        } else {
+            code
+        };
+        match self
+            .entries
+            .binary_search_by(|entry| self.code(entry).cmp(code))
+        {
+            Ok(index) => {
+                self.entries.remove(index);
+                if self.entries.is_empty() {
+                    self.text.clear();
+                }
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     pub fn parse(source: &str) -> Result<Self, DictionaryError> {
         let mut seen: HashSet<String> = HashSet::new();
         let mut rows: Vec<(String, &str, u32)> = Vec::new();
@@ -57,34 +198,7 @@ impl WordList {
             }
         }
         drop(seen);
-        rows.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut text = String::with_capacity(rows.iter().map(|(code, _, _)| code.len()).sum());
-        let mut entries = Vec::with_capacity(rows.len());
-        for (code, word, frequency) in rows {
-            let too_long = || DictionaryError::Line {
-                line: 0,
-                reason: "word longer than 65535 bytes",
-            };
-            let code_start = text.len() as u32;
-            text.push_str(&code);
-            let word_start = if word == code {
-                code_start
-            } else {
-                let start = text.len() as u32;
-                text.push_str(word);
-                start
-            };
-            entries.push(Entry {
-                code_start,
-                code_len: u16::try_from(code.len()).map_err(|_| too_long())?,
-                word_start,
-                word_len: u16::try_from(word.len()).map_err(|_| too_long())?,
-                frequency,
-            });
-        }
-        text.shrink_to_fit();
-        tracing::debug!(words = entries.len(), "英文词表加载完成");
-        Ok(Self { text, entries })
+        Self::build_sorted_rows(rows)
     }
 
     pub fn from_path(path: impl AsRef<Path>) -> Result<Self, DictionaryError> {
@@ -185,4 +299,35 @@ mod tests {
         assert!(list.complete("zzz", 3).is_empty());
         assert!(list.complete("", 3).is_empty());
     }
+
+    #[test]
+    fn incremental_upsert_and_remove_keep_sorted_lookup_and_frequency() {
+        let mut list = WordList::default();
+        list.upsert("python", "Python", 1).unwrap();
+        list.upsert("gist", "gist", 2).unwrap();
+        list.upsert("github", "GitHub", 1).unwrap();
+        assert_eq!(list.get("github"), Some("GitHub"));
+        assert_eq!(list.frequency("gist"), Some(2));
+        assert_eq!(list.complete("gi", 5), ["gist", "GitHub"]);
+
+        list.upsert("github", "GitHub", 5).unwrap();
+        assert_eq!(list.frequency("github"), Some(5));
+        assert_eq!(list.complete("gi", 5), ["GitHub", "gist"]);
+
+        assert!(list.remove("gist"));
+        assert!(!list.remove("gist"));
+        assert_eq!(list.get("gist"), None);
+        assert_eq!(list.len(), 2);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn upsert_and_remove_normalize_ascii_case() {
+    let mut words = WordList::parse("hello\t1").expect("parse word list");
+    words
+        .upsert("HELLO", "hello", 12)
+        .expect("upsert uppercase code");
+    assert!(words.remove("HeLLo"));
+    assert!(!words.remove("hello"));
 }

@@ -14,6 +14,7 @@ mod error;
 mod frequency_learner;
 mod input_log;
 mod panel_usage;
+mod persist;
 mod phrase_book;
 mod phrase_sync;
 mod usage_stats;
@@ -29,10 +30,11 @@ pub use error::LearningError;
 pub use frequency_learner::FrequencyLearner;
 pub use input_log::InputLog;
 pub use panel_usage::{PANEL_USAGE_FILE, PanelUsage};
+pub use persist::{flush_blocking, write_atomic_async};
 pub use phrase_book::{
     DEFAULT_GROUP, MAX_CODE_CHARS, PHRASE_BOOK_FILE, Phrase, PhraseBook, VOICE_CALIB_GROUP,
 };
-pub use phrase_sync::{SyncedPhrases, merged_custom_phrases};
+pub use phrase_sync::{SyncedPhrase, SyncedPhrases, merged_custom_phrases};
 pub use usage_stats::{USAGE_FILE, UsageStats, figures};
 pub use vocabulary_book::{VocabularyBook, VocabularyEntry};
 pub use voice_lexicon::{

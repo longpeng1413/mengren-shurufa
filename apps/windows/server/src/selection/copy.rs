@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardSequenceNumber, GetOpenClipboardWindow, OpenClipboard, RegisterClipboardFormatW,
-    SetClipboardData,
+    GetClipboardSequenceNumber, GetOpenClipboardWindow, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -25,7 +25,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_C, VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, HWND_MESSAGE, WINDOW_EX_STYLE,
+    WINDOW_STYLE,
 };
 use windows::core::w;
 
@@ -68,17 +69,27 @@ fn sensitive_formats() -> [u32; 4] {
 }
 
 /// 取选中文字；没复制到、修饰键一直按着或剪贴板打不开时回 `None`。
-pub(super) fn copied_text(max_chars: usize) -> Option<String> {
+pub(super) fn copied_text(target: HWND, max_chars: usize) -> Option<String> {
     if !wait_for_modifiers() {
         tracing::info!("selection copy skipped: modifiers still held");
+        return None;
+    }
+    if !copy_allowed(target) {
         return None;
     }
     let owner = MessageWindow::new()?;
     let saved = Saved::capture(owner.0)?;
     let before = unsafe { GetClipboardSequenceNumber() };
+    if !copy_allowed(target) {
+        return None;
+    }
     send_copy(VK_INSERT, KEYEVENTF_EXTENDEDKEY);
     if !clipboard_changed(before) {
         // Flutter 等不认 Ctrl+Insert：再试 Ctrl+C。终端里 Ctrl+C 是中断正在跑的程序，绝不发
+        if !copy_allowed(target) {
+            tracing::info!("Selection copy stopped because the target changed or became private");
+            return None;
+        }
         if super::target::terminal_in_front() {
             tracing::info!(
                 "selection copy: Ctrl+Insert copied nothing; terminal in front, no Ctrl+C"
@@ -94,9 +105,13 @@ pub(super) fn copied_text(max_chars: usize) -> Option<String> {
     }
     // 有的应用分几次写入多种格式，稍等它写完
     thread::sleep(Duration::from_millis(40));
-    let text = read_text(owner.0, max_chars);
-    saved.restore(owner.0);
-    text
+    read_text(owner.0, target, max_chars, &saved)
+}
+
+fn copy_allowed(target: HWND) -> bool {
+    !target.is_invalid()
+        && !crate::lookup::is_private()
+        && unsafe { GetForegroundWindow() } == target
 }
 
 fn wait_for_modifiers() -> bool {
@@ -167,11 +182,25 @@ fn open(owner: HWND, patience: Duration) -> bool {
     }
 }
 
-fn read_text(owner: HWND, max_chars: usize) -> Option<String> {
+fn read_text(owner: HWND, target: HWND, max_chars: usize, saved: &Saved) -> Option<String> {
     if !open(owner, READ_PATIENCE) {
+        saved.restore(owner);
         return None;
     }
-    let text = unsafe {
+    let text = if sensitive_clipboard() || !copy_allowed(target) {
+        None
+    } else {
+        read_unicode_text()
+    };
+    // 敏感格式检查、清空与还原在同一次持锁期间完成。
+    saved.restore_open();
+    let text = text?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.chars().take(max_chars).collect())
+}
+
+fn read_unicode_text() -> Option<String> {
+    unsafe {
         GetClipboardData(CF_UNICODETEXT).ok().and_then(|handle| {
             let memory = HGLOBAL(handle.0);
             let pointer = GlobalLock(memory).cast::<u16>();
@@ -185,11 +214,39 @@ fn read_text(owner: HWND, max_chars: usize) -> Option<String> {
             let _ = GlobalUnlock(memory);
             Some(text)
         })
-    };
-    let _ = unsafe { CloseClipboard() };
-    let text = text?;
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.chars().take(max_chars).collect())
+    }
+}
+
+/// 持有剪贴板时检查应用设置的敏感标记；两个允许类标记按 DWORD 读取。
+fn sensitive_clipboard() -> bool {
+    let formats = sensitive_formats();
+    for (index, format) in formats.into_iter().enumerate() {
+        if format == 0 || unsafe { IsClipboardFormatAvailable(format) }.is_err() {
+            continue;
+        }
+        if index < 2 {
+            return true;
+        }
+        let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+            return true;
+        };
+        let memory = HGLOBAL(handle.0);
+        let ptr = unsafe { GlobalLock(memory) }.cast::<u32>();
+        if ptr.is_null() {
+            return true;
+        }
+        let sensitive = unsafe { GlobalSize(memory) } < size_of::<u32>()
+            || unsafe { ptr.read_unaligned() } == 0;
+        if let Err(error) = unsafe { GlobalUnlock(memory) }
+            && error.code().is_err()
+        {
+            tracing::debug!(code = error.code().0, "Could not unlock clipboard marker");
+        }
+        if sensitive {
+            return true;
+        }
+    }
+    false
 }
 
 /// 复制前的剪贴板内容（按格式存字节）。
@@ -259,12 +316,25 @@ impl Saved {
             tracing::warn!("cannot reopen the clipboard to restore it");
             return;
         }
+        self.restore_open();
+    }
+
+    fn restore_open(&self) {
         unsafe {
-            let _ = EmptyClipboard();
-            for (format, bytes) in &self.0 {
-                put(*format, bytes);
+            match EmptyClipboard() {
+                Ok(()) => {
+                    for (format, bytes) in &self.0 {
+                        put(*format, bytes);
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    code = error.code().0,
+                    "Could not clear copied clipboard content"
+                ),
             }
-            let _ = CloseClipboard();
+            if let Err(error) = CloseClipboard() {
+                tracing::warn!(code = error.code().0, "Could not close restored clipboard");
+            }
         }
         tracing::info!(
             formats = self.0.len(),

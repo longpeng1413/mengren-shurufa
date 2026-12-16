@@ -92,46 +92,84 @@ fn run(commands: Receiver<Command>) {
             Command::Start if !should_hide() => animate(&commands),
             // 发送失败没有 Start，直接亮一下红色告诉用户
             Command::Finish { success: false } if !should_hide() => {
-                let strips = Strips::create();
-                close(&strips, BLUE, false, 0.0, false);
+                let mut strips = Strips::create();
+                close(&mut strips, BLUE, false, 0.0, false);
             }
             _ => {}
         }
     }
 }
 
-fn animate(commands: &Receiver<Command>) {
-    let strips = Strips::create();
-    let animated = animations_on();
-    let started = Instant::now();
-    let mut heard = started;
-    let mut target = BLUE;
-    let mut color = BLUE;
-    let mut result = None;
-    loop {
-        match commands.recv_timeout(FRAME) {
-            Ok(Command::Start) => heard = Instant::now(),
-            Ok(Command::Speed(speed)) => {
-                heard = Instant::now();
+/// 动画线程收到的命令累积出的状态；同类命令只留最后一次的效果。
+struct Flow {
+    heard: Instant,
+    target: [f32; 3],
+    result: Option<bool>,
+}
+
+impl Flow {
+    fn new(started: Instant) -> Self {
+        Self {
+            heard: started,
+            target: BLUE,
+            result: None,
+        }
+    }
+
+    fn apply(&mut self, command: Command, now: Instant) {
+        match command {
+            Command::Start => {
+                self.heard = now;
+                self.result = None;
+            }
+            Command::Speed(speed) => {
+                self.heard = now;
                 if speed > 0 {
-                    target = speed_color(speed);
+                    self.target = speed_color(speed);
                 }
             }
-            Ok(Command::Finish { success }) => result = Some(success),
+            Command::Finish { success } => self.result = Some(success),
+        }
+    }
+
+    /// 醒来后把通道里积压的命令一次收掉，只按最后的状态画。
+    fn fold_pending(&mut self, commands: &Receiver<Command>, now: Instant) {
+        while let Ok(command) = commands.try_recv() {
+            self.apply(command, now);
+        }
+    }
+}
+
+fn animate(commands: &Receiver<Command>) {
+    let mut strips = Strips::create();
+    let animated = animations_on();
+    let started = Instant::now();
+    let mut flow = Flow::new(started);
+    let mut color = BLUE;
+    let mut next = started + FRAME;
+    loop {
+        match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(command) => flow.apply(command, Instant::now()),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        flow.fold_pending(commands, Instant::now());
         let elapsed = started.elapsed().as_secs_f32();
-        if result.is_none() && heard.elapsed() > STALL_LIMIT {
-            result = Some(false);
+        if flow.result.is_none() && flow.heard.elapsed() > STALL_LIMIT {
+            flow.result = Some(false);
         }
-        if let Some(success) = result
+        if let Some(success) = flow.result
             && started.elapsed() >= MIN_FLOW
         {
-            close(&strips, color, success, elapsed, animated);
+            close(&mut strips, color, success, elapsed, animated);
             return;
         }
-        color = mix(color, target, 0.12);
+        let now = Instant::now();
+        if now < next {
+            continue;
+        }
+        next = now + FRAME;
+        color = mix(color, flow.target, 0.12);
         // 刚亮起时淡入
         let strength = (elapsed / 0.2).min(1.0);
         strips.draw(color, if animated { elapsed } else { 0.0 }, strength);
@@ -139,7 +177,7 @@ fn animate(commands: &Receiver<Command>) {
 }
 
 /// 转成结果的颜色，再收起。
-fn close(strips: &Strips, from: [f32; 3], success: bool, time: f32, animated: bool) {
+fn close(strips: &mut Strips, from: [f32; 3], success: bool, time: f32, animated: bool) {
     let (result, duration) = if success {
         (GREEN, CLOSE_TIME)
     } else {
@@ -178,7 +216,11 @@ fn closing_strength(progress: f32, success: bool) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
+
     use super::{BLUE, CYAN, VIOLET, closing_strength, speed_color};
+    use super::{Command, Flow};
 
     #[test]
     fn color_follows_speed() {
@@ -195,5 +237,32 @@ mod tests {
         let failure = |p: f32| closing_strength(p, false);
         assert!(failure(0.0) < 0.01 && failure(0.5) < 0.01 && failure(1.0) < 0.01);
         assert!(failure(0.25) > 0.9 && failure(0.75) > 0.6);
+    }
+
+    #[test]
+    fn pending_speed_commands_fold_to_the_newest_target() {
+        let (sender, receiver) = channel();
+        for speed in [1, 1_000_000, 50_000_000, 2_000_000] {
+            sender.send(Command::Speed(speed)).unwrap();
+        }
+        drop(sender);
+        let now = Instant::now();
+        let mut flow = Flow::new(now);
+        flow.fold_pending(&receiver, now);
+        assert_eq!(flow.target, CYAN);
+        assert!(flow.result.is_none());
+    }
+
+    #[test]
+    fn a_new_start_clears_an_earlier_result() {
+        let now = Instant::now();
+        let mut flow = Flow::new(now);
+        flow.apply(Command::Finish { success: false }, now);
+        assert_eq!(flow.result, Some(false));
+        flow.apply(Command::Start, now);
+        assert!(flow.result.is_none());
+        flow.apply(Command::Finish { success: true }, now);
+        flow.apply(Command::Start, now);
+        assert!(flow.result.is_none());
     }
 }

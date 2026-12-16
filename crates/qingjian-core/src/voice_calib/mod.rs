@@ -15,6 +15,7 @@ mod tests;
 
 pub use calibrate::calibrate_text;
 pub use lexicon::VoiceLexicon;
+pub(crate) use lexicon::push_prompt_hotword;
 pub use pinyin::CharPinyinMap;
 
 use std::time::{Duration, Instant};

@@ -10,6 +10,7 @@ use crate::voice::VoiceSettings;
 impl Session {
     /// 按设置页「语音识别」那份换识别方；`None`（没配）退回 `NoTranscriber`。
     pub fn set_voice(&mut self, settings: Option<&VoiceSettings>) {
+        crate::voice::set_active_offline(settings.and_then(VoiceSettings::offline));
         let calib = settings.map_or_else(
             VoiceCalibrationConfig::default,
             VoiceSettings::calibration_config,
@@ -38,20 +39,31 @@ impl Session {
 
     /// Rust 侧的识别方能不能用；壳据此决定走不走这条路。
     pub fn voice_available(&self) -> bool {
-        self.transcriber.available()
+        !self.engine.is_private() && self.transcriber.available()
     }
 
     pub fn voice_start(&mut self, sample_rate: u32) {
-        let hotwords = load_voice_lexicon(&self.user_dir).prompt_hotwords(25);
+        if self.engine.is_private() {
+            return;
+        }
+        let hotwords = self
+            .engine
+            .voice_hotwords(qingjian_core::Engine::DEFAULT_VOICE_HOTWORDS);
         self.transcriber.set_hotwords(&hotwords);
         self.transcriber.start(sample_rate);
     }
 
     pub fn voice_feed(&mut self, samples: &[i16]) {
+        if self.engine.is_private() {
+            return;
+        }
         self.transcriber.feed(samples);
     }
 
     pub fn voice_finish(&mut self) {
+        if self.engine.is_private() {
+            return;
+        }
         self.transcriber.finish();
     }
 
@@ -60,6 +72,9 @@ impl Session {
     }
 
     pub fn poll_voice(&mut self) -> Option<TranscriptEvent> {
+        if self.engine.is_private() {
+            return None;
+        }
         let event = self.transcriber.poll()?;
         Some(match event {
             TranscriptEvent::Partial(text) => {
@@ -71,6 +86,9 @@ impl Session {
 
     /// 识别出的一段文字上屏：Core 转繁体、记历史与统计。组句中（壳没先落下）把敲的字母原样落在前面。
     pub fn commit_voice(&mut self, text: &str) -> Frame {
+        if self.engine.is_private() {
+            return self.refresh(String::new());
+        }
         let mut commit = if self.engine.composition().is_empty() {
             String::new()
         } else {

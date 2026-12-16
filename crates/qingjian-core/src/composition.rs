@@ -189,6 +189,11 @@ impl Composition {
         self.cursor = self.buffer.len();
     }
 
+    pub(crate) fn erase(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.buffer);
+        self.clear();
+    }
+
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.shifted.clear();

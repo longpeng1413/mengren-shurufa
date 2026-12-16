@@ -41,9 +41,7 @@ pub fn common(user_dir: &Path, group: &str) -> Vec<String> {
 
 /// 面板里点了一格：记一次，下次打开面板时排进「常用」。
 pub fn record_use(user_dir: &Path, item: &str) {
-    if let Err(error) = PanelUsage::open(user_dir).record(item) {
-        tracing::warn!(%error, "面板使用记录写不进去");
-    }
+    PanelUsage::record_in_background(user_dir, item.to_owned());
 }
 
 #[cfg(test)]

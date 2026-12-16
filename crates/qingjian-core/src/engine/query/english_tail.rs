@@ -147,14 +147,6 @@ impl Engine {
         let comparable = |c: &Conversion| c.static_score - c.penalty;
         let mixed = comparable(&head) + tail.log_prob - ENGLISH_SWITCH_PENALTY;
         let plain_score = comparable(&plain);
-        tracing::debug!(
-            word = %tail.word,
-            head = %head.text, head = comparable(&head),
-            plain = %plain.text, plain = plain_score,
-            tail_log_prob = tail.log_prob, mixed,
-            wins = mixed > plain_score,
-            "混输比分"
-        );
         mixed > plain_score
     }
 

@@ -481,6 +481,7 @@
     <string name="private_input_empty">尚未收到可填入的私密内容，或内容已使用、已失效。请确认发送端的投递结果。</string>
     <string name="private_input_unavailable">请开启私密接收，在解锁后的输入框中使用私密输入。</string>
     <string name="private_input_failed">输入失败，私密内容已清除，请重新发送。</string>
+    <string name="private_input_fill_failed">输入失败，私密内容仍保留，请重新点填入。</string>
     <string name="private_receive_enabled">接收设备私密内容</string>
     <string name="private_receive_note">仅在解锁时接收，内存保留两分钟。需要填写时点击键盘上方提示；无需提前准备。灭屏或关闭接收即清除。</string>
     <string name="private_fill_hint">私密内容已到 · 点此直接填入</string>

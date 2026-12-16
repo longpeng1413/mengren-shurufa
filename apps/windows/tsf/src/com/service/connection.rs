@@ -13,9 +13,11 @@ impl TextService_Impl {
     pub(super) fn connect(&self) {
         let session = crate::com::session_id();
         let app = crate::com::host_app_name();
+        use crate::ClientError;
+        use qingjian_ipc::protocol::CodecError;
         let connected = connect_default()
-            .map_err(|e| e.to_string())
-            .and_then(|stream| EngineClient::open(stream, session, app).map_err(|e| e.to_string()));
+            .map_err(|error| ClientError::Codec(CodecError::Io(error)))
+            .and_then(|stream| EngineClient::open(stream, session, app));
         match connected {
             Ok((client, input)) => {
                 *self.engine.borrow_mut() = Some(client);
@@ -28,15 +30,19 @@ impl TextService_Impl {
             }
             Err(error) => {
                 self.last_connect_failure.set(Some(Instant::now()));
-                log(&format!(
+                log(format_args!(
                     "连 Server 失败（qingjian-server 没起？）: {error}"
                 ));
                 // Server 只在登录时由「启动」文件夹拉起，中途挂了以前只能等下次登录；
                 // 这里自己起一次（进程内冷却 + 跨进程互斥体，不会砸出一串 Server）。
-                match launch::launch_server() {
+                let timed_out = matches!(&error, ClientError::Codec(CodecError::Io(io))
+                    if io.kind() == std::io::ErrorKind::TimedOut || io.raw_os_error() == Some(121));
+                let outcome = launch::launch_server();
+                if matches!(outcome, launch::LaunchOutcome::Requested) && !timed_out {
+                    self.last_connect_failure.set(None);
+                }
+                match outcome {
                     launch::LaunchOutcome::Requested | launch::LaunchOutcome::InFlight => {
-                        // 不等 RECONNECT_INTERVAL：Server 一百多毫秒就监听管道，下一键就该连上。
-                        self.last_connect_failure.set(None);
                         // 拉起在路上：给一小段宽限继续吞拼音键。只在这次断连里记一次（`is_none` 挡住），
                         // 别让每 5 秒一次的重试把宽限无限续下去——宽限到点必须真的放行。
                         if self.launch_grace_until.get().is_none() {
@@ -84,10 +90,12 @@ impl TextService_Impl {
         connected
     }
 
-    /// 转发失败后断开，下一键重连。
+    /// 转发或轮询超时/失败后断开连接并记录退避时间戳，清掉拉起吞键宽限，让后续按键在退避期内立即放行给宿主。
     pub(super) fn disconnect(&self) {
         *self.engine.borrow_mut() = None;
-        self.last_connect_failure.set(None);
+        self.last_connect_failure.set(Some(Instant::now()));
+        self.launch_grace_until.set(None);
         self.shared.end_composing();
+        self.refresh_poll_timer();
     }
 }

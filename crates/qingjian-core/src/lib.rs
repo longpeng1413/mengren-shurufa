@@ -4,6 +4,8 @@
 //! 平台层（IMK / TSF / IBus-Fcitx）只负责把按键喂给 [`Engine`]、把候选画出来。
 //! 判断标准：换掉 IMK 换成 TSF，不应该需要改这里的任何一行。
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::wildcard_imports))]
+
 pub use qingjian_code as code;
 
 pub mod calculation;
@@ -21,6 +23,7 @@ pub mod fuzzy;
 pub mod history;
 mod i18n;
 pub mod japanese;
+pub mod log_secrets;
 pub mod nine_key;
 pub mod panel;
 pub mod parser;

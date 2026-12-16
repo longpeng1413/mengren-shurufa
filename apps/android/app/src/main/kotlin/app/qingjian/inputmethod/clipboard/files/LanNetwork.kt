@@ -2,7 +2,10 @@ package app.qingjian.inputmethod.clipboard.files
 
 import android.content.Context
 import android.net.*
+import android.os.Handler
+import android.os.Looper
 import app.qingjian.inputmethod.core.Native
+import app.qingjian.inputmethod.clipboard.sync.ClipboardSync
 import java.net.Inet4Address
 import org.json.JSONArray
 import org.json.JSONObject
@@ -10,11 +13,13 @@ import org.json.JSONObject
 /** 只公布当前默认物理网络及内核路由，VPN、蜂窝、无网络均立即撤销。 */
 internal object LanNetwork {
     private var manager: ConnectivityManager? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val reconnect = Runnable { ClipboardSync.reconnect() }
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = refresh()
-        override fun onLost(network: Network) = refresh()
-        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = refresh()
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = refresh()
+        override fun onAvailable(network: Network) = networkChanged()
+        override fun onLost(network: Network) = networkChanged()
+        override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) = networkChanged()
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = networkChanged()
     }
 
     @Synchronized fun start(context: Context) {
@@ -25,13 +30,22 @@ internal object LanNetwork {
     }
 
     @Synchronized fun stop() {
+        main.removeCallbacks(reconnect)
         runCatching { manager?.unregisterNetworkCallback(callback) }
         manager = null
-        Native.lanFileNetwork("")
+        runCatching { Native.lanFileNetwork("") }
     }
 
+    /** 只同步局域网文件路由，不触发重连。 */
     @Synchronized fun refresh() {
-        Native.lanFileNetwork(runCatching { snapshot() }.getOrNull().orEmpty())
+        runCatching { Native.lanFileNetwork(runCatching { snapshot() }.getOrNull().orEmpty()) }
+    }
+
+    @Synchronized private fun networkChanged() {
+        refresh()
+        if (manager == null) return
+        main.removeCallbacks(reconnect)
+        main.postDelayed(reconnect, RECONNECT_DEBOUNCE_MS)
     }
 
     private fun snapshot(): String? {
@@ -58,9 +72,11 @@ internal object LanNetwork {
         val routes = JSONArray()
         link.routes.filter { it.destination.address is Inet4Address }.forEach {
             routes.put(JSONArray().put(it.destination.address.hostAddress).put(it.destination.prefixLength)
-                .put(it.`interface` == link.interfaceName && (it.gateway == null || it.gateway!!.isAnyLocalAddress)))
+                .put(it.`interface` == link.interfaceName && (it.gateway?.isAnyLocalAddress ?: true)))
         }
         return JSONObject().put("handle",net.networkHandle).put("local",JSONArray(link.linkAddresses.map { it.address }
             .filterIsInstance<Inet4Address>().map { it.hostAddress })).put("routes",routes).toString()
     }
+
+    private const val RECONNECT_DEBOUNCE_MS = 1_500L
 }

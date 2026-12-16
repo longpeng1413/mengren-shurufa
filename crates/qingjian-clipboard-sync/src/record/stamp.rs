@@ -2,6 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// 对端时钟最多允许领先本机这么多；再远就按本机当前时刻加这个值参与排序。
+pub const MAX_FUTURE_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// 把远端时间钳到本机 `now + 5min` 以内，避免错误时钟把本机新内容永远压在后面。
+pub fn clamp_future_time(at: i64, now: i64) -> i64 {
+    at.min(now.saturating_add(MAX_FUTURE_SKEW_MS))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stamp {
     pub id: String,

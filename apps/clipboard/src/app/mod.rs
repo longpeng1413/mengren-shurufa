@@ -1,5 +1,6 @@
 //! 面板的状态与消息：后台线程送来的复制与快捷键在 `wake` 里处理，选中一条就藏起面板、粘贴回原窗口。
 
+mod cache;
 mod devices;
 mod editing;
 mod items;
@@ -9,18 +10,16 @@ mod phrases;
 mod signal;
 mod window;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bamboo_slip::tiny_skia::Pixmap;
-use bamboo_slip::{Accent, FamilyId, TextEdit, WindowCommand};
-use qingjian_clipboard::{
-    ClipFilter, ClipItem, ClipKind, ClipSettings, ClipStore, Edge, FORMAT_FILE_SIZE,
-    FORMAT_THUMBNAIL, format_size,
-};
+use bamboo_slip::{Accent, FamilyId, TextEdit, Waker, WindowCommand};
+use qingjian_clipboard::{ClipFilter, ClipItem, ClipSettings, ClipStore, ClipboardError, Edge};
 
 use crate::link::{Pairing, SyncLink};
 use crate::system::{self, Neon, Signal};
@@ -32,10 +31,22 @@ pub use message::Message;
 /// 面板最多列多少条，再多靠搜索。
 const SHOWN_ITEMS: usize = 200;
 
+/// 后台缓存线程失败或断开后至少隔这么久再重建，数据库持续不可用时不会每次刷新都起线程。
+const CACHE_RESTART_DELAY: Duration = Duration::from_secs(2);
+
 pub struct ClipboardApp {
     pub(crate) showing_phrases: bool,
     pub(crate) phrases: Vec<qingjian_learning::Phrase>,
     store: ClipStore,
+    database: PathBuf,
+    cache: Option<cache::Cache>,
+    /// 后台缓存线程停了的时候按它重新拉起。
+    waker: Option<Waker>,
+    /// 后台缓存线程失败或断开后，最早什么时候可以重建。
+    cache_restart_at: Option<Instant>,
+    /// 每次查询递增；后台回包按它丢弃过期的。
+    query_generation: u64,
+    warm_items: Arc<[ClipItem]>,
 
     edge: Edge,
 
@@ -54,7 +65,7 @@ pub struct ClipboardApp {
 
     pub(crate) filter: ClipFilter,
 
-    pub(crate) items: Vec<ClipItem>,
+    pub(crate) items: Arc<[ClipItem]>,
 
     pub(crate) selected: usize,
 
@@ -69,7 +80,7 @@ pub struct ClipboardApp {
     pub(crate) size_labels: HashMap<String, String>,
 
     /// 来源程序的图标，按程序路径；取不到的也记下，不反复取。
-    pub(crate) icons: HashMap<String, Option<Arc<Pixmap>>>,
+    pub(crate) icons: RefCell<HashMap<String, Option<Arc<Pixmap>>>>,
 
     pub(crate) mono: FamilyId,
 
@@ -140,6 +151,12 @@ impl ClipboardApp {
             showing_phrases: false,
             phrases: Vec::new(),
             store,
+            database: database.to_owned(),
+            cache: None,
+            waker: None,
+            cache_restart_at: None,
+            query_generation: 0,
+            warm_items: Arc::default(),
             link: SyncLink::new(database, config.as_deref()),
             neon: Neon::spawn(),
             neon_on: settings.sync_neon,
@@ -157,13 +174,13 @@ impl ClipboardApp {
             signals: None,
             search: TextEdit::new(""),
             filter: ClipFilter::All,
-            items: Vec::new(),
+            items: Arc::default(),
             selected: 0,
             menu: None,
             editing: None,
             thumbnails: HashMap::new(),
             size_labels: HashMap::new(),
-            icons: HashMap::new(),
+            icons: RefCell::new(HashMap::new()),
             mono: FamilyId::default(),
             icon_font: FamilyId::default(),
             ui_font: FamilyId::default(),
@@ -180,12 +197,67 @@ impl ClipboardApp {
     }
 
     fn reload(&mut self) {
-        let anchor = self.items.get(self.selected).map(|item| item.id.clone());
-        self.items = self
+        self.query_generation = self.query_generation.wrapping_add(1);
+        let generation = self.query_generation;
+        if let Some(cache) = &self.cache
+            && cache.query(self.search.text(), self.filter, generation)
+        {
+            return;
+        }
+        if self.cache.is_some() {
+            tracing::warn!("Clipboard cache worker stopped; reading synchronously");
+            self.cache_stopped();
+        }
+        let result = self
             .store
-            .search(self.search.text(), self.filter, SHOWN_ITEMS)
-            .inspect_err(|error| tracing::warn!(%error, "clipboard search failed"))
-            .unwrap_or_default();
+            .search(self.search.text(), self.filter, SHOWN_ITEMS);
+        self.accept_search(result);
+        self.respawn_cache();
+    }
+
+    /// 主线程同步查询的兜底：失败时保留现有列表，不清空面板。
+    fn accept_search(&mut self, result: std::result::Result<Vec<ClipItem>, ClipboardError>) -> bool {
+        match result {
+            Ok(items) => {
+                self.accept_items(items.into());
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Clipboard synchronous search failed");
+                false
+            }
+        }
+    }
+
+    fn cache_stopped(&mut self) {
+        self.cache = None;
+        self.cache_restart_at = Some(Instant::now() + CACHE_RESTART_DELAY);
+    }
+
+    /// 后台缓存线程不在时按冷却时间重建。
+    fn respawn_cache(&mut self) {
+        if self.database == Path::new(":memory:") {
+            return;
+        }
+        let now = Instant::now();
+        if self.cache_restart_at.is_some_and(|at| now < at) {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        match cache::Cache::spawn(self.database.clone(), waker) {
+            Some(cache) => {
+                self.cache = Some(cache);
+                self.cache_restart_at = None;
+            }
+            None => self.cache_restart_at = Some(now + CACHE_RESTART_DELAY),
+        }
+    }
+
+    fn accept_items(&mut self, items: Arc<[ClipItem]>) {
+        let anchor = self.items.get(self.selected).map(|item| item.id.clone());
+        self.items = items;
         self.selected = anchor
             .as_ref()
             .and_then(|id| self.items.iter().position(|item| item.id == *id))
@@ -197,52 +269,17 @@ impl ClipboardApp {
                 self.menu = None;
             }
         }
-        // 删掉、清空了的缩略图不留在内存里
-        let items = &self.items;
-        self.thumbnails
-            .retain(|id, _| items.iter().any(|item| item.id == *id));
-        self.load_assets();
     }
 
-    /// 卡片要用的缩略图与图标放在内存里，建树时不碰磁盘。
-    fn load_assets(&mut self) {
-        for item in &self.items {
-            if item.kind == ClipKind::Image && !self.thumbnails.contains_key(&item.id) {
-                let thumbnail = self
-                    .store
-                    .format(&item.id, FORMAT_THUMBNAIL)
-                    .ok()
-                    .flatten()
-                    .and_then(|png| Pixmap::decode_png(&png).ok());
-                if let Some(thumbnail) = thumbnail {
-                    self.thumbnails.insert(item.id.clone(), Arc::new(thumbnail));
-                }
-            }
-            if item.kind == ClipKind::Image && !self.size_labels.contains_key(&item.id) {
-                let info = self.store.image_info(&item.id).ok().flatten();
-                if let Some((width, height, size)) = info {
-                    self.size_labels.insert(
-                        item.id.clone(),
-                        format!("{width} × {height} · {}", format_size(size)),
-                    );
-                }
-            }
-            if item.kind == ClipKind::Files && !self.size_labels.contains_key(&item.id) {
-                let size = self
-                    .store
-                    .format(&item.id, FORMAT_FILE_SIZE)
-                    .ok()
-                    .flatten()
-                    .and_then(|text| String::from_utf8(text).ok())
-                    .and_then(|text| text.parse::<u64>().ok());
-                if let Some(size) = size {
-                    self.size_labels.insert(item.id.clone(), format_size(size));
-                }
-            }
-            if !item.source.is_empty() && !self.icons.contains_key(&item.source) {
-                let icon = system::load_icon(&item.source).map(Arc::new);
-                self.icons.insert(item.source.clone(), icon);
-            }
+    pub(crate) fn request_assets(&self, item: &ClipItem) {
+        // macOS 的图标只能在主线程画，见视口里真正建出来的卡片按需取。
+        #[cfg(target_os = "macos")]
+        if !item.source.is_empty() && !self.icons.borrow().contains_key(&item.source) {
+            let icon = system::load_icon(&item.source).map(Arc::new);
+            self.icons.borrow_mut().insert(item.source.clone(), icon);
+        }
+        if let Some(cache) = &self.cache {
+            cache.assets(item);
         }
     }
 
@@ -298,45 +335,4 @@ pub(crate) fn now_millis() -> i64 {
 }
 
 #[cfg(all(test, windows))]
-mod tests {
-    use super::*;
-    use qingjian_clipboard::Capture;
-    #[test]
-    fn delete_from_open_menu_after_refresh_keeps_the_target_and_neighbor() {
-        let path = Path::new(":memory:");
-        let store = ClipStore::open(path, 100).unwrap();
-        let mut app = ClipboardApp::new(
-            store,
-            path,
-            system::Watch {
-                path: None,
-                settings: Default::default(),
-                managed: false,
-            },
-            None,
-            None,
-            false,
-        );
-        for (time, text) in [(1, "older"), (2, "target"), (3, "other")] {
-            app.store
-                .add(&Capture::text(text.into(), String::new(), vec![]), time)
-                .unwrap();
-        }
-        app.reload();
-        app.selected = 1;
-        app.menu = Some(OpenedMenu {
-            index: 1,
-            id: app.items[1].id.clone(),
-            position: (1., 1.),
-        });
-        app.store
-            .add(&Capture::text("incoming".into(), String::new(), vec![]), 4)
-            .unwrap();
-        app.reload();
-        assert_eq!(app.items[app.selected].text, "target");
-        app.pick_menu(menu::MENU_DELETE);
-        app.reload();
-        assert!(app.items.iter().all(|it| it.text != "target"));
-        assert_eq!(app.items[app.selected].text, "older");
-    }
-}
+mod tests;

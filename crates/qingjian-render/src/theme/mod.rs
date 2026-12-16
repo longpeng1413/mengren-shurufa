@@ -34,6 +34,20 @@ use file::{ColorRef, FontRef, LockedAppearance, SCHEMA, ThemeFile};
 /// 内置主题编进程序的图片：主题里写的路径与文件内容。
 type EmbeddedFiles = &'static [(&'static str, &'static [u8])];
 
+#[cfg(feature = "embedded-theme-images")]
+macro_rules! embedded_theme_images {
+    ($($item:expr),* $(,)?) => {
+        &[$($item),*]
+    };
+}
+
+#[cfg(not(feature = "embedded-theme-images"))]
+macro_rules! embedded_theme_images {
+    ($($item:tt)*) => {
+        &[]
+    };
+}
+
 /// 内置主题：id、源文件与图片，按设置界面列出的顺序；第一个是缺省主题。
 const BUILTINS: [(&str, &str, EmbeddedFiles); 9] = [
     (
@@ -60,7 +74,7 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 9] = [
     (
         "sakura",
         include_str!("../../themes/sakura/theme.json"),
-        &[
+        embedded_theme_images![
             (
                 "images/character.png",
                 include_bytes!("../../themes/sakura/images/character.png"),
@@ -114,7 +128,7 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 9] = [
     (
         "dafeiyu",
         include_str!("../../themes/dafeiyu/theme.json"),
-        &[
+        embedded_theme_images![
             (
                 "images/girl-side.png",
                 include_bytes!("../../themes/dafeiyu/images/girl-side.png"),
@@ -176,7 +190,7 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 9] = [
     (
         "miku",
         include_str!("../../themes/miku/theme.json"),
-        &[
+        embedded_theme_images![
             (
                 "images/miku-side.png",
                 include_bytes!("../../themes/miku/images/miku-side.png"),
@@ -238,7 +252,7 @@ const BUILTINS: [(&str, &str, EmbeddedFiles); 9] = [
     (
         "bocchi",
         include_str!("../../themes/bocchi/theme.json"),
-        &[
+        embedded_theme_images![
             (
                 "images/amp.png",
                 include_bytes!("../../themes/bocchi/images/amp.png"),
@@ -454,6 +468,16 @@ impl Theme {
         self.families.style(name).map(|spec| spec.size)
     }
 
+    /// 当前用的是深色那一套值；锁定外观的主题不会跟着设置变。
+    pub fn is_dark(&self) -> bool {
+        self.dark
+    }
+
+    /// 设置里覆盖的字号；没填的用主题自己的。
+    pub fn text_sizes(&self) -> TextSizes {
+        self.sizes
+    }
+
     /// 主题 id。
     pub fn id(&self) -> &str {
         &self.file.meta.id
@@ -473,7 +497,6 @@ impl Theme {
         &self.file.meta.license
     }
 
-    /// 样式里写到的系统字族名（不含 `system`）。壳按名字查出字体文件，交给 [`crate::Renderer::load_theme_fonts`]。
     /// 主题变量按当前外观取的颜色（`surface`、`accent`…）；没有这个变量时为 `None`。
     /// 渲染器之外还要配色的地方用（手机壳的候选条底色、键盘）。
     pub fn variable(&self, name: &str) -> Option<Color> {
@@ -483,6 +506,7 @@ impl Theme {
             .map(|value| value.get(self.dark).0)
     }
 
+    /// 样式里写到的系统字族名（不含 `system`）。壳按名字查出字体文件，交给 [`crate::Renderer::load_theme_fonts`]。
     pub fn font_families(&self) -> Vec<String> {
         self.families.table().names()
     }
@@ -651,6 +675,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "embedded-theme-images")]
     #[test]
     fn builtin_images_are_all_embedded() {
         for theme in Theme::builtins() {
@@ -664,6 +689,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "embedded-theme-images")]
     #[test]
     fn user_theme_inherits_builtin_images() {
         let dir = std::env::temp_dir().join("qingjian-theme-inherits-sakura");

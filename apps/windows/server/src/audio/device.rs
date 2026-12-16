@@ -66,22 +66,23 @@ pub unsafe fn open() -> Result<OpenedDevice, CaptureError> {
 unsafe fn default_device(
     enumerator: &IMMDeviceEnumerator,
 ) -> Result<(IMMDevice, &'static str), CaptureError> {
-    let mut last = None;
-    for (role, label) in [(eConsole, "console"), (eCommunications, "communications")] {
-        match unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, role) } {
-            Ok(device) => return Ok((device, label)),
-            Err(error) => {
-                tracing::info!(role = label, hr = %hex(&error), "no default capture endpoint");
-                last = Some(error);
-            }
+    match unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eConsole) } {
+        Ok(device) => return Ok((device, "console")),
+        Err(error) => {
+            tracing::info!(role = "console", hr = %hex(&error), "no default capture endpoint")
         }
     }
-    let error = last.expect("at least one role was tried");
-    Err(CaptureError::from_windows(
-        "GetDefaultAudioEndpoint",
-        &error,
-        CaptureErrorKind::NoDevice,
-    ))
+    match unsafe { enumerator.GetDefaultAudioEndpoint(eCapture, eCommunications) } {
+        Ok(device) => Ok((device, "communications")),
+        Err(error) => {
+            tracing::info!(role = "communications", hr = %hex(&error), "no default capture endpoint");
+            Err(CaptureError::from_windows(
+                "GetDefaultAudioEndpoint",
+                &error,
+                CaptureErrorKind::NoDevice,
+            ))
+        }
+    }
 }
 
 unsafe fn activate(device: &IMMDevice) -> Result<IAudioClient, CaptureError> {

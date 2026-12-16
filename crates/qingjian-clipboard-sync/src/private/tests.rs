@@ -108,3 +108,79 @@ fn private_vault_peek_retains_until_consume_and_respects_id() {
     assert!(vault.consume(id2));
     assert!(vault.peek().is_none());
 }
+
+#[test]
+fn concurrent_long_and_fallback_private_is_consumed_once() {
+    use std::sync::{Arc, Barrier};
+
+    let vault = PrivateVault::default();
+    let barrier = Arc::new(Barrier::new(8));
+    let mut accepted = 0;
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for index in 0..8 {
+            let barrier = barrier.clone();
+            let vault = &vault;
+            workers.push(scope.spawn(move || {
+                barrier.wait();
+                vault.store_once(
+                    "peer-a",
+                    "attempt-1",
+                    Secret::new(format!("pw-{index}")).unwrap(),
+                    Duration::from_secs(120),
+                )
+            }));
+        }
+        for worker in workers {
+            accepted += usize::from(worker.join().unwrap());
+        }
+    });
+    assert_eq!(accepted, 1);
+    let (id, secret) = vault.peek().unwrap();
+    assert!(vault.consume(id));
+    assert!(vault.peek().is_none());
+    // 单次消费之后，同一次发送的长连接/回退重复帧仍不能复活。
+    assert!(!vault.store_once(
+        "peer-a",
+        "attempt-1",
+        Secret::new("late-copy".into()).unwrap(),
+        Duration::from_secs(120),
+    ));
+    assert!(!vault.pending());
+    assert!(vault.store_once(
+        "peer-b",
+        "attempt-1",
+        Secret::new("other-peer".into()).unwrap(),
+        Duration::from_secs(120),
+    ));
+    assert!(!secret.as_str().is_empty());
+}
+
+#[test]
+fn store_once_deduplicates_for_full_120s_lifetime() {
+    let vault = PrivateVault::default();
+    let t0 = std::time::Instant::now();
+    assert!(vault.store_once_at(
+        "peer-a",
+        "secret-1",
+        Secret::new("first".into()).unwrap(),
+        super::LIFETIME,
+        t0,
+    ));
+    // 60 秒仍在 120s 窗口内，必须去重拒绝
+    assert!(!vault.store_once_at(
+        "peer-a",
+        "secret-1",
+        Secret::new("dup-60s".into()).unwrap(),
+        super::LIFETIME,
+        t0 + Duration::from_secs(60),
+    ));
+    // 超过 120s 窗口后放行
+    assert!(vault.store_once_at(
+        "peer-a",
+        "secret-1",
+        Secret::new("after-120s".into()).unwrap(),
+        super::LIFETIME,
+        t0 + super::LIFETIME + Duration::from_secs(1),
+    ));
+}

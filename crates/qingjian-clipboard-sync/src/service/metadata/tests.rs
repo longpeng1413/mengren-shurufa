@@ -106,6 +106,23 @@ fn authenticated_rename_preserves_pair_identity_and_persists() {
 #[test]
 fn malformed_names_are_rejected_before_storage() {
     for name in [String::new(), "bad\nname".into(), "a".repeat(257)] {
-        assert!(!DeviceHello { version: 1, name }.valid());
+        assert!(
+            !DeviceHello {
+                version: 1,
+                name,
+                capabilities: 0,
+            }
+            .valid()
+        );
     }
+}
+
+#[test]
+fn hello_without_capabilities_is_the_v1_fallback() {
+    let legacy: DeviceHello = serde_json::from_str(r#"{"version":1,"name":"旧端"}"#).unwrap();
+    assert_eq!(legacy.capabilities, 0);
+    assert!(legacy.valid());
+    let modern: DeviceHello =
+        serde_json::from_str(r#"{"version":1,"name":"新端","capabilities":1}"#).unwrap();
+    assert_eq!(modern.capabilities & CAP_PHRASES_V2, CAP_PHRASES_V2);
 }

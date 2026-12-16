@@ -16,7 +16,7 @@ use std::io::{Read, Write};
 
 use crate::channel::{NOT_PAIRED, SecureChannel};
 use crate::error::SyncError;
-use crate::record::Stamp;
+use crate::record::{Stamp, clamp_future_time};
 use wire::{decode_record, encode_record};
 
 /// 主动发起的一方跑一轮，返回收到并记下了几条。
@@ -60,6 +60,11 @@ pub fn run_responder<S: Read + Write>(
 
 /// `remote` 里比本机新或本机没有的 id。本机没有的删除标记也要：别处删了的以后不该再被别的设备带回来。
 pub(crate) fn wanted(local: &[Stamp], remote: &[Stamp]) -> Vec<String> {
+    wanted_at(local, remote, now_millis())
+}
+
+pub(crate) fn wanted_at(local: &[Stamp], remote: &[Stamp], now: i64) -> Vec<String> {
+    let ceiling = now.saturating_add(crate::record::MAX_FUTURE_SKEW_MS);
     let local: HashMap<&str, &Stamp> = local
         .iter()
         .map(|stamp| (stamp.id.as_str(), stamp))
@@ -68,12 +73,26 @@ pub(crate) fn wanted(local: &[Stamp], remote: &[Stamp]) -> Vec<String> {
         .iter()
         .filter(|stamp| !stamp.forgotten)
         .filter(|stamp| {
-            local
-                .get(stamp.id.as_str())
-                .is_none_or(|own| stamp.newer_than(own))
+            let remote_at = clamp_future_time(stamp.at, now);
+            local.get(stamp.id.as_str()).is_none_or(|own| {
+                // 已被钳位到未来的同状态（或本机已遗忘）超界快时钟条目，不再随本机墙钟前进而在后续对账中重复拉取或复活。
+                if stamp.at > ceiling
+                    && own.at >= now
+                    && (own.deleted == stamp.deleted || (own.forgotten && !stamp.deleted))
+                {
+                    return false;
+                }
+                (remote_at, stamp.deleted) > (own.at, own.deleted)
+            })
         })
         .map(|stamp| stamp.id.clone())
         .collect()
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
 fn send_records<S: Read + Write>(
@@ -110,11 +129,12 @@ fn receive_records<S: Read + Write>(
         if message.is_empty() {
             continue;
         }
-        let record = decode_record(message)?;
+        let mut record = decode_record(message)?;
         let announced = remote.iter().any(|stamp| &stamp.id == id);
         if &record.stamp.id != id || !announced || !record.is_consistent() {
             return Err(SyncError::Protocol("record does not match".to_owned()));
         }
+        record.stamp.at = clamp_future_time(record.stamp.at, now_millis());
         replica.apply(record)?;
         applied += 1;
     }

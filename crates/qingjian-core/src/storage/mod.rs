@@ -6,6 +6,9 @@
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 临时文件的后缀：与目标同目录（改名不能跨文件系统），带进程号避免两个进程互相覆盖。
 fn temporary_path(path: &Path) -> PathBuf {
@@ -13,7 +16,8 @@ fn temporary_path(path: &Path) -> PathBuf {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    path.with_file_name(format!(".{name}.tmp-{}", std::process::id()))
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    path.with_file_name(format!(".{name}.tmp-{}-{sequence}", std::process::id()))
 }
 
 /// 原子地写 `path`：`write` 往缓冲写入端里写内容，写完 flush + fsync，再改名覆盖目标。
@@ -39,16 +43,20 @@ fn write_atomic_with(
     write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 ) -> io::Result<()> {
     let temporary = temporary_path(path);
+    let file = create(&temporary, private)?;
     let result = (|| {
-        let file = create(&temporary, private)?;
         let mut writer = BufWriter::new(file);
         write(&mut writer)?;
         writer.flush()?;
         writer.get_ref().sync_all()?;
+        drop(writer);
         fs::rename(&temporary, path)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
+    if result.is_err()
+        && let Err(error) = fs::remove_file(&temporary)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(kind = ?error.kind(), "Could not remove atomic write temporary file");
     }
     result
 }
@@ -56,7 +64,7 @@ fn write_atomic_with(
 /// 建临时文件；`private` 时权限 0600（非 Unix 平台没有这个概念，照常建）。
 fn create(path: &Path, private: bool) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    options.write(true).create_new(true);
     #[cfg(unix)]
     if private {
         use std::os::unix::fs::OpenOptionsExt;
@@ -107,7 +115,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .ends_with(&format!("tmp-{}", std::process::id()))
+                    .starts_with(&format!(".atomic.tsv.tmp-{}-", std::process::id()))
             })
             .collect();
         assert!(leftovers.is_empty(), "临时文件没清：{leftovers:?}");
@@ -123,7 +131,40 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "old\n");
-        assert!(!temporary_path(&path).exists());
+        assert_eq!(
+            fs::read_dir(path.parent().expect("parent"))
+                .expect("directory")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn concurrent_writers_publish_complete_files() {
+        let path = scratch("concurrent", "output");
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for byte in b'a'..=b'h' {
+                let (path, barrier) = (&path, &barrier);
+                scope.spawn(move || {
+                    write_atomic(path, |writer| {
+                        writer.write_all(&[byte; 4096])?;
+                        barrier.wait();
+                        writer.write_all(&[byte; 4096])
+                    })
+                    .expect("concurrent write");
+                });
+            }
+        });
+        let bytes = fs::read(&path).expect("published file");
+        assert_eq!(bytes.len(), 8192);
+        assert!(bytes.iter().all(|byte| *byte == bytes[0]));
+        assert_eq!(
+            fs::read_dir(path.parent().expect("parent"))
+                .expect("directory")
+                .count(),
+            1
+        );
     }
 
     #[cfg(unix)]

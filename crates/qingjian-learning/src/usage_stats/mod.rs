@@ -11,6 +11,10 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use jiff::civil::{Date, DateTime};
 use qingjian_core::storage::{read_text_lossy, write_atomic_str};
@@ -43,11 +47,21 @@ pub struct UsageStats {
 
     /// 有记录没追加进去（写失败），下次落盘整个重写。
     rewrite: bool,
+
+    failed: Arc<AtomicBool>,
+
+    /// 本实例是否向后台队列投递过待落盘的统计，`Drop` 时按需确保落盘。
+    pending_async: bool,
+}
+
+pub(crate) fn append_raw(path: &Path, lines: &str) -> std::io::Result<()> {
+    file::append(path, lines)
 }
 
 impl UsageStats {
     /// 读数据目录里的统计（不存在就从零开始，第一次上屏时建）；读不了就退回只在内存里数。
     pub fn open(dir: &Path) -> Self {
+        crate::persist::flush_blocking();
         let legacy = match read_text_lossy(&dir.join(LEGACY_USAGE_FILE)) {
             Ok(text) => text.as_deref().map(file::parse_days).unwrap_or_default(),
             Err(error) => {
@@ -65,14 +79,15 @@ impl UsageStats {
                     path: Some(path),
                     lines,
                     rewrite: false,
+                    failed: Arc::default(),
+                    pending_async: false,
                 }
             }
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "输入统计读不了，本次只在内存里数");
-                Self {
-                    legacy,
-                    ..Self::default()
-                }
+                let mut fallback = Self::default();
+                fallback.legacy = legacy;
+                fallback
             }
         }
     }
@@ -81,26 +96,27 @@ impl UsageStats {
         self.hours.is_empty() && self.legacy.is_empty()
     }
 
-    /// 记到某个时刻所在的那个小时（[`UsageMeter::record`] 记到现在），当场追加进文件。
+    /// 记到某个时刻所在的那个小时（[`UsageMeter::record`] 记到现在），经后台写后队列异步追加进文件，不阻塞热路径。
     pub fn record_at(&mut self, at: DateTime, usage: Usage) {
         if usage.is_empty() {
             return;
         }
         let key = (at.date(), at.hour() as u8);
         *self.hours.entry(key).or_default() += usage;
-        let Some(path) = &self.path else {
+        let Some(path) = self.path.clone() else {
             return;
         };
-        if self.rewrite {
+        if self.failed.swap(false, Ordering::AcqRel) || self.rewrite {
+            self.queue_snapshot(path);
             return;
         }
-        match file::append(path, &file::hour_line(key.0, key.1, &usage)) {
-            Ok(()) => self.lines += 1,
-            Err(error) => {
-                tracing::warn!(%error, "输入统计追加失败，下次落盘整个重写");
-                self.rewrite = true;
-            }
-        }
+        self.lines += 1;
+        self.pending_async = true;
+        let line = file::hour_line(key.0, key.1, &usage);
+        let hours_ref = &self.hours;
+        crate::persist::append_usage_async(path, line, Arc::clone(&self.failed), || {
+            file::render_hours(hours_ref)
+        });
     }
 
     /// 每天的用量（老的按天记录与按小时的合起来），按日期排好。
@@ -142,22 +158,55 @@ impl UsageStats {
         summary
     }
 
-    /// 追加失败过、或文件里重复的时段太多时，整理成一个时段一行重写；平时什么都不做。
+    /// 追加失败过、或文件里重复的时段太多时，整理成一个时段一行同步重写；平时先排空后台追加队列。
     pub fn save(&mut self) -> Result<(), LearningError> {
+        crate::persist::flush_blocking();
+        self.pending_async = false;
+        self.rewrite |= self.failed.swap(false, Ordering::AcqRel);
         let Some(path) = self.path.clone() else {
             return Ok(());
         };
         if !self.rewrite && self.lines < self.hours.len() + COMPACT_AFTER {
             return Ok(());
         }
-        let mut text = String::from(file::HEADER);
-        for ((date, hour), usage) in &self.hours {
-            text.push_str(&file::hour_line(*date, *hour, usage));
-        }
+        let text = file::render_hours(&self.hours);
         write_atomic_str(&path, &text)?;
         self.lines = self.hours.len();
         self.rewrite = false;
         Ok(())
+    }
+
+    /// 阻塞等待后台队列将本实例已记录的统计全部落盘。
+    pub fn flush_blocking(&mut self) {
+        if self.pending_async {
+            crate::persist::flush_blocking();
+            self.pending_async = false;
+        }
+        self.rewrite |= self.failed.swap(false, Ordering::AcqRel);
+        if (self.rewrite || self.lines >= self.hours.len() + COMPACT_AFTER)
+            && let Some(path) = self.path.clone()
+        {
+            self.queue_snapshot(path);
+            crate::persist::flush_blocking();
+            self.pending_async = false;
+            self.rewrite = self.failed.swap(false, Ordering::AcqRel);
+        }
+    }
+
+    fn queue_snapshot(&mut self, path: PathBuf) {
+        let text = file::render_hours(&self.hours);
+        crate::persist::write_usage_async(path, text, Arc::clone(&self.failed));
+        self.lines = self.hours.len();
+        self.rewrite = false;
+        self.pending_async = true;
+    }
+}
+
+impl Drop for UsageStats {
+    fn drop(&mut self) {
+        if self.pending_async || self.rewrite {
+            self.flush_blocking();
+        }
     }
 }
 
@@ -167,8 +216,14 @@ impl UsageMeter for UsageStats {
     }
 
     fn flush(&mut self) {
-        if let Err(error) = self.save() {
-            tracing::warn!(%error, "输入统计保存失败");
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if self.failed.swap(false, Ordering::AcqRel)
+            || self.rewrite
+            || self.lines >= self.hours.len() + COMPACT_AFTER
+        {
+            self.queue_snapshot(path);
         }
     }
 

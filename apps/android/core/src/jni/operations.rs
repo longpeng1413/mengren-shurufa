@@ -14,10 +14,12 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_push<'local>(
     handle: jlong,
     code_point: jint,
 ) -> jstring {
-    let Some(c) = u32::try_from(code_point).ok().and_then(char::from_u32) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| session.push(c))
+    crate::jni::jni_guard(|| {
+        let Some(c) = u32::try_from(code_point).ok().and_then(char::from_u32) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| session.push(c))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -26,7 +28,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_backspace<'loca
     _this: JObject<'local>,
     handle: jlong,
 ) -> jstring {
-    frame(env, handle, Session::backspace)
+    crate::jni::jni_guard(|| frame(env, handle, Session::backspace))
 }
 
 #[unsafe(no_mangle)]
@@ -36,10 +38,12 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_select<'local>(
     handle: jlong,
     index: jint,
 ) -> jstring {
-    let Ok(index) = usize::try_from(index) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| session.select(index))
+    crate::jni::jni_guard(|| {
+        let Ok(index) = usize::try_from(index) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| session.select(index))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -49,10 +53,12 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_moveCaret<'loca
     handle: jlong,
     index: jint,
 ) -> jstring {
-    let Ok(index) = usize::try_from(index) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| session.move_caret(index))
+    crate::jni::jni_guard(|| {
+        let Ok(index) = usize::try_from(index) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| session.move_caret(index))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -63,11 +69,13 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_selectTranslati
     index: jint,
     sense: jint,
 ) -> jstring {
-    let (Ok(index), Ok(sense)) = (usize::try_from(index), usize::try_from(sense)) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| {
-        session.select_translation(index, sense)
+    crate::jni::jni_guard(|| {
+        let (Ok(index), Ok(sense)) = (usize::try_from(index), usize::try_from(sense)) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| {
+            session.select_translation(index, sense)
+        })
     })
 }
 
@@ -78,10 +86,12 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_forget<'local>(
     handle: jlong,
     index: jint,
 ) -> jstring {
-    let Ok(index) = usize::try_from(index) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| session.forget(index))
+    crate::jni::jni_guard(|| {
+        let Ok(index) = usize::try_from(index) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| session.forget(index))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -90,7 +100,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_commitRaw<'loca
     _this: JObject<'local>,
     handle: jlong,
 ) -> jstring {
-    frame(env, handle, Session::commit_raw)
+    crate::jni::jni_guard(|| frame(env, handle, Session::commit_raw))
 }
 
 #[unsafe(no_mangle)]
@@ -99,7 +109,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clear<'local>(
     _this: JObject<'local>,
     handle: jlong,
 ) -> jstring {
-    frame(env, handle, Session::clear)
+    crate::jni::jni_guard(|| frame(env, handle, Session::clear))
 }
 
 #[unsafe(no_mangle)]
@@ -109,7 +119,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setNineKey<'loc
     handle: jlong,
     on: jboolean,
 ) -> jstring {
-    frame(env, handle, |session| session.set_nine_key(on != 0))
+    crate::jni::jni_guard(|| frame(env, handle, |session| session.set_nine_key(on != 0)))
 }
 
 #[unsafe(no_mangle)]
@@ -119,10 +129,12 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_pin<'local>(
     handle: jlong,
     alternative: JString<'local>,
 ) -> jstring {
-    let Ok(alternative) = env.get_string(&alternative).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| session.pin(&alternative))
+    crate::jni::jni_guard(|| {
+        let Ok(alternative) = env.get_string(&alternative).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| session.pin(&alternative))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -132,7 +144,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setEnglishMode<
     handle: jlong,
     on: jboolean,
 ) -> jstring {
-    frame(env, handle, |session| session.set_english_mode(on != 0))
+    crate::jni::jni_guard(|| frame(env, handle, |session| session.set_english_mode(on != 0)))
 }
 
 #[unsafe(no_mangle)]
@@ -142,10 +154,12 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_complete<'local
     handle: jlong,
     before_cursor: JString<'local>,
 ) -> jstring {
-    let Ok(before_cursor) = env.get_string(&before_cursor).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| session.complete(&before_cursor))
+    crate::jni::jni_guard(|| {
+        let Ok(before_cursor) = env.get_string(&before_cursor).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| session.complete(&before_cursor))
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -155,7 +169,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setZhuyin<'loca
     handle: jlong,
     on: jboolean,
 ) -> jstring {
-    frame(env, handle, |session| session.set_zhuyin(on != 0))
+    crate::jni::jni_guard(|| frame(env, handle, |session| session.set_zhuyin(on != 0)))
 }
 
 #[unsafe(no_mangle)]
@@ -164,7 +178,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_space<'local>(
     _this: JObject<'local>,
     handle: jlong,
 ) -> jstring {
-    frame(env, handle, Session::space)
+    crate::jni::jni_guard(|| frame(env, handle, Session::space))
 }
 
 #[unsafe(no_mangle)]
@@ -174,7 +188,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setJapanese<'lo
     handle: jlong,
     on: jboolean,
 ) -> jstring {
-    frame(env, handle, |session| session.set_japanese(on != 0))
+    crate::jni::jni_guard(|| frame(env, handle, |session| session.set_japanese(on != 0)))
 }
 
 #[unsafe(no_mangle)]
@@ -184,7 +198,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setTraditional<
     handle: jlong,
     on: jboolean,
 ) -> jstring {
-    frame(env, handle, |session| session.set_traditional(on != 0))
+    crate::jni::jni_guard(|| frame(env, handle, |session| session.set_traditional(on != 0)))
 }
 
 #[unsafe(no_mangle)]
@@ -195,11 +209,13 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setShuangpin<'l
     scheme: JString<'local>,
     raw_preedit: jboolean,
 ) -> jstring {
-    let Ok(scheme) = env.get_string(&scheme).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| {
-        session.set_shuangpin(&scheme, raw_preedit != 0)
+    crate::jni::jni_guard(|| {
+        let Ok(scheme) = env.get_string(&scheme).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| {
+            session.set_shuangpin(&scheme, raw_preedit != 0)
+        })
     })
 }
 
@@ -211,5 +227,5 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_setWubi<'local>
     on: jboolean,
     mixed: jboolean,
 ) -> jstring {
-    frame(env, handle, |session| session.set_wubi(on != 0, mixed != 0))
+    crate::jni::jni_guard(|| frame(env, handle, |session| session.set_wubi(on != 0, mixed != 0)))
 }

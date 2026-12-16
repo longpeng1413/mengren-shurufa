@@ -20,6 +20,7 @@ const VOCABULARY_FILE: &str = "user-vocab.tsv";
 /// 剪贴板历史（`clipboard.jsonl` 与图片）可能有密码、验证码一类内容，不导出，同 PC 导出日志时抹掉密钥；导入的词库是用户手上本来就有的文件，也不带。
 /// 返回 (压缩包里的名字, 路径)，按名字排。
 pub fn export_files(user_dir: &Path) -> Vec<(String, PathBuf)> {
+    qingjian_learning::flush_blocking();
     let Ok(entries) = std::fs::read_dir(user_dir) else {
         return Vec::new();
     };
@@ -41,6 +42,7 @@ pub fn export_files(user_dir: &Path) -> Vec<(String, PathBuf)> {
 /// `vocabulary` 是生词本与它的时间线（全部语言，同 PC 生词本页的「清空」）。输入统计、常用语、剪贴板、词库与设置不动。
 /// 返回删掉的文件数；没有的文件不算错，删不掉的记日志跳过。
 pub fn clear(user_dir: &Path, habits: bool, vocabulary: bool) -> usize {
+    qingjian_learning::flush_blocking();
     let mut targets = Vec::new();
     if habits {
         targets.extend(FrequencyLearner::files(&user_dir.join(FREQUENCY_FILE)));

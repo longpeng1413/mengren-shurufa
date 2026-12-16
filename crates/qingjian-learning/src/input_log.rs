@@ -1,11 +1,10 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use qingjian_core::{InputLogEntry, InputLogger};
 use serde::Serialize;
 
-/// 输入日志落盘：每条一行 JSON（jsonl），追加写，带本机时间戳。只写在这台电脑的数据目录里。
+/// 输入日志落盘：每条一行 JSON（jsonl），经后台写后队列异步追加，带本机时间戳。只写在这台电脑的数据目录里。
 ///
 /// 打不开文件时退化成不记（记一次警告），输入不受影响。
 #[derive(Debug)]
@@ -13,15 +12,12 @@ pub struct InputLog {
     /// 文件路径。
     path: PathBuf,
 
-    /// 打开的写入端；打不开为 `None`。
-    file: Option<BufWriter<File>>,
+    /// 文件是否可写启用。
+    enabled: bool,
 
-    /// 自上次 flush 后写了几条（攒几条再刷盘，别每次上屏都碰磁盘）。
-    pending: usize,
+    /// 是否有已投递后台待落盘的记录。
+    pending_async: bool,
 }
-
-/// 攒到这么多条就刷一次盘；停用输入法时也刷。
-const FLUSH_EVERY: usize = 20;
 
 /// 落盘的一行：时间戳 + 条目本身的字段。
 #[derive(Serialize)]
@@ -34,20 +30,21 @@ struct Line<'a> {
 }
 
 impl InputLog {
-    /// 追加模式打开（不存在就建）。
+    /// 追加模式探测打开（不存在就建），随后释放句柄交由后台单线程队列批量追加。
     pub fn open(path: impl Into<PathBuf>) -> Self {
+        crate::persist::flush_blocking();
         let path = path.into();
-        let file = match OpenOptions::new().create(true).append(true).open(&path) {
-            Ok(file) => Some(BufWriter::new(file)),
+        let enabled = match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(_) => true,
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "输入日志打不开，本次不记");
-                None
+                false
             }
         };
         Self {
             path,
-            file,
-            pending: 0,
+            enabled,
+            pending_async: false,
         }
     }
 
@@ -55,54 +52,62 @@ impl InputLog {
         &self.path
     }
 
+    /// 阻塞等待后台队列排空本日志。
+    pub fn flush_blocking(&mut self) {
+        if self.pending_async {
+            crate::persist::flush_blocking();
+            self.pending_async = false;
+        }
+    }
+
     /// 清空日志文件（用户在偏好设置里点「清空」）。
     pub fn clear(path: &Path) -> std::io::Result<()> {
+        crate::persist::flush_blocking();
         File::create(path).map(|_| ())
     }
 
     /// 文件里有多少行（诊断信息用）；文件不存在算 0。
     pub fn line_count(path: &Path) -> usize {
+        crate::persist::flush_blocking();
         std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+    }
+}
+
+impl Drop for InputLog {
+    fn drop(&mut self) {
+        if self.pending_async {
+            crate::persist::flush_blocking();
+        }
     }
 }
 
 impl InputLogger for InputLog {
     fn record(&mut self, entry: InputLogEntry) {
-        let Some(file) = self.file.as_mut() else {
+        if !self.enabled {
             return;
-        };
+        }
         let line = Line {
             t: jiff::Zoned::now()
                 .strftime("%Y-%m-%dT%H:%M:%S%:z")
                 .to_string(),
             entry: &entry,
         };
-        let written = serde_json::to_string(&line)
-            .map_err(std::io::Error::other)
-            .and_then(|json| file.write_all(json.as_bytes()))
-            .and_then(|()| file.write_all(b"\n"));
-        if let Err(error) = written {
-            tracing::warn!(%error, "输入日志写入失败，停止记录");
-            self.file = None;
-            return;
-        }
-        self.pending += 1;
-        if self.pending >= FLUSH_EVERY {
-            self.flush();
+        match serde_json::to_string(&line) {
+            Ok(mut json) => {
+                json.push('\n');
+                self.pending_async = true;
+                crate::persist::append_input_log_async(self.path.clone(), json);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Failed to serialize input log entry");
+            }
         }
     }
 
-    fn flush(&mut self) {
-        if let Some(file) = self.file.as_mut()
-            && let Err(error) = file.flush()
-        {
-            tracing::warn!(%error, "输入日志刷盘失败");
-        }
-        self.pending = 0;
-    }
+    fn flush(&mut self) {}
 
     fn is_enabled(&self) -> bool {
-        self.file.is_some()
+        self.enabled
     }
 }
 
@@ -141,7 +146,7 @@ mod tests {
             text: "你好".into(),
             chosen: "拟好".into(),
         });
-        log.flush();
+        log.flush_blocking();
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);

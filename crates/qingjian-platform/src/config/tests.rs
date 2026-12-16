@@ -8,6 +8,7 @@ fn template_parses_to_defaults() {
     assert_eq!(config, Config::default());
 }
 
+#[cfg(feature = "predict")]
 #[test]
 fn partial_file_keeps_other_defaults() {
     let config: Config = toml::from_str("[predict]\nenabled = true\nlookback = 10\n").unwrap();
@@ -222,6 +223,7 @@ fn per_scheme_code_rules_go_into_nested_sections() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "predict")]
 #[test]
 fn set_bool_keeps_comments_and_flips_only_that_key() {
     let path = std::env::temp_dir().join("qingjian-config-set-bool-test.toml");
@@ -242,6 +244,7 @@ fn set_bool_keeps_comments_and_flips_only_that_key() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "predict")]
 #[test]
 fn writes_create_the_data_directory_for_a_fresh_account() {
     let dir = std::env::temp_dir().join("qingjian-config-fresh-account-test");
@@ -257,6 +260,7 @@ fn writes_create_the_data_directory_for_a_fresh_account() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[cfg(feature = "predict")]
 #[test]
 fn set_bool_starts_from_template_when_missing() {
     let path = std::env::temp_dir().join("qingjian-config-set-bool-missing-test.toml");
@@ -325,6 +329,7 @@ fn font_size_edits_ignore_echoed_theme_size() {
     assert_eq!(unset.edited(None, Some(17.0)), None);
 }
 
+#[cfg(feature = "predict")]
 #[test]
 fn cloud_trigger_settings_parse_and_round_trip() {
     let config: Config =

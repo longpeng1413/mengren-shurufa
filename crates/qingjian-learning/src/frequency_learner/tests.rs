@@ -1,3 +1,6 @@
+use qingjian_core::sentence::Context;
+use qingjian_core::{Candidate, Learner};
+
 use super::*;
 
 fn candidate(text: &str) -> Candidate {
@@ -232,6 +235,7 @@ fn saving_is_atomic_and_leaves_no_temporary_files() {
     assert!(learner.has_unsaved());
     learner.flush();
     assert!(!learner.has_unsaved());
+    learner.flush_blocking();
     let names: Vec<String> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -352,7 +356,7 @@ fn weight_decays_by_half_life_and_only_year_cold_entries_are_pruned() {
     }
     assert_eq!(learner.weight("开发"), 0);
     assert_eq!(learner.counts.get("开发").unwrap().count, 2, "记录本身不减");
-    learner.flush();
+    learner.flush_blocking();
     // 冷不到一年的记录原样保留（主表旧格式两列，日期在侧车）
     assert_eq!(learner.counts.len(), 2);
     let saved = std::fs::read_to_string(&path).unwrap();
@@ -417,7 +421,7 @@ fn cold_english_words_stay_in_the_list_until_a_year_cold() {
     learner.learn_english("fresh");
     // 冷到 0 的英文词仍在词表里（排序权重最低按 1），别让用户觉得学过的词被忘掉了
     learner.english.get_mut("stale").unwrap().1.last_used -= 200;
-    learner.flush();
+    learner.flush_blocking();
     assert_eq!(learner.english_count(), 2);
     assert_eq!(learner.user_english().unwrap().get("stale"), Some("stale"));
     let saved = std::fs::read_to_string(FrequencyLearner::english_path(&path)).unwrap();

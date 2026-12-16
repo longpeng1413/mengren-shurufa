@@ -146,21 +146,9 @@ impl Dictionary {
                 line: number,
                 reason: "word too long",
             })?;
-            let key_len = u16::try_from(pinyin.len()).map_err(|_| DictionaryError::Line {
-                line: number,
-                reason: "pinyin too long",
-            })?;
-            rows.push(Row {
-                key_start: keys.len() as u32,
-                key_len,
-                tone_start: tones.len() as u32,
-                slot: Slot {
-                    text_start: texts.len() as u32,
-                    frequency,
-                    text_len,
-                    tones: 0,
-                },
-            });
+            let key_start = keys.len() as u32;
+            let tone_start = tones.len() as u32;
+            let text_start = texts.len() as u32;
             texts.push_str(text);
             // 规范化：音节之间恰好一个空格，数字声调拿出来另存（`ni3 hao3` 与 `ni hao` 是同一个键）
             let mut first = true;
@@ -173,8 +161,22 @@ impl Dictionary {
                 tones.push(tone);
                 first = false;
             }
-            let actual = keys.len() as u32 - rows.last().unwrap().key_start;
-            rows.last_mut().unwrap().key_len = actual as u16;
+            let actual = keys.len() as u32 - key_start;
+            let actual_len = u16::try_from(actual).map_err(|_| DictionaryError::Line {
+                line: number,
+                reason: "pinyin too long",
+            })?;
+            rows.push(Row {
+                key_start,
+                key_len: actual_len,
+                tone_start,
+                slot: Slot {
+                    text_start,
+                    frequency,
+                    text_len,
+                    tones: 0,
+                },
+            });
         }
         Ok(Self::assemble(texts, keys, rows, &tones))
     }
@@ -270,7 +272,10 @@ impl Dictionary {
         let mut previous = None;
         for spill in spills.iter() {
             let start = spill.start as usize;
-            if spilled.get(start..start + usize::from(spill.len)).is_none()
+            if start
+                .checked_add(usize::from(spill.len))
+                .and_then(|end| spilled.get(start..end))
+                .is_none()
                 || spill.slot as usize >= slots.len()
                 || previous.is_some_and(|slot| slot >= spill.slot)
             {
@@ -281,8 +286,9 @@ impl Dictionary {
         let mut total_frequency = 0u64;
         for slot in slots.iter() {
             let start = slot.text_start as usize;
-            if texts
-                .get(start..start + usize::from(slot.text_len))
+            if start
+                .checked_add(usize::from(slot.text_len))
+                .and_then(|end| texts.get(start..end))
                 .is_none()
             {
                 return Err(DictionaryError::Corrupt(
@@ -291,27 +297,33 @@ impl Dictionary {
             }
             total_frequency += u64::from(slot.frequency);
         }
+        let mut previous = None;
+        let mut has_legacy_keys = false;
         for entry in index.iter() {
             let start = entry.key_start as usize;
-            if keys
-                .get(start..start + usize::from(entry.key_len))
-                .is_none()
-            {
-                return Err(DictionaryError::Corrupt("key points outside the key arena"));
+            let key = start
+                .checked_add(usize::from(entry.key_len))
+                .and_then(|end| keys.get(start..end))
+                .ok_or(DictionaryError::Corrupt("key points outside the key arena"))?;
+            if key.is_empty() || !key.is_ascii() || previous.is_some_and(|prev| prev >= key) {
+                return Err(DictionaryError::Corrupt(
+                    "keys must be nonempty ASCII in strictly ascending order",
+                ));
             }
+            previous = Some(key);
             let first = entry.first_slot as usize;
-            if first + entry.slot_count as usize > slots.len() {
+            if first
+                .checked_add(entry.slot_count as usize)
+                .is_none_or(|end| end > slots.len())
+            {
                 return Err(DictionaryError::Corrupt(
                     "key points outside the slot table",
                 ));
             }
-        }
-        let has_legacy_keys = index.iter().any(|entry| {
-            let start = entry.key_start as usize;
-            keys[start..start + usize::from(entry.key_len)]
+            has_legacy_keys |= key
                 .split(' ')
-                .any(|syllable| canonical_syllable(syllable) != syllable)
-        });
+                .any(|syllable| canonical_syllable(syllable) != syllable);
+        }
         if has_legacy_keys {
             let metadata = container.metadata().clone();
             let mut owned_keys = String::with_capacity(keys.len());

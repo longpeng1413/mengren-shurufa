@@ -20,7 +20,7 @@ pub struct Authorization {
     nonce: String,
     verifier: String,
     redirect: String,
-    host_id: String,
+    url: reqwest::Url,
 }
 
 /// 验证后可用于换取令牌的回调参数。
@@ -62,31 +62,35 @@ impl Authorization {
         if port == 0 || host_id.trim().is_empty() {
             return Err(AuthError::InvalidRedirect);
         }
+        let state = Uuid::new_v4().to_string();
+        let nonce = Uuid::new_v4().to_string();
+        let verifier = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let redirect = format!("http://127.0.0.1:{port}/auth/callback");
+        let mut url = reqwest::Url::parse(AUTH_URL).map_err(|_| AuthError::InvalidRedirect)?;
+        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        url.query_pairs_mut()
+            .append_pair("client_id", "dynamic_agent_client")
+            .append_pair("agent_name_hint", "猛人输入法")
+            .append_pair("ext_agent_host_id", &host_id)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", &redirect)
+            .append_pair("scope", SCOPE)
+            .append_pair("resource", RESOURCE)
+            .append_pair("state", &state)
+            .append_pair("nonce", &nonce)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("code_challenge", &challenge);
         Ok(Self {
-            state: Uuid::new_v4().to_string(),
-            nonce: Uuid::new_v4().to_string(),
-            verifier: format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
-            redirect: format!("http://127.0.0.1:{port}/auth/callback"),
-            host_id,
+            state,
+            nonce,
+            verifier,
+            redirect,
+            url,
         })
     }
 
     pub fn url(&self) -> reqwest::Url {
-        let mut url = reqwest::Url::parse(AUTH_URL).expect("valid authorization URL");
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(self.verifier.as_bytes()));
-        url.query_pairs_mut()
-            .append_pair("client_id", "dynamic_agent_client")
-            .append_pair("agent_name_hint", "猛人输入法")
-            .append_pair("ext_agent_host_id", &self.host_id)
-            .append_pair("response_type", "code")
-            .append_pair("redirect_uri", &self.redirect)
-            .append_pair("scope", SCOPE)
-            .append_pair("resource", RESOURCE)
-            .append_pair("state", &self.state)
-            .append_pair("nonce", &self.nonce)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("code_challenge", &challenge);
-        url
+        self.url.clone()
     }
 
     pub fn nonce(&self) -> &str {
@@ -107,7 +111,8 @@ impl Authorization {
         client: &reqwest::Client,
         callback: &Callback,
     ) -> Result<TokenResponse, AuthError> {
-        let mut form = reqwest::Url::parse("https://example.invalid/").expect("valid URL");
+        let mut form =
+            reqwest::Url::parse("https://example.invalid/").map_err(|_| AuthError::Exchange)?;
         form.query_pairs_mut()
             .append_pair("grant_type", "authorization_code")
             .append_pair("client_id", &callback.client_id)

@@ -29,8 +29,13 @@ pub(super) fn handle_incoming(stream: TcpStream, address: SocketAddr, shared: &S
             if opening == Opening::LanFile {
                 super::files::incoming(stream, shared);
             } else if opening == Opening::Persistent {
+                let _ = crate::tcp::configure(&stream);
                 let _ = stream.set_read_timeout(Some(PERSISTENT_IO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(PERSISTENT_IO_TIMEOUT));
                 let _ = super::session::respond(stream, Some(address), shared);
+            } else if opening == Opening::Pair {
+                let control = stream.try_clone().ok();
+                let _ = host_pairing_with_drain_control(stream, Some(address), shared, control);
             } else {
                 dispatch(opening, stream, Some(address), shared);
             }
@@ -76,6 +81,15 @@ fn host_pairing<S: std::io::Read + std::io::Write>(
     address: Option<SocketAddr>,
     shared: &Shared,
 ) -> Result<(), SyncError> {
+    host_pairing_with_drain_control(stream, address, shared, None)
+}
+
+fn host_pairing_with_drain_control<S: std::io::Read + std::io::Write>(
+    stream: S,
+    address: Option<SocketAddr>,
+    shared: &Shared,
+    drain_control: Option<TcpStream>,
+) -> Result<(), SyncError> {
     // 先取走再握手：一个码只给一次机会，猜错就作废
     let pending = lock(&shared.pending).take();
     let code = pending
@@ -85,19 +99,27 @@ fn host_pairing<S: std::io::Read + std::io::Write>(
     let result = (|| {
         let mut channel = pair_host(stream, &shared.identity, &code)?;
         let hello = PairHello::decode(&channel.receive()?)?;
+        let remote_key = *channel.remote();
+        let remote_id = device_id_of(&remote_key);
+        lock(&shared.book).add(
+            &remote_key,
+            hello.name.clone(),
+            address.map(|address| hello.address_from(address)),
+        )?;
         let own = PairHello {
             name: shared.name.clone(),
             port: shared.port,
         };
-        channel.send(&own.encode()?)?;
-        // 等对端读完 PairHello 并关闭连接再退出，避免 Windows 提前 reset
+        if let Err(error) = channel.send(&own.encode()?) {
+            let _ = lock(&shared.book).remove(&remote_id);
+            return Err(error);
+        }
+        shared.record_link(&remote_id, true);
+        // 等对端读完 PairHello 并关闭连接再退出，避免 Windows 提前 reset；排空等待上限收紧至 200ms
+        if let Some(control) = drain_control {
+            let _ = control.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+        }
         let _ = channel.receive_limited(4);
-        lock(&shared.book).add(
-            channel.remote(),
-            hello.name.clone(),
-            address.map(|address| hello.address_from(address)),
-        )?;
-        shared.record_link(&device_id_of(channel.remote()), true);
         Ok(hello.name)
     })();
     shared.emit(match &result {

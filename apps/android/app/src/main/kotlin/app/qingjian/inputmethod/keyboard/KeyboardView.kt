@@ -146,6 +146,7 @@ class KeyboardView(
     var shift: ShiftState
         get() = painter.shift
         set(value) {
+            if (painter.shift == value) return
             painter.shift = value
             invalidate()
         }
@@ -154,6 +155,7 @@ class KeyboardView(
     var languageLabel: String
         get() = painter.languageLabel
         set(value) {
+            if (painter.languageLabel == value) return
             painter.languageLabel = value
             invalidate()
         }
@@ -161,6 +163,7 @@ class KeyboardView(
     var languageHint: String
         get() = painter.languageHint
         set(value) {
+            if (painter.languageHint == value) return
             painter.languageHint = value
             invalidate()
         }
@@ -173,6 +176,7 @@ class KeyboardView(
     var chinese: Boolean
         get() = painter.chinese
         set(value) {
+            if (painter.chinese == value) return
             painter.chinese = value
             invalidate()
         }
@@ -181,6 +185,7 @@ class KeyboardView(
     var enterLabel: String?
         get() = painter.enterLabel
         set(value) {
+            if (painter.enterLabel == value) return
             painter.enterLabel = value
             invalidate()
         }
@@ -200,6 +205,7 @@ class KeyboardView(
     }
 
     fun setSideItems(items: List<String>) {
+        if (side.items == items) return
         side.items = items
         invalidate()
     }
@@ -295,10 +301,12 @@ class KeyboardView(
 
             MotionEvent.ACTION_MOVE -> {
                 trackDelete(event)
-                trackFlick(event)
-                trackSwipe(event)
+                val flickChanged = trackFlick(event)
+                val swipeChanged = trackSwipe(event)
                 trackChoices(event)
                 trackCursor(event)
+                if (flickChanged || swipeChanged) invalidate()
+                return true
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
@@ -354,20 +362,23 @@ class KeyboardView(
         return true
     }
 
-    /** 记着的那根手指挪动：点都记上（含两帧之间的历史点），刚挪够远就转成滑行，撤掉点按的按下态、气泡与长按。 */
-    private fun trackSwipe(event: MotionEvent) {
-        if (trail.pointer < 0 || choicePopup.showing) return
+    /** 记着的那根手指挪动：点都记上（含两帧之间的历史点），刚挪够远就转成滑行，撤掉点按的按下态、气泡与长按。返回是否需要重绘。 */
+    private fun trackSwipe(event: MotionEvent): Boolean {
+        if (trail.pointer < 0 || choicePopup.showing) return false
         val at = event.findPointerIndex(trail.pointer)
-        if (at < 0) return
-        var started = false
-        for (h in 0 until event.historySize) started = trail.add(event.getHistoricalX(at, h), event.getHistoricalY(at, h)) || started
-        started = trail.add(event.getX(at), event.getY(at)) || started
-        if (!started) return
-        pressed.remove(trail.pointer)
-        if (longPressPointer == trail.pointer) {
-            timer.removeCallbacks(longPress)
-            longPressPointer = -1
+        if (at < 0) return false
+        val wasSwiping = trail.swiping
+        var dirty = false
+        for (h in 0 until event.historySize) dirty = trail.add(event.getHistoricalX(at, h), event.getHistoricalY(at, h)) || dirty
+        dirty = trail.add(event.getX(at), event.getY(at)) || dirty
+        if (!wasSwiping && trail.swiping) {
+            pressed.remove(trail.pointer)
+            if (longPressPointer == trail.pointer) {
+                timer.removeCallbacks(longPress)
+                longPressPointer = -1
+            }
         }
+        return dirty
     }
 
     /**
@@ -430,12 +441,14 @@ class KeyboardView(
      * 交给滑行（[SwipeTrail]）或点按，所以跨键的滑行不会被当成上滑。
      * 刚往上走就撤掉等着的长按：慢慢往斜上划时长按先到点弹出气泡，手指再一歪就选上了气泡左边的大写。
      */
-    private fun trackFlick(event: MotionEvent) {
-        if (flickSlot == null || flickBroken) return
+    private fun trackFlick(event: MotionEvent): Boolean {
+        if (flickSlot == null || flickBroken) return false
         val at = event.findPointerIndex(flickPointer)
-        if (at < 0 || choicePopup.showing) return
+        if (at < 0 || choicePopup.showing) return false
+        val wasArmed = flickArmed
         for (h in 0 until event.historySize) followFlick(event.getHistoricalX(at, h), event.getHistoricalY(at, h))
         followFlick(event.getX(at), event.getY(at))
+        return flickArmed != wasArmed
     }
 
     private fun followFlick(x: Float, y: Float) {

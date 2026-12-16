@@ -23,6 +23,13 @@ pub struct QuerySnapshot {
 }
 
 impl QuerySnapshot {
+    pub(in crate::engine) fn erase(&mut self) {
+        use zeroize::Zeroize;
+        self.scope.zeroize();
+        self.pinyin.zeroize();
+        self.candidates.zeroize();
+    }
+
     /// 最多留多少条候选文本来定位「选了第几个」。
     pub const MAX_CANDIDATES: usize = 32;
 }

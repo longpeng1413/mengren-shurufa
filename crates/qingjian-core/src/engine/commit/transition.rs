@@ -17,6 +17,13 @@ pub struct Transition {
 }
 
 impl Transition {
+    pub(in crate::engine) fn erase(&mut self) {
+        use zeroize::Zeroize;
+        self.earlier.zeroize();
+        self.previous.zeroize();
+        self.word.zeroize();
+    }
+
     pub fn new(context: Context<'_>, word: &str, times: u32) -> Self {
         Self {
             earlier: context.earlier.map(str::to_owned),

@@ -333,3 +333,45 @@ fn reading_share_splits_a_polyphone_by_reading_frequency() {
     let bie = dictionary.lookup(&["qu", "bie"], false);
     assert_eq!(bie[0].reading_share(), 1.0);
 }
+
+#[test]
+fn rejects_damaged_qj_key_indexes() {
+    use qingjian_format::{Kind, Metadata, Writer};
+    use zerocopy::IntoBytes;
+
+    for (case, keys, spans) in [
+        ("empty", "a", [(0, 0), (0, 1)]),
+        ("non-ascii", "a你", [(0, 1), (1, 3)]),
+        ("utf8-boundary", "a你", [(0, 1), (1, 1)]),
+        ("descending", "ba", [(0, 1), (1, 1)]),
+        ("duplicate", "a", [(0, 1), (0, 1)]),
+        ("overflow", "a", [(0, 1), (u32::MAX, u16::MAX)]),
+    ] {
+        let dir = std::env::temp_dir().join("qingjian-dictionary-tests");
+        std::fs::create_dir_all(&dir).expect("temporary dictionary directory");
+        let path = dir.join(format!("corrupt-{case}-{}.qj", std::process::id()));
+        let entries = spans.map(|(key_start, key_len)| super::KeyIndex {
+            key_start,
+            key_len,
+            first_slot: 0,
+            slot_count: 0,
+            reserved: 0,
+        });
+        Writer::new(Kind::Dictionary, &Metadata::default())
+            .expect("dictionary writer")
+            .section(super::TEXT_TAG, b"")
+            .section(super::KEYS_TAG, keys.as_bytes())
+            .section(super::INDEX_TAG, entries.as_bytes())
+            .section(super::SLOTS_TAG, b"")
+            .write_to(&path)
+            .expect("write malformed dictionary fixture");
+        assert!(
+            matches!(
+                super::Dictionary::open_qj(&path),
+                Err(super::DictionaryError::Corrupt(_))
+            ),
+            "{case}"
+        );
+        std::fs::remove_file(path).expect("remove dictionary fixture");
+    }
+}

@@ -79,8 +79,8 @@ impl Segmenter {
     }
 
     /// 自回归模型（Qwen3-ASR）智能停顿切句：
-    /// 说话满 3.2 秒且末尾出现至少 420ms 自然换气停顿时切出前段锁定；
-    /// 超过 10 秒没换气则在 `[5s, 10s]` 最安静处强制切前段。
+    /// 说话满 2.4 秒且末尾出现至少 320ms 自然换气停顿时切出前段锁定；
+    /// 超过 8 秒没换气则在 `[4s, 8s]` 最安静处强制切前段。
     pub fn split_on_pause(&mut self) -> Option<Vec<f32>> {
         let rate = self.sample_rate as usize;
         if self.current.len() > AUTOREGRESSIVE_MAX_SEGMENT * rate {
@@ -97,10 +97,7 @@ impl Segmenter {
         if self.current.len() < min_len {
             return None;
         }
-        let seg_peak = self
-            .current
-            .iter()
-            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        let seg_peak = self.current.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
         if seg_peak < 0.003 {
             return None;
         }
@@ -193,8 +190,13 @@ pub fn has_any_sound(samples: &[f32], sample_rate: u32) -> bool {
 }
 
 /// 用于停顿切句后的尾巴：按整段语音峰值比例自适应判断是否为纯静音尾巴。
+/// 最短高能帧门槛为 2 帧（40ms）并结合元音核峰值判定，避免误吞句末 100~150ms 清辅音+短元音短词。
 pub fn has_tail_speech(samples: &[f32], sample_rate: u32, ref_peak: f32) -> bool {
+    if samples.is_empty() {
+        return false;
+    }
     let threshold = (ref_peak * 0.12).clamp(0.0025, 0.015);
+    let peak_threshold = (ref_peak * 0.18).clamp(0.004, 0.025);
     let rate = sample_rate.max(1) as usize;
     let frame = (rate / 50).max(1);
     let mut max_peak = 0.0f32;
@@ -210,7 +212,15 @@ pub fn has_tail_speech(samples: &[f32], sample_rate: u32, ref_peak: f32) -> bool
         }
         idx += frame;
     }
-    max_peak >= threshold && voiced_frames * 20 >= 100
+    if idx < samples.len() {
+        let rem = &samples[idx..];
+        let peak = rem.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        max_peak = max_peak.max(peak);
+        if rem.len() * 2 >= frame && peak >= threshold {
+            voiced_frames += 1;
+        }
+    }
+    max_peak >= peak_threshold && voiced_frames >= 2
 }
 
 /// 对低增益人声（如手机无自动增益录音）温和归一化放大，提升识别清晰度；正常音量返回 None 零拷贝复用。
@@ -229,10 +239,10 @@ pub fn normalize_low_gain(samples: &[f32]) -> Option<Vec<f32>> {
 }
 
 /// 自回归模型停顿切句阈值：攒够这么久且末尾有足够安静才切。
-const PAUSE_MIN_SEGMENT_SECS: f32 = 3.2;
-const PAUSE_MIN_MS: usize = 420;
-const AUTOREGRESSIVE_MAX_SEGMENT: usize = 10;
-const AUTOREGRESSIVE_MIN_CUT: usize = 5;
+const PAUSE_MIN_SEGMENT_SECS: f32 = 2.4;
+const PAUSE_MIN_MS: usize = 320;
+const AUTOREGRESSIVE_MAX_SEGMENT: usize = 8;
+const AUTOREGRESSIVE_MIN_CUT: usize = 4;
 
 #[cfg(test)]
 mod tests {
@@ -274,20 +284,36 @@ mod tests {
     fn splits_on_natural_pause_for_autoregressive() {
         let rate = 1000;
         let mut segmenter = Segmenter::new(rate);
-        // 3.0 秒说话 + 0.6 秒安静
-        let mut samples = vec![8_000i16; 3000];
-        samples.extend(vec![0i16; 600]);
+        // 2.1 秒说话 + 0.34 秒安静（总长 2.44s >= 2.4s，停顿 340ms >= 320ms）
+        let mut samples = vec![8_000i16; 2100];
+        samples.extend(vec![0i16; 340]);
         segmenter.push(&samples);
-        let head = segmenter.split_on_pause().expect("should split on 600ms pause");
-        assert_eq!(head.len(), 3180);
-        assert_eq!(segmenter.current().len(), 420);
+        let head = segmenter
+            .split_on_pause()
+            .expect("should split on 340ms pause");
+        assert_eq!(head.len(), 2280);
+        assert_eq!(segmenter.current().len(), 160);
+    }
+
+    #[test]
+    fn forces_cut_when_autoregressive_exceeds_max_segment() {
+        let rate = 100;
+        let mut segmenter = Segmenter::new(rate);
+        let mut samples = vec![8_000i16; 850];
+        samples[500..510].fill(0);
+        segmenter.push(&samples);
+        let head = segmenter
+            .split_on_pause()
+            .expect("should force split over 8s");
+        assert_eq!(head.len(), 505);
+        assert_eq!(segmenter.current().len(), 345);
     }
 
     #[test]
     fn does_not_split_quiet_or_short_segment() {
         let rate = 1000;
         let mut segmenter = Segmenter::new(rate);
-        segmenter.push(&vec![5_000i16; 2500]);
+        segmenter.push(&vec![5_000i16; 2000]);
         assert!(segmenter.split_on_pause().is_none());
 
         let mut quiet = Segmenter::new(rate);
@@ -315,5 +341,16 @@ mod tests {
         let mut quiet_tail = vec![0.0f32; 1000];
         quiet_tail[100..500].fill(0.01);
         assert!(!has_tail_speech(&quiet_tail, rate, 0.25));
+
+        // 单帧（20ms）松键机械脉冲不得误判为语音尾巴
+        let mut single_pulse = vec![0.0f32; 120];
+        single_pulse[20..40].fill(0.12);
+        assert!(!has_tail_speech(&single_pulse, rate, 0.25));
+
+        // 110ms 句末短词（60ms 清辅音 0.008 + 40ms 两帧短元音核 0.08 + 10ms 衰减）必须识别为有尾音
+        let mut short_syllable = vec![0.008f32; 110];
+        short_syllable[60..100].fill(0.08);
+        short_syllable[100..110].fill(0.004);
+        assert!(has_tail_speech(&short_syllable, rate, 0.25));
     }
 }

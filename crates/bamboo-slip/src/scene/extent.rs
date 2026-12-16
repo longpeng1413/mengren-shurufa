@@ -21,7 +21,7 @@ pub struct Extent {
 impl Scene {
     /// 以 `root` 为根的整棵树画出来的范围；要在 [`Scene::layout`] 之后调。
     pub fn extent(&self, root: NodeId) -> Result<Extent, RenderError> {
-        let size = self.tree.layout(root)?.size;
+        let size = self.box_layout(root)?.size;
         let mut extent = Extent {
             left: 0.0,
             top: 0.0,
@@ -45,7 +45,7 @@ impl Scene {
 
     /// 把 `node`（父节点左上角在 `(x, y)`）及其子树并进 `extent`。
     fn grow(&self, node: NodeId, x: f32, y: f32, extent: &mut Extent) -> Result<(), RenderError> {
-        let layout = self.tree.layout(node)?;
+        let layout = self.box_layout(node)?;
         let (x, y) = (x + layout.location.x, y + layout.location.y);
         if let Some(reach) = self.reach(node) {
             extent.include((x, y, layout.size.width, layout.size.height), reach);

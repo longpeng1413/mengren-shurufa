@@ -165,57 +165,64 @@ pub(super) fn spawn() {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg {
-        MSG_DOWN => {
-            let (x, y) = unpack(l.0);
-            with_state(|state| state.down(hwnd, x, y, w.0 as u32));
-            LRESULT(0)
-        }
-        MSG_UP => {
-            let (x, y) = unpack(l.0);
-            with_state(|state| state.up(hwnd, x, y));
-            LRESULT(0)
-        }
-        MSG_HOVER => {
-            with_state(|state| state.hover(hwnd, w.0));
-            LRESULT(0)
-        }
-        WM_TIMER if w.0 == HOVER_TIMER => {
-            with_state(|state| {
-                if watch::tick(&mut state.dwell) {
-                    state.prewarm();
+    qingjian_platform::ffi::guard(LRESULT(0), || {
+        match msg {
+            MSG_DOWN => {
+                let (x, y) = unpack(l.0);
+                if !VISIBLE.load(Ordering::Acquire) || !contains(hwnd, x, y) {
+                    hide(hwnd);
+                    with_state(|state| state.down(x, y, w.0 as u32));
                 }
-            });
-            LRESULT(0)
+                LRESULT(0)
+            }
+            MSG_UP => {
+                let (x, y) = unpack(l.0);
+                if with_state(|state| state.up(x, y)).unwrap_or(false) {
+                    show(hwnd, x, y);
+                    with_state(State::prewarm);
+                }
+                LRESULT(0)
+            }
+            MSG_HOVER => {
+                with_state(|state| state.hover(hwnd, w.0));
+                LRESULT(0)
+            }
+            WM_TIMER if w.0 == HOVER_TIMER => {
+                with_state(|state| {
+                    if watch::tick(&mut state.dwell) {
+                        state.prewarm();
+                    }
+                });
+                LRESULT(0)
+            }
+            MSG_HIDE | WM_TIMER => {
+                hide(hwnd);
+                LRESULT(0)
+            }
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            // 鼠标停在图标上就重新计时
+            WM_MOUSEMOVE => {
+                unsafe { SetTimer(Some(hwnd), TIMER, LIFETIME, None) };
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                click(hwnd);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                with_state(|state| state.paint(hwnd));
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
         }
-        MSG_HIDE | WM_TIMER => {
-            hide(hwnd);
-            LRESULT(0)
-        }
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        // 鼠标停在图标上就重新计时
-        WM_MOUSEMOVE => {
-            unsafe { SetTimer(Some(hwnd), TIMER, LIFETIME, None) };
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            click(hwnd);
-            LRESULT(0)
-        }
-        WM_PAINT => {
-            with_state(|state| state.paint(hwnd));
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
-    }
+    })
 }
 
-fn with_state(f: impl FnOnce(&mut State)) {
-    STATE.with_borrow_mut(|state| {
-        if let Some(state) = state.as_mut() {
-            f(state);
-        }
-    });
+fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
+    STATE
+        .try_with(|state| state.try_borrow_mut().ok()?.as_mut().map(f))
+        .ok()
+        .flatten()
 }
 
 impl State {
@@ -231,70 +238,30 @@ impl State {
         }
     }
 
-    fn down(&mut self, hwnd: HWND, x: i32, y: i32, at: u32) {
-        // 点的就是图标：图标自己收 WM_LBUTTONUP 处理
-        if VISIBLE.load(Ordering::Acquire) && contains(hwnd, x, y) {
-            return;
-        }
-        hide(hwnd);
+    fn down(&mut self, x: i32, y: i32, at: u32) {
         self.root = root_at(x, y);
         self.rect = window_rect(self.root);
         self.text_cursor = text_cursor();
         self.gesture.down(x, y, at);
     }
 
-    fn up(&mut self, hwnd: HWND, x: i32, y: i32) {
+    fn up(&mut self, x: i32, y: i32) -> bool {
         let moved = window_rect(self.root) != self.rect;
         // 手势像选字还不够：拖图片、双击 K 线图或空白处也是这个手势。按下或松开时指针是文字光标
         // （拖选常从行首空白处起手、落在字上），或辅助接口读得到选中的文字，才出图标
-        if self.gesture.up(x, y, moved)
+        self.gesture.up(x, y, moved)
             && eligible(self.root)
             && (self.text_cursor || text_cursor() || crate::selection::has_selected_text())
-        {
-            self.show(hwnd, x, y);
-            self.prewarm();
-        }
     }
 
-    fn show(&mut self, hwnd: HWND, x: i32, y: i32) {
+    fn update_font(&mut self, dpi: u32, size: i32) {
         unsafe {
-            let point = POINT { x, y };
-            let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
-            let (mut dpi, mut unused) = (96, 96);
-            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
-            let px = |value: i32| value * dpi.max(96) as i32 / 96;
-            let (size, offset) = (px(SIZE), px(OFFSET));
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            let _ = GetMonitorInfoW(monitor, &mut info);
-            let work = info.rcWork;
-            // 放在鼠标右上方；贴着屏幕上沿时改到下方
-            let left = (x + offset).min(work.right - size).max(work.left);
-            let mut top = y - offset - size;
-            if top < work.top {
-                top = y + offset;
-            }
-            let top = top.min(work.bottom - size);
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                left,
-                top,
-                size,
-                size,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-            let region = CreateRoundRectRgn(0, 0, size + 1, size + 1, px(RADIUS), px(RADIUS));
-            // 区域交给系统后归窗口所有，不能再删
-            let _ = SetWindowRgn(hwnd, Some(region), true);
             if self.font.is_none_or(|(_, at)| at != dpi) {
                 if let Some((old, _)) = self.font.take() {
                     let _ = DeleteObject(old.into());
                 }
                 let font = CreateFontW(
-                    -px(15),
+                    -size,
                     0,
                     0,
                     0,
@@ -311,9 +278,6 @@ impl State {
                 );
                 self.font = Some((font, dpi));
             }
-            let _ = InvalidateRect(Some(hwnd), None, true);
-            VISIBLE.store(true, Ordering::Release);
-            SetTimer(Some(hwnd), TIMER, LIFETIME, None);
         }
     }
 
@@ -355,6 +319,54 @@ impl State {
     }
 }
 
+fn show(hwnd: HWND, x: i32, y: i32) {
+    if super::is_private() {
+        return;
+    }
+    unsafe {
+        let point = POINT { x, y };
+        let monitor = MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST);
+        let (mut dpi, mut unused) = (96, 96);
+        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused);
+        let px = |value: i32| value * dpi.max(96) as i32 / 96;
+        let (size, offset) = (px(SIZE), px(OFFSET));
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let _ = GetMonitorInfoW(monitor, &mut info);
+        let work = info.rcWork;
+        // 放在鼠标右上方；贴着屏幕上沿时改到下方
+        let left = (x + offset).min(work.right - size).max(work.left);
+        let mut top = y - offset - size;
+        if top < work.top {
+            top = y + offset;
+        }
+        let top = top.min(work.bottom - size);
+        with_state(|state| state.update_font(dpi, px(15)));
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            left,
+            top,
+            size,
+            size,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        let region = CreateRoundRectRgn(0, 0, size + 1, size + 1, px(RADIUS), px(RADIUS));
+        // 区域交给系统后归窗口所有，不能再删
+        if !region.is_invalid()
+            && SetWindowRgn(hwnd, Some(region), true) == 0
+            && !DeleteObject(region.into()).as_bool()
+        {
+            tracing::debug!("Could not release lookup icon region");
+        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
+        VISIBLE.store(true, Ordering::Release);
+        SetTimer(Some(hwnd), TIMER, LIFETIME, None);
+    }
+}
+
 /// 鼠标指针此刻是不是系统的 I 形文字光标。
 fn text_cursor() -> bool {
     let mut info = CURSORINFO {
@@ -381,6 +393,9 @@ fn hide(hwnd: HWND) {
 fn click(hwnd: HWND) {
     let rect = window_rect(hwnd);
     hide(hwnd);
+    if super::is_private() {
+        return;
+    }
     let at = format!("{},{}", rect.left, rect.bottom);
     let spawned = std::thread::Builder::new()
         .name("qingjian-lookup-read".to_owned())
@@ -389,7 +404,9 @@ fn click(hwnd: HWND) {
             if text.is_none() {
                 tracing::info!("lookup icon clicked but no selection was read");
             }
-            crate::ui::launch_translator(&["--card".to_owned(), at], text);
+            if !super::is_private() {
+                crate::ui::launch_translator(&["--card".to_owned(), at], text);
+            }
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "cannot spawn the lookup selection reader");
@@ -421,7 +438,7 @@ fn eligible(root: HWND) -> bool {
 
 /// 不是桌面、任务栏、猛人自己的窗口（悬停取词不要求是前台窗口）。
 pub(super) fn eligible_window(root: HWND) -> bool {
-    if root.is_invalid() {
+    if root.is_invalid() || super::is_private() {
         return false;
     }
     unsafe {

@@ -36,24 +36,26 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_updateCheck(
     version: JString<'_>,
     proxy: JString<'_>,
 ) -> jstring {
-    let value = catch_unwind(AssertUnwindSafe(|| {
-        let version = env
-            .get_string(&version)
-            .map(String::from)
-            .unwrap_or_default();
-        let proxy = env.get_string(&proxy).map(String::from).unwrap_or_default();
-        match qingjian_update::check_with_proxy(
-            &version,
-            qingjian_update::Target::current(),
-            false,
-            &proxy,
-        ) {
-            Ok(available) => json!({"available":available}),
-            Err(err) => error(err),
-        }
-    }))
-    .unwrap_or_else(|_| json!({"error":"network"}));
-    reply(&mut env, value)
+    crate::jni::jni_guard(|| {
+        let value = catch_unwind(AssertUnwindSafe(|| {
+            let version = env
+                .get_string(&version)
+                .map(String::from)
+                .unwrap_or_default();
+            let proxy = env.get_string(&proxy).map(String::from).unwrap_or_default();
+            match qingjian_update::check_with_proxy(
+                &version,
+                qingjian_update::Target::current(),
+                false,
+                &proxy,
+            ) {
+                Ok(available) => json!({"available":available}),
+                Err(err) => error(err),
+            }
+        }))
+        .unwrap_or_else(|_| json!({"error":"network"}));
+        reply(&mut env, value)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -65,37 +67,39 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_updateDownload(
     proxy: JString<'_>,
     cache: JString<'_>,
 ) -> jstring {
-    PERCENT.store(0, Ordering::Relaxed);
-    CANCELLED.store(false, Ordering::Relaxed);
-    let value = catch_unwind(AssertUnwindSafe(|| {
-        let current = env
-            .get_string(&current)
-            .map(String::from)
-            .unwrap_or_default();
-        let version = env
-            .get_string(&version)
-            .map(String::from)
-            .unwrap_or_default();
-        let proxy = env.get_string(&proxy).map(String::from).unwrap_or_default();
-        let cache = env.get_string(&cache).map(String::from).unwrap_or_default();
-        match qingjian_update::download_release(
-            &current,
-            qingjian_update::Target::current(),
-            false,
-            &version,
-            std::path::Path::new(&cache),
-            &proxy,
-            |done, total| {
-                PERCENT.store(done.saturating_mul(100) / total.max(1), Ordering::Relaxed);
-                !CANCELLED.load(Ordering::Relaxed)
-            },
-        ) {
-            Ok(path) => json!({"path":path}),
-            Err(err) => error(err),
-        }
-    }))
-    .unwrap_or_else(|_| json!({"error":"network"}));
-    reply(&mut env, value)
+    crate::jni::jni_guard(|| {
+        PERCENT.store(0, Ordering::Relaxed);
+        CANCELLED.store(false, Ordering::Relaxed);
+        let value = catch_unwind(AssertUnwindSafe(|| {
+            let current = env
+                .get_string(&current)
+                .map(String::from)
+                .unwrap_or_default();
+            let version = env
+                .get_string(&version)
+                .map(String::from)
+                .unwrap_or_default();
+            let proxy = env.get_string(&proxy).map(String::from).unwrap_or_default();
+            let cache = env.get_string(&cache).map(String::from).unwrap_or_default();
+            match qingjian_update::download_release(
+                &current,
+                qingjian_update::Target::current(),
+                false,
+                &version,
+                std::path::Path::new(&cache),
+                &proxy,
+                |done, total| {
+                    PERCENT.store(done.saturating_mul(100) / total.max(1), Ordering::Relaxed);
+                    !CANCELLED.load(Ordering::Relaxed)
+                },
+            ) {
+                Ok(path) => json!({"path":path}),
+                Err(err) => error(err),
+            }
+        }))
+        .unwrap_or_else(|_| json!({"error":"network"}));
+        reply(&mut env, value)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -103,7 +107,7 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_updateProgress(
     _env: JNIEnv<'_>,
     _this: JObject<'_>,
 ) -> jlong {
-    PERCENT.load(Ordering::Relaxed) as jlong
+    crate::jni::jni_guard(|| PERCENT.load(Ordering::Relaxed) as jlong)
 }
 
 #[unsafe(no_mangle)]
@@ -111,7 +115,9 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_updateCancel(
     _env: JNIEnv<'_>,
     _this: JObject<'_>,
 ) {
-    CANCELLED.store(true, Ordering::Relaxed);
+    crate::jni::jni_guard(|| {
+        CANCELLED.store(true, Ordering::Relaxed);
+    })
 }
 
 /// 猛人 GitHub 最新正式版的发布页，与桌面端「下载」打开的是同一个地址；关于页显示并可用浏览器打开。
@@ -120,7 +126,9 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_updateDownloadP
     env: JNIEnv<'local>,
     _this: JObject<'local>,
 ) -> jstring {
-    env.new_string(qingjian_update::DOWNLOAD_URL)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        env.new_string(qingjian_update::DOWNLOAD_URL)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }

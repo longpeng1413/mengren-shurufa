@@ -1,4 +1,5 @@
 mod file_failures;
+mod session;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,6 +11,7 @@ use super::{PeerStatus, SyncEvent, SyncOptions, SyncService};
 use crate::error::SyncError;
 use crate::record::{Record, Stamp};
 use crate::sync::Replica;
+use qingjian_learning::{Phrase, SyncedPhrases};
 
 type Items = Arc<Mutex<BTreeMap<String, Record>>>;
 
@@ -366,7 +368,35 @@ fn peer_states_report_persistent_channel_and_rtt() {
     assert_eq!(after[0].rtt_ms, states[0].rtt_ms);
     assert!(after[0].persistent);
 
+    phone.service.shared.sessions.stop_all();
+    phone.service.shared.record_link(&peer_id, false);
+    let broken = phone.service.peer_states();
+    assert!(!broken[0].persistent);
+    assert!(broken[0].rtt_ms.is_none());
+
     phone.service.reconnect_all();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let restored = phone.service.peer_states();
+        if restored[0].status == PeerStatus::Connected
+            && restored[0].persistent
+            && restored[0].rtt_ms.is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reconnect did not restore persistent session: {restored:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!phone.service.peer_states()[0].via_relay);
+    let after = Record::text("after-reconnect".to_owned(), 400);
+    add(&phone, after.clone());
+    wait_for(
+        &host,
+        |e| matches!(e, SyncEvent::ReceiveFinished { newest: Some(n), .. } if n.id == after.stamp.id),
+    );
 
     let dirs = [host.directory.clone(), phone.directory.clone()];
     drop((host, phone));
@@ -511,5 +541,139 @@ fn persistent_voice_text_delivers_without_touching_history() {
     drop((host, phone));
     for d in dirs {
         let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn persistent_v2_phrases_propagate_add_and_delete_tombstone() {
+    let host = device("phrases-v2", "电脑");
+    let phone = device("phrases-v2", "手机");
+    let phrase = Phrase {
+        text: "V2 短语".into(),
+        group: "工作".into(),
+        code: "vv".into(),
+        weight: 42,
+        enabled: true,
+    };
+    let host_source = Arc::new(Mutex::new(vec![phrase.clone()]));
+    let phone_source = Arc::new(Mutex::new(Vec::new()));
+    {
+        let source = host_source.clone();
+        host.service.set_phrase_source(
+            &host.directory,
+            Box::new(move || Ok(source.lock().unwrap().clone())),
+        );
+    }
+    {
+        let source = phone_source.clone();
+        phone.service.set_phrase_source(
+            &phone.directory,
+            Box::new(move || Ok(source.lock().unwrap().clone())),
+        );
+    }
+    pair_two(&host, &phone);
+    wait_for(&phone, |event| {
+        matches!(event, SyncEvent::PhrasesReceived { .. })
+    });
+    let received = SyncedPhrases::new(&phone.directory).merged(&[]).unwrap();
+    assert!(received.iter().any(|item| item.text == phrase.text));
+
+    SyncedPhrases::new(&host.directory)
+        .hide(std::slice::from_ref(&phrase), &[])
+        .unwrap();
+    host_source.lock().unwrap().clear();
+    host.service.notify_phrases_changed();
+    wait_for(&phone, |event| {
+        matches!(event, SyncEvent::PhrasesReceived { .. })
+    });
+    assert!(
+        SyncedPhrases::new(&phone.directory)
+            .merged(&[])
+            .unwrap()
+            .iter()
+            .all(|item| item.text != phrase.text)
+    );
+
+    let dirs = [host.directory.clone(), phone.directory.clone()];
+    drop((host, phone));
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn broadcast_voice_text_wakes_backoff_and_delivers_without_touching_clipboard_history() {
+    use super::lock;
+    use super::state::Nearby;
+
+    let laptop = device("voice-backoff", "笔记本");
+    let desktop = device("voice-backoff", "台式机");
+    pair_two(&laptop, &desktop);
+
+    let desktop_addr = address(&desktop);
+    let desktop_id = desktop.service.device_id();
+
+    // 占一个刚释放的死端口，将台式机地址改成不可达，并触发重连迫使会话断线进入退避等待
+    let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    lock(&laptop.service.shared.nearby).insert(
+        desktop_id.clone(),
+        Nearby {
+            device_id: desktop_id.clone(),
+            name: "台式机".into(),
+            model: String::new(),
+            address: dead_port,
+        },
+    );
+    // 先把已建立的长连接主动关闭并进入退避：让一次重连撞上死端口进入 BACKOFF_MS 等待
+    laptop.service.shared.sessions.reset_all();
+    laptop
+        .service
+        .shared
+        .sessions
+        .sync_peers(&laptop.service.shared);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while laptop.service.peer_states()[0].status == PeerStatus::Connected
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 悄悄恢复内存地址表（不调用 reconnect_all），此时会话线程正睡在 BACKOFF_MS 退避窗口中
+    lock(&laptop.service.shared.nearby).insert(
+        desktop_id.clone(),
+        Nearby {
+            device_id: desktop_id,
+            name: "台式机".into(),
+            model: String::new(),
+            address: desktop_addr,
+        },
+    );
+
+    // 直接发送远程语音：不得在退避分支 reply.send(false) 丢弃，必须当场建连送达！
+    let delivered = laptop
+        .service
+        .send_voice_text("远程语音破退避直达".to_owned());
+    assert_eq!(delivered, 1, "voice text must wake backoff and deliver");
+
+    let event = wait_for(&desktop, |e| {
+        matches!(e, SyncEvent::VoiceTextReceived { .. })
+    });
+    assert_eq!(
+        event,
+        SyncEvent::VoiceTextReceived {
+            peer: "笔记本".to_owned(),
+            text: "远程语音破退避直达".to_owned(),
+        }
+    );
+    assert!(laptop.items.lock().unwrap().is_empty());
+    assert!(desktop.items.lock().unwrap().is_empty());
+
+    let dirs = [laptop.directory.clone(), desktop.directory.clone()];
+    drop((laptop, desktop));
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -18,6 +18,9 @@ pub struct Page<'a> {
 
     /// 右边内容区扣掉左右边距后的宽度（像素）。
     pub content_width: f32,
+
+    /// 右边内容区（滚动视口）这一帧的实时高度（像素）。
+    pub content_height: f32,
 }
 
 impl Page<'_> {

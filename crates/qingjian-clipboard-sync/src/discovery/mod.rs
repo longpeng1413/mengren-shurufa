@@ -37,7 +37,7 @@ pub struct Discovery {
 impl Discovery {
     pub fn start(device_id: &str, name: &str, model: &str, port: u16) -> Result<Self, SyncError> {
         let daemon = ServiceDaemon::new().map_err(mdns_error)?;
-        let instance = &device_id[..INSTANCE_LENGTH.min(device_id.len())];
+        let instance = truncate(device_id, INSTANCE_LENGTH);
         let host = format!("qj-{instance}.local.");
         let name = truncate(name, MAX_NAME_BYTES);
         let properties = [
@@ -136,5 +136,10 @@ mod tests {
     fn truncate_keeps_whole_characters() {
         assert_eq!(truncate("手机", 4), "手");
         assert_eq!(truncate("手机", 100), "手机");
+        let utf8_boundary = format!("{}猛人", "a".repeat(INSTANCE_LENGTH - 1));
+        assert_eq!(
+            truncate(&utf8_boundary, INSTANCE_LENGTH),
+            "a".repeat(INSTANCE_LENGTH - 1)
+        );
     }
 }

@@ -37,6 +37,18 @@ const OPTICAL_SIZE: f32 = 17.0;
 /// 候选词的文字样式名：状态条之外只有核对字体回退时直接用到。
 const CANDIDATE_FONT: &str = "candidate";
 
+/// 仅完成场景树构建与排版测量（零位图分配、零像素光栅化）的结果，用于长列表视口虚拟化裁剪。
+#[derive(Debug, Clone)]
+pub struct Measured {
+    pub content_width: u32,
+
+    pub content_height: u32,
+
+    pub hits: Vec<HitRegion>,
+
+    pub preedit: Option<PreeditHit>,
+}
+
 pub struct Renderer {
     /// 引擎：画位图、留上一帧做过渡与动画。
     stage: Stage,
@@ -170,6 +182,62 @@ impl Renderer {
         Ok(Rendered::new(painted, self.hits.clone())
             .with_material(self.material)
             .with_preedit(self.preedit.clone()))
+    }
+
+    /// 轻量排版测量：仅计算场景树节点尺寸与点击区域，不分配位图、不执行像素光栅化。
+    pub fn measure(
+        &mut self,
+        frame: &Frame,
+        layout: Layout,
+        theme: &Theme,
+        scale: f32,
+    ) -> Result<Measured, RenderError> {
+        self.text().use_families(theme.families());
+        let material = theme
+            .file()
+            .material
+            .as_ref()
+            .filter(|_| self.material_support);
+        let mut scene = Scene::new();
+        let mut builder = Builder {
+            scene: &mut scene,
+            theme,
+            scale,
+            text: self.stage.text(),
+            cell_nodes: Vec::new(),
+            candidate_nodes: Vec::new(),
+            sense_nodes: Vec::new(),
+            action_nodes: Vec::new(),
+            preedit_node: None,
+            material_root: material.map(|spec| spec.tint.clone()),
+            root_radius: 0.0,
+        };
+        let root = builder.window(frame, layout)?;
+        let nodes = HitNodes {
+            candidates: builder.candidate_nodes,
+            senses: builder.sense_nodes,
+            actions: builder.action_nodes,
+        };
+        let preedit_node = builder.preedit_node;
+        let content = scene.layout(root, self.stage.text())?;
+        let hits = hit_regions(&scene, root, &nodes, scale)?;
+        let preedit = match preedit_node {
+            Some((node, edges)) => {
+                let (x, y, _, height) = scene.rect_in(node, root)?;
+                Some(PreeditHit {
+                    y,
+                    height,
+                    edges: edges.into_iter().map(|edge| x + edge).collect(),
+                })
+            }
+            None => None,
+        };
+        Ok(Measured {
+            content_width: content.0.ceil().max(0.0) as u32,
+            content_height: content.1.ceil().max(0.0) as u32,
+            hits,
+            preedit,
+        })
     }
 
     /// 跟随系统的「减少动态效果」：开着时过渡直接跳到终点。

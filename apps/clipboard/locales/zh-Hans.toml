@@ -113,3 +113,6 @@ delivery_unconfirmed = "本次私密投递未获确认"
 title = "自定义短语"
 sync = "立即同步"
 empty = "在设置中添加短语，或从已配对设备同步"
+
+[voice]
+cast_failed = "远程语音未送达：没有在线的可接收配对设备，请检查设备连接"

@@ -10,6 +10,7 @@ pub use replica::HistoryReplica;
 pub use request::ClipboardRequest;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use qingjian_learning::ClipboardHistory;
@@ -17,9 +18,13 @@ use qingjian_learning::ClipboardHistory;
 /// 面板、监听和同步都读改写同一个历史文件，一次一个，不然后写的盖掉先写的。
 pub(crate) static LOCK: Mutex<()> = Mutex::new(());
 
+/// 每次在 LOCK 下写盘后递增，缓存据此发现同秒等长覆写。
+pub(super) static GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// 跑一个请求，返回操作之后的整份列表（新的在前）。`limit` 是设置里的最大条数，每次都按它裁。
 pub fn clipboard(user_dir: &Path, request: ClipboardRequest, limit: usize) -> Vec<ClipboardItem> {
     let _guard = LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let writes = !matches!(request, ClipboardRequest::List);
     if let ClipboardRequest::Remove { index } = request {
         replica::mark_deleted(user_dir, index);
     }
@@ -32,6 +37,8 @@ pub fn clipboard(user_dir: &Path, request: ClipboardRequest, limit: usize) -> Ve
     });
     if let Err(error) = result {
         tracing::warn!(%error, "剪贴板历史写不进去");
+    } else if writes {
+        GENERATION.fetch_add(1, Ordering::Release);
     }
     items(&history)
 }
@@ -50,6 +57,8 @@ pub fn clipboard_add_image(
         .and_then(|()| history.add_image(bytes, extension).map(drop));
     if let Err(error) = result {
         tracing::warn!(%error, "剪贴板图片存不进去");
+    } else {
+        GENERATION.fetch_add(1, Ordering::Release);
     }
     items(&history)
 }

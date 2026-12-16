@@ -116,16 +116,8 @@ impl Engine {
         }
         let (_, score, found) = best?;
         if raw_score.is_some_and(|raw| score <= raw) {
-            tracing::debug!(
-                original = %found.original,
-                corrected = %found.corrected,
-                score,
-                raw = raw_score,
-                "原样已经说得通，不纠"
-            );
             return None;
         }
-        tracing::debug!(original = %found.original, corrected = %found.corrected, score, raw = raw_score, "拼写纠正");
         Some(found)
     }
 }

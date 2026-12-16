@@ -28,11 +28,13 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_swipe<'local>(
     handle: jlong,
     input: JString<'local>,
 ) -> jstring {
-    let Some(input) = input_of(&mut env, &input) else {
-        return std::ptr::null_mut();
-    };
-    frame(env, handle, |session| {
-        session.swipe(&input.points, &input.keys)
+    crate::jni::jni_guard(|| {
+        let Some(input) = input_of(&mut env, &input) else {
+            return std::ptr::null_mut();
+        };
+        frame(env, handle, |session| {
+            session.swipe(&input.points, &input.keys)
+        })
     })
 }
 
@@ -44,14 +46,16 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_decodeSwipe<'lo
     handle: jlong,
     input: JString<'local>,
 ) -> jstring {
-    let letters = input_of(&mut env, &input)
-        .and_then(|input| {
-            with_session(handle, |session| {
-                session.decode_swipe(&input.points, &input.keys)
+    crate::jni::jni_guard(|| {
+        let letters = input_of(&mut env, &input)
+            .and_then(|input| {
+                with_session(handle, |session| {
+                    session.decode_swipe(&input.points, &input.keys)
+                })
             })
-        })
-        .unwrap_or_default();
-    env.new_string(letters)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+            .unwrap_or_default();
+        env.new_string(letters)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }

@@ -21,6 +21,9 @@ pub struct Runner<A: App> {
 
     /// 状态变了，下一帧要重建树。
     stale: bool,
+    geometry: Option<(f32, (u32, u32))>,
+    scrolled: bool,
+    hover: Vec<(taffy::NodeId, crate::color::Color)>,
 
     /// 应用要退出。
     quit: bool,
@@ -47,6 +50,9 @@ impl<A: App> Runner<A> {
             stage,
             interaction: Interaction::new(),
             stale: true,
+            geometry: None,
+            scrolled: false,
+            hover: Vec::new(),
             quit: false,
             last_build: None,
             blink_from: Instant::now(),
@@ -109,7 +115,7 @@ impl<A: App> Runner<A> {
         self.app.set_active(active);
         self.active = active;
         self.blink_from = Instant::now();
-        self.stale = true;
+        self.stale |= self.app.active_changes_view();
     }
 
     /// 输入框有焦点时，光标下一次亮灭翻转的时刻；宿主等到那时再要一帧。没在闪为 `None`。
@@ -132,14 +138,25 @@ impl<A: App> Runner<A> {
             self.blink_from = Instant::now();
         }
         let response = self.interaction.handle(event);
-        let rebuild = response.needs_rebuild();
+        let changed = response.needs_rebuild();
+        let mut rebuild = response.changed || !response.messages.is_empty();
+        if !self.stale
+            && !self.stage.has_overlays()
+            && let Some(scroll) = response.scroll
+            && let Ok(Some(positions)) = self.stage.shift_scroll(scroll)
+        {
+            rebuild =
+                self.interaction.refresh_positions(positions) || !response.messages.is_empty();
+            self.scrolled = true;
+        }
+        self.hover.extend(response.hover);
         for message in response.messages {
             if !self.app.update(message) {
                 self.quit = true;
             }
         }
         self.stale |= rebuild;
-        rebuild
+        changed
     }
 
     /// 出下一帧：要重建时重建，否则推进在播的动画；什么都不用画时为 `None`。
@@ -150,13 +167,20 @@ impl<A: App> Runner<A> {
         now: Instant,
     ) -> Result<Option<Painted>, RenderError> {
         let visible = self.active && self.beats(now).is_multiple_of(2);
-        if visible != self.interaction.caret_visible() {
+        let blink_changed = visible != self.interaction.caret_visible();
+        if blink_changed {
             self.interaction.set_caret_visible(visible);
-            // 没有输入框时这个状态没人看，不为它重建
-            self.stale |= self.interaction.text_target().is_some();
         }
-        if self.stale {
+        if self.stale || self.geometry != Some((scale, size)) {
             return self.rebuild(scale, size, now).map(Some);
+        }
+        let caret = (blink_changed && self.interaction.text_target().is_some()).then_some(visible);
+        let hover = std::mem::take(&mut self.hover);
+        let scrolled = std::mem::take(&mut self.scrolled);
+        if (caret.is_some() || !hover.is_empty() || scrolled)
+            && let Some(frame) = self.stage.repaint_micro(caret, hover, scrolled, now)?
+        {
+            return Ok(Some(frame));
         }
         self.stage.tick_at(now)
     }
@@ -170,7 +194,10 @@ impl<A: App> Runner<A> {
     ) -> Result<Painted, RenderError> {
         let start = Instant::now();
         self.stale = false;
+        self.hover.clear();
+        self.scrolled = false;
         // 布局挪动可能让指针换了元素，悬停状态变了要按新状态再建一次；再变也不追了，下次事件会改正
+        self.interaction.prime_focus(self.app.initial_focus());
         let spotlight = self.app.spotlight();
         self.interaction.set_spotlight(spotlight);
         let mut attempts = 0;
@@ -197,6 +224,14 @@ impl<A: App> Runner<A> {
         // 窗口大小变了位置不可比，不过渡；滚动挪动的也不可比：内容整体平移不该一个个节点滑过去
         let compat = ((u64::from(size.0) << 32) | u64::from(size.1))
             ^ self.interaction.scroll_generation().rotate_left(17);
-        self.stage.present(scene, root, content, compat, scale, now)
+        let frame = self
+            .stage
+            .present(scene, root, content, compat, scale, now)?;
+        self.geometry = Some((scale, size));
+        Ok(frame)
     }
 }
+
+#[cfg(test)]
+#[path = "tests.rs"]
+mod tests;

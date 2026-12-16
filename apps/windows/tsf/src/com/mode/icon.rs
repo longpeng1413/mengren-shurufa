@@ -70,6 +70,12 @@ pub(super) fn make(glyph: Glyph) -> Result<HICON> {
     let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
     unsafe {
         let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        if bits.is_null() || !bits.cast::<u32>().is_aligned() {
+            if !DeleteObject(color.into()).as_bool() {
+                crate::com::log::warn("Could not delete invalid mode icon bitmap");
+            }
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
         // 32 位色图按预乘 alpha 解释。
         let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), size * size);
         for (pixel, &alpha) in pixels.iter_mut().zip(mask) {
@@ -79,6 +85,12 @@ pub(super) fn make(glyph: Glyph) -> Result<HICON> {
         }
         // 掩码全 0，透明靠色图的 alpha。
         let mono = CreateBitmap(side, side, 1, 1, None);
+        if mono.is_invalid() {
+            if !DeleteObject(color.into()).as_bool() {
+                crate::com::log::warn("Could not delete mode icon color bitmap");
+            }
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
         let info = ICONINFO {
             fIcon: true.into(),
             xHotspot: 0,

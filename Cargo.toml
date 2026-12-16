@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "mengren/relay",
+    "crates/qingjian-ipc",
     "crates/qingjian-core",
     "crates/qingjian-dictionary",
     "crates/qingjian-translate",
@@ -22,6 +23,37 @@ members = [
     "crates/qingjian-code",
     "apps/linux/server", "apps/linux/ibus", "apps/android/core", "apps/cli", "apps/settings", "apps/clipboard", "apps/macos", "apps/windows/server", "apps/windows/translator", "apps/windows/tsf", "tools/dict-convert", "tools/gloss-gen", "tools/release-sign",
 ]
+default-members = [
+    "mengren/relay",
+    "crates/qingjian-ipc",
+    "crates/qingjian-core",
+    "crates/qingjian-dictionary",
+    "crates/qingjian-translate",
+    "crates/qingjian-learning",
+    "crates/qingjian-platform",
+    "crates/qingjian-predict",
+    "crates/qingjian-voice",
+    "crates/qingjian-voice-offline",
+    "crates/qingjian-lm",
+    "crates/qingjian-format",
+    "crates/qingjian-neural",
+    "crates/qingjian-render",
+    "crates/bamboo-slip",
+    "crates/bamboo-slip-i18n",
+    "crates/qingjian-update",
+    "crates/qingjian-clipboard",
+    "crates/qingjian-clipboard-sync",
+    "crates/qingjian-code",
+    "apps/cli",
+    "apps/settings",
+    "apps/clipboard",
+    "apps/windows/server",
+    "apps/windows/translator",
+    "apps/windows/tsf",
+    "tools/dict-convert",
+    "tools/gloss-gen",
+    "tools/release-sign",
+]
 
 [workspace.package]
 version = "0.1.1"
@@ -35,18 +67,19 @@ all = "warn"
 [workspace.dependencies]
 zeroize = { version = "1", features = ["alloc"] }
 # 内部 crate
+qingjian-ipc = { path = "crates/qingjian-ipc" }
 qingjian-core = { path = "crates/qingjian-core" }
 qingjian-dictionary = { path = "crates/qingjian-dictionary" }
 qingjian-translate = { path = "crates/qingjian-translate" }
 qingjian-learning = { path = "crates/qingjian-learning" }
-qingjian-platform = { path = "crates/qingjian-platform" }
+qingjian-platform = { path = "crates/qingjian-platform", default-features = false }
 qingjian-predict = { path = "crates/qingjian-predict" }
 qingjian-voice = { path = "crates/qingjian-voice" }
 qingjian-voice-offline = { path = "crates/qingjian-voice-offline" }
 qingjian-lm = { path = "crates/qingjian-lm" }
 qingjian-format = { path = "crates/qingjian-format" }
 qingjian-neural = { path = "crates/qingjian-neural" }
-qingjian-render = { path = "crates/qingjian-render" }
+qingjian-render = { path = "crates/qingjian-render", default-features = false }
 qingjian-update = { path = "crates/qingjian-update" }
 # 自绘 UI 引擎：候选窗、状态条、设置程序都画在它上面
 bamboo-slip = { path = "crates/bamboo-slip" }
@@ -136,3 +169,9 @@ windows-registry = "0.6.1"
 # 上游收了就删掉这段回 crates.io。见 docs/design/rendering.md
 [patch.crates-io]
 cosmic-text = { git = "https://github.com/qingjian-team/cosmic-text", rev = "9cf0d65a5e4db381e34907103326673386096be3" }
+
+# 保留默认 panic = "unwind"，保护全仓 FFI/JNI 边界的 catch_unwind 不炸穿宿主进程
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

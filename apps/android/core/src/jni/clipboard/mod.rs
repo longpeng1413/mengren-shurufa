@@ -38,42 +38,44 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardAddIma
     extension: JString<'local>,
     max: jint,
 ) -> ::jni::sys::jboolean {
-    let (Ok(user_dir), Ok(path), Ok(extension)) = (
-        env.get_string(&user_dir).map(String::from),
-        env.get_string(&path).map(String::from),
-        env.get_string(&extension).map(String::from),
-    ) else {
-        return ::jni::sys::JNI_FALSE;
-    };
-    let accepted = catch_unwind(|| {
-        use std::io::Read;
-        let staging = Path::new(&user_dir)
-            .join("clipboard-import")
-            .canonicalize()
-            .ok()?;
-        let path = Path::new(&path).canonicalize().ok()?;
-        if path.parent() != Some(staging.as_path()) {
-            return None;
+    crate::jni::jni_guard(|| {
+        let (Ok(user_dir), Ok(path), Ok(extension)) = (
+            env.get_string(&user_dir).map(String::from),
+            env.get_string(&path).map(String::from),
+            env.get_string(&extension).map(String::from),
+        ) else {
+            return ::jni::sys::JNI_FALSE;
+        };
+        let accepted = catch_unwind(|| {
+            use std::io::Read;
+            let staging = Path::new(&user_dir)
+                .join("clipboard-import")
+                .canonicalize()
+                .ok()?;
+            let path = Path::new(&path).canonicalize().ok()?;
+            if path.parent() != Some(staging.as_path()) {
+                return None;
+            }
+            let file = std::fs::File::open(path).ok()?;
+            let size = file.metadata().ok()?.len();
+            let maximum = qingjian_clipboard_sync::relay::MAX_CONTENT_BYTES;
+            if size == 0 || size >= maximum as u64 {
+                return None;
+            }
+            let mut bytes = Vec::with_capacity(size as usize);
+            file.take(maximum as u64).read_to_end(&mut bytes).ok()?;
+            if bytes.len() >= maximum {
+                return None;
+            }
+            crate::clipboard_add_image(Path::new(&user_dir), &bytes, &extension, limit(max));
+            Some(())
+        });
+        if matches!(accepted, Ok(Some(()))) {
+            ::jni::sys::JNI_TRUE
+        } else {
+            ::jni::sys::JNI_FALSE
         }
-        let file = std::fs::File::open(path).ok()?;
-        let size = file.metadata().ok()?.len();
-        let maximum = qingjian_clipboard_sync::relay::MAX_CONTENT_BYTES;
-        if size == 0 || size >= maximum as u64 {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(size as usize);
-        file.take(maximum as u64).read_to_end(&mut bytes).ok()?;
-        if bytes.len() >= maximum {
-            return None;
-        }
-        crate::clipboard_add_image(Path::new(&user_dir), &bytes, &extension, limit(max));
-        Some(())
-    });
-    if matches!(accepted, Ok(Some(()))) {
-        ::jni::sys::JNI_TRUE
-    } else {
-        ::jni::sys::JNI_FALSE
-    }
+    })
 }
 
 /// [`crate::clipboard`]：`request` 是 [`ClipboardRequest`] 的 JSON，`limit` 是设置里的最大条数。
@@ -85,20 +87,22 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboard<'loca
     request: JString<'local>,
     max: jint,
 ) -> jstring {
-    let (Ok(user_dir), Ok(request)) = (
-        env.get_string(&user_dir).map(String::from),
-        env.get_string(&request).map(String::from),
-    ) else {
-        return std::ptr::null_mut();
-    };
-    let Ok(request) = serde_json::from_str::<ClipboardRequest>(&request) else {
-        tracing::warn!(request, "看不懂的剪贴板请求");
-        return std::ptr::null_mut();
-    };
-    match catch_unwind(|| crate::clipboard(Path::new(&user_dir), request, limit(max))) {
-        Ok(items) => to_java(&env, &items),
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::jni::jni_guard(|| {
+        let (Ok(user_dir), Ok(request)) = (
+            env.get_string(&user_dir).map(String::from),
+            env.get_string(&request).map(String::from),
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(request) = serde_json::from_str::<ClipboardRequest>(&request) else {
+            tracing::warn!(request, "看不懂的剪贴板请求");
+            return std::ptr::null_mut();
+        };
+        match catch_unwind(|| crate::clipboard(Path::new(&user_dir), request, limit(max))) {
+            Ok(items) => to_java(&env, &items),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// 记一张复制的图片：`bytes` 是图片文件内容，`extension` 如 `png`。
@@ -111,19 +115,21 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardAddIma
     extension: JString<'local>,
     max: jint,
 ) -> jstring {
-    let (Ok(user_dir), Ok(extension), Ok(bytes)) = (
-        env.get_string(&user_dir).map(String::from),
-        env.get_string(&extension).map(String::from),
-        env.convert_byte_array(&bytes),
-    ) else {
-        return std::ptr::null_mut();
-    };
-    match catch_unwind(|| {
-        crate::clipboard_add_image(Path::new(&user_dir), &bytes, &extension, limit(max))
-    }) {
-        Ok(items) => to_java(&env, &items),
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::jni::jni_guard(|| {
+        let (Ok(user_dir), Ok(extension), Ok(bytes)) = (
+            env.get_string(&user_dir).map(String::from),
+            env.get_string(&extension).map(String::from),
+            env.convert_byte_array(&bytes),
+        ) else {
+            return std::ptr::null_mut();
+        };
+        match catch_unwind(|| {
+            crate::clipboard_add_image(Path::new(&user_dir), &bytes, &extension, limit(max))
+        }) {
+            Ok(items) => to_java(&env, &items),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// [`crate::phrases`]：`request` 是 [`PhraseRequest`] 的 JSON。
@@ -134,20 +140,22 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_phrases<'local>
     user_dir: JString<'local>,
     request: JString<'local>,
 ) -> jstring {
-    let (Ok(user_dir), Ok(request)) = (
-        env.get_string(&user_dir).map(String::from),
-        env.get_string(&request).map(String::from),
-    ) else {
-        return std::ptr::null_mut();
-    };
-    let Ok(request) = serde_json::from_str::<PhraseRequest>(&request) else {
-        tracing::warn!(request, "看不懂的常用语请求");
-        return std::ptr::null_mut();
-    };
-    match catch_unwind(|| crate::phrases(Path::new(&user_dir), request)) {
-        Ok(page) => to_java(&env, &page),
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::jni::jni_guard(|| {
+        let (Ok(user_dir), Ok(request)) = (
+            env.get_string(&user_dir).map(String::from),
+            env.get_string(&request).map(String::from),
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(request) = serde_json::from_str::<PhraseRequest>(&request) else {
+            tracing::warn!(request, "看不懂的常用语请求");
+            return std::ptr::null_mut();
+        };
+        match catch_unwind(|| crate::phrases(Path::new(&user_dir), request)) {
+            Ok(page) => to_java(&env, &page),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// [`crate::PhraseRules`] 的 JSON：常用语编辑框的缺省分组与输入码长度。
@@ -156,10 +164,10 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_phraseRules<'lo
     env: JNIEnv<'local>,
     _this: JObject<'local>,
 ) -> jstring {
-    match catch_unwind(crate::phrase_rules) {
+    crate::jni::jni_guard(|| match catch_unwind(crate::phrase_rules) {
         Ok(rules) => to_java(&env, &rules),
         Err(_) => std::ptr::null_mut(),
-    }
+    })
 }
 
 /// 拆词：一段文字切成可点选的小块（JSON 字符串数组）。
@@ -170,13 +178,15 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_textPieces<'loc
     handle: jlong,
     text: JString<'local>,
 ) -> jstring {
-    let Ok(text) = env.get_string(&text).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    match with_session(handle, |session| session.pieces(&text)) {
-        Some(pieces) => to_java(&env, &pieces),
-        None => std::ptr::null_mut(),
-    }
+    crate::jni::jni_guard(|| {
+        let Ok(text) = env.get_string(&text).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        match with_session(handle, |session| session.pieces(&text)) {
+            Some(pieces) => to_java(&env, &pieces),
+            None => std::ptr::null_mut(),
+        }
+    })
 }
 
 /// 常用语改过之后重挂带输入码的那些。
@@ -187,14 +197,16 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_reloadPhrases<'
     handle: jlong,
     user_dir: JString<'local>,
 ) {
-    let Ok(user_dir) = env.get_string(&user_dir).map(String::from) else {
-        return;
-    };
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        with_session(handle, |session| {
-            session.reload_phrases(Path::new(&user_dir))
-        })
-    }));
+    crate::jni::jni_guard(|| {
+        let Ok(user_dir) = env.get_string(&user_dir).map(String::from) else {
+            return;
+        };
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            with_session(handle, |session| {
+                session.reload_phrases(Path::new(&user_dir))
+            })
+        }));
+    })
 }
 
 /// 剪贴板卡片的代码显示（[`crate::CodeView`] 的 JSON）：像不像代码、高亮片段（UTF-16 偏移）。
@@ -204,11 +216,13 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_codeView<'local
     _this: JObject<'local>,
     text: JString<'local>,
 ) -> jstring {
-    let Ok(text) = env.get_string(&text).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    match catch_unwind(|| crate::code_view(&text)) {
-        Ok(view) => to_java(&env, &view),
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::jni::jni_guard(|| {
+        let Ok(text) = env.get_string(&text).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        match catch_unwind(|| crate::code_view(&text)) {
+            Ok(view) => to_java(&env, &view),
+            Err(_) => std::ptr::null_mut(),
+        }
+    })
 }

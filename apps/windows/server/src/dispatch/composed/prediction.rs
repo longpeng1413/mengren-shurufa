@@ -15,13 +15,13 @@ impl Router {
         let Some(prediction) = self.engine.poll_prediction() else {
             return;
         };
-        if self
+        if let Some((_, candidate, independent_language)) = self
             .candidate_translation
             .as_ref()
             .is_some_and(|(sequence, _, _)| *sequence == prediction.sequence)
+            .then(|| self.candidate_translation.take())
+            .flatten()
         {
-            let (_, candidate, independent_language) =
-                self.candidate_translation.take().expect("刚检查过候选译文");
             let generated = prediction.sentence.filter(|text| !text.trim().is_empty());
             let updated = if independent_language.is_some() {
                 generated.is_some()
@@ -31,21 +31,19 @@ impl Router {
                         .set_generated_candidate_translation(&candidate, generated)
                 })
             };
-            self.notice = Some(if updated {
-                if let Some(language) = independent_language {
-                    self.set_independent_candidate_translation(
-                        &candidate.text,
-                        language,
-                        generated.as_deref().expect("updated 已检查"),
-                    );
-                    format!("已更新「{}」的中文译词", candidate.text)
-                } else {
-                    self.refresh_candidate_translation(&candidate.text);
-                    format!("已更新「{}」的译文", candidate.text)
-                }
-            } else {
-                "模型没有生成可用译文".to_owned()
-            });
+            self.notice = Some(
+                match (updated, independent_language, generated.as_deref()) {
+                    (true, Some(language), Some(text)) => {
+                        self.set_independent_candidate_translation(&candidate.text, language, text);
+                        format!("已更新「{}」的中文译词", candidate.text)
+                    }
+                    (true, None, _) => {
+                        self.refresh_candidate_translation(&candidate.text);
+                        format!("已更新「{}」的译文", candidate.text)
+                    }
+                    _ => "模型没有生成可用译文".to_owned(),
+                },
+            );
             return;
         }
         if self.translation.is_some() {

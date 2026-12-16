@@ -136,13 +136,14 @@ impl<M> Interaction<M> {
         false
     }
 
-    /// 量出这一帧各滚动区的大小，把超出范围的滚动位置夹回来；返回滚动位置是否因此变了。
+    /// 量出这一帧各滚动区的大小，把超出范围的滚动位置夹回来；返回视口 / 内容大小或滚动位置是否变了。
     pub(super) fn measure_scrolls(
         &mut self,
         boxes: &HashMap<NodeId, (f32, f32, f32, f32)>,
     ) -> bool {
-        self.extents.clear();
-        let mut changed = false;
+        let previous = std::mem::take(&mut self.extents);
+        let mut extent_changed = false;
+        let mut offset_changed = false;
         for element in &self.elements {
             let Some(content) = element.interact.scroll_content else {
                 continue;
@@ -155,20 +156,24 @@ impl<M> Interaction<M> {
                 viewport: (viewport_width, viewport_height),
                 content: (width, height),
             };
+            // 视口或内容大小变了也要重建：虚拟列表按上一帧的范围取项，窗口拉高后不补就缺行。
+            if previous.get(&element.key) != Some(&extent) {
+                extent_changed = true;
+            }
             self.extents.insert(element.key, extent);
             if let Some(offset) = self.offsets.get_mut(&element.key) {
                 let (max_x, max_y) = extent.max();
                 let clamped = (offset.0.clamp(0.0, max_x), offset.1.clamp(0.0, max_y));
                 if clamped != *offset {
                     *offset = clamped;
-                    changed = true;
+                    offset_changed = true;
                 }
             }
         }
-        if changed {
+        if offset_changed {
             self.scroll_generation += 1;
         }
-        changed
+        extent_changed || offset_changed
     }
 
     pub(super) fn scroll(&mut self, dx: f32, dy: f32) -> Response<M> {
@@ -197,6 +202,28 @@ impl<M> Interaction<M> {
                 (old.1 + dy).clamp(0.0, max_y),
             );
             if new != old {
+                if element.interact.scroll_retained
+                    && let Some(content) = element.interact.scroll_content
+                {
+                    let (dx, dy) = (new.0 - old.0, new.1 - old.1);
+                    let thumb = element
+                        .interact
+                        .scroll_thumb
+                        .map(|(node, horizontal, ratio)| {
+                            (
+                                node,
+                                if horizontal {
+                                    (dx * ratio, 0.0)
+                                } else {
+                                    (0.0, dy * ratio)
+                                },
+                            )
+                        });
+                    response.scroll = Some(crate::ui::response::ScrollMotion {
+                        content: (content, (-dx, -dy)),
+                        thumb,
+                    });
+                }
                 self.offsets.insert(key, new);
                 self.scroll_generation += 1;
                 response.changed = true;

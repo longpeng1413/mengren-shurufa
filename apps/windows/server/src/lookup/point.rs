@@ -1,17 +1,20 @@
 //! 鼠标下的词：先问系统辅助接口（网页、Word、记事本这类给出文字范围的程序），
 //! 程序不给文字范围时截图识字（[`super::ocr`]）。在独立的工作线程上调，可能被卡住的程序拖住。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    SAFEARRAY,
 };
 use windows::Win32::System::Ole::{
-    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound,
-    SafeArrayUnaccessData,
+    SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetDim, SafeArrayGetElemsize,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
 };
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationTextPattern, IUIAutomationTextRange, TextUnit_Word,
-    UIA_TextPatternId,
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationTextPattern,
+    IUIAutomationTextRange, TextUnit_Word, UIA_TextPatternId,
 };
 
 /// 往上找带 TextPattern 的祖先的层数上限。
@@ -23,31 +26,97 @@ const MAX_CHARS: i32 = 64;
 /// 词框四周放宽多少再判断鼠标在不在词上（物理像素）：有的程序给的框比字形略小。
 const SLACK: i32 = 2;
 
+static CHECKING: AtomicBool = AtomicBool::new(false);
+
+struct CheckingGuard(&'static AtomicBool);
+
+impl CheckingGuard {
+    fn acquire(checking: &'static AtomicBool) -> Option<Self> {
+        if checking.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(Self(checking))
+    }
+}
+
+impl Drop for CheckingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// 鼠标 `(x, y)` 下的词及其屏幕位置；取不到回 `None`。
 pub(super) fn word_at(x: i32, y: i32) -> Option<(String, RECT)> {
-    if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+    use crate::selection::uia::TextPrivacy;
+    use std::time::Duration;
+
+    if super::is_private() {
         return None;
     }
-    let found = match automation_word(x, y) {
-        Ok(found) => found,
-        // 程序没给文字范围：截图识字
-        Err(error) => {
-            tracing::debug!(%error, "hover word unavailable through UI Automation");
-            super::ocr::word_at(x, y)
+    let target = super::icon::root_at(x, y);
+    let result = CheckingGuard::acquire(&CHECKING).and_then(|checking| {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("qingjian-hover-uia".into())
+            .spawn(move || {
+                let result = inspect_point(x, y);
+                drop(checking);
+                send.send(result).ok();
+            })
+            .ok()?;
+        receive.recv_timeout(Duration::from_millis(800)).ok()
+    });
+    if super::is_private() || super::icon::root_at(x, y) != target {
+        return None;
+    }
+    match result {
+        Some((TextPrivacy::Password, _)) => None,
+        Some((TextPrivacy::Allowed, found)) => found,
+        _ => {
+            if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+                return None;
+            }
+            let result = super::ocr::word_at(x, y);
+            unsafe { CoUninitialize() };
+            result
         }
-    };
+    }
+}
+
+fn inspect_point(x: i32, y: i32) -> (crate::selection::uia::TextPrivacy, Option<(String, RECT)>) {
+    use crate::selection::uia::{TextPrivacy, allows_text};
+
+    if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
+        return (TextPrivacy::Unavailable, None);
+    }
+    let found = (|| -> windows::core::Result<_> {
+        let (automation, element) = unsafe {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let element = automation.ElementFromPoint(POINT { x, y })?;
+            (automation, element)
+        };
+        let privacy = allows_text(&automation, &element);
+        if privacy == TextPrivacy::Allowed {
+            return automation_word(&automation, element, x, y).map(|found| (privacy, found));
+        }
+        Ok((privacy, None))
+    })()
+    .unwrap_or((TextPrivacy::Unavailable, None));
     unsafe { CoUninitialize() };
     found
 }
 
-/// 用辅助接口取词：程序给了文字范围就回 `Ok`（鼠标不在字上时是 `Ok(None)`，不再截图），没给回 `Err`。
-fn automation_word(x: i32, y: i32) -> windows::core::Result<Option<(String, RECT)>> {
+/// 程序给了文字范围就回 Ok，没给回 Err 供调用方改用识字。
+fn automation_word(
+    automation: &IUIAutomation,
+    mut element: IUIAutomationElement,
+    x: i32,
+    y: i32,
+) -> windows::core::Result<Option<(String, RECT)>> {
+    let point = POINT { x, y };
     unsafe {
-        let automation: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
-        let point = POINT { x, y };
         let walker = automation.ControlViewWalker()?;
-        let mut element = automation.ElementFromPoint(point)?;
         for _ in 0..=MAX_PARENTS {
             // 不支持时 windows 库把「成功但为空」也当错误交回来
             if let Ok(pattern) =
@@ -79,12 +148,26 @@ fn boxes(range: &IUIAutomationTextRange) -> windows::core::Result<Vec<RECT>> {
         if array.is_null() {
             return Ok(Vec::new());
         }
-        let lower = SafeArrayGetLBound(array, 1)?;
-        let upper = SafeArrayGetUBound(array, 1)?;
-        let count = usize::try_from(upper - lower + 1).unwrap_or(0);
+        let array = RectArray(array);
+        if SafeArrayGetDim(array.0) != 1
+            || SafeArrayGetElemsize(array.0) as usize != size_of::<f64>()
+        {
+            return Ok(Vec::new());
+        }
+        let lower = SafeArrayGetLBound(array.0, 1)?;
+        let upper = SafeArrayGetUBound(array.0, 1)?;
+        let count = usize::try_from(i64::from(upper) - i64::from(lower) + 1).unwrap_or(0);
+        if count == 0 || count > isize::MAX as usize / size_of::<f64>() {
+            return Ok(Vec::new());
+        }
         let mut data = std::ptr::null_mut();
-        SafeArrayAccessData(array, &mut data)?;
-        let values = std::slice::from_raw_parts(data.cast::<f64>(), count);
+        SafeArrayAccessData(array.0, &mut data)?;
+        let _access = ArrayAccess { array: &array };
+        let data = data.cast::<f64>();
+        if data.is_null() || !data.is_aligned() {
+            return Ok(Vec::new());
+        }
+        let values = std::slice::from_raw_parts(data, count);
         let rects = values
             .chunks_exact(4)
             .map(|v| RECT {
@@ -94,8 +177,48 @@ fn boxes(range: &IUIAutomationTextRange) -> windows::core::Result<Vec<RECT>> {
                 bottom: (v[1] + v[3]) as i32,
             })
             .collect();
-        let _ = SafeArrayUnaccessData(array);
-        let _ = SafeArrayDestroy(array);
         Ok(rects)
     }
+}
+
+struct RectArray(*mut SAFEARRAY);
+
+impl Drop for RectArray {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { SafeArrayDestroy(self.0) } {
+            tracing::debug!(
+                code = error.code().0,
+                "Could not release UI Automation rectangles"
+            );
+        }
+    }
+}
+
+struct ArrayAccess<'a> {
+    array: &'a RectArray,
+}
+
+impl Drop for ArrayAccess<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { SafeArrayUnaccessData(self.array.0) } {
+            tracing::debug!(
+                code = error.code().0,
+                "Could not unlock UI Automation rectangles"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn checking_flag_is_released_when_the_worker_panics() {
+    static CHECKING: AtomicBool = AtomicBool::new(false);
+    let checking = CheckingGuard::acquire(&CHECKING).expect("initial UIA check");
+    assert!(CheckingGuard::acquire(&CHECKING).is_none());
+    let worker = std::thread::spawn(move || {
+        let _checking = checking;
+        panic!("simulated UIA worker failure");
+    });
+    assert!(worker.join().is_err());
+    assert!(CheckingGuard::acquire(&CHECKING).is_some());
 }

@@ -1,6 +1,12 @@
 //! `Learner` trait 的实现：Engine 上屏 / 撤销 / 删候选时调进来的记账。
 
-use super::*;
+use foldhash::HashMap;
+use qingjian_core::sentence::{Context, UserNgram};
+use qingjian_core::{Candidate, Forgotten, Learner};
+use qingjian_dictionary::{Dictionary, WordList};
+
+use super::decay::Decay;
+use super::{FrequencyLearner, MAX_CHOICE_ENTRIES, MAX_DEMOTION, RAW_MARK};
 
 /// 这次选择要不要在读音键上另记一份：换个打法（`wod` / 双拼对全拼读音）也认账。
 /// 候选盖满整段时读音与字面相同，只记一份；单字母简拼不泛化——那里翻页选词的意图太弱，
@@ -52,7 +58,6 @@ impl Learner for FrequencyLearner {
             .or_insert_with(|| Decay::from_parts(0, now))
             .record(1, now);
         self.dirty = true;
-        tracing::debug!(text = %candidate.text, "记录用户选择");
     }
 
     fn weight(&self, text: &str) -> u32 {
@@ -74,7 +79,6 @@ impl Learner for FrequencyLearner {
         if self.choice_count() > MAX_CHOICE_ENTRIES {
             self.decay_choices();
         }
-        tracing::debug!(input, reading = %reading, text, "记录输入串下的选择");
     }
 
     fn choice_weight(&self, input: &str, text: &str) -> u32 {
@@ -93,7 +97,6 @@ impl Learner for FrequencyLearner {
                 self.counts.remove(text);
             }
             self.dirty = true;
-            tracing::debug!(text, "撤销用户选择");
         }
     }
 
@@ -123,7 +126,6 @@ impl Learner for FrequencyLearner {
         }
         self.words_dirty = true;
         self.rebuild_words();
-        tracing::debug!(text, ?syllables, "记录用户词");
     }
 
     fn user_words(&self) -> Option<&Dictionary> {
@@ -136,15 +138,30 @@ impl Learner for FrequencyLearner {
         }
         self.tick();
         let now = self.today.get();
-        let entry = self
-            .english
-            .entry(word.to_ascii_lowercase())
-            .or_insert_with(|| (word.to_owned(), Decay::from_parts(0, now)));
-        entry.1.record(1, now);
-        let count = entry.1.count;
+        let code = word.to_ascii_lowercase();
+        let (stored_word, effective_freq) = {
+            let entry = self
+                .english
+                .entry(code.clone())
+                .or_insert_with(|| (word.to_owned(), Decay::from_parts(0, now)));
+            entry.1.record(1, now);
+            (
+                entry.0.clone(),
+                entry.1.effective(now, self.half_life_days).max(1),
+            )
+        };
         self.english_dirty = true;
-        self.rebuild_english();
-        tracing::debug!(word, count, "记录个人英文词");
+        if self.english_list_day != now && self.english.len() > 1 {
+            self.rebuild_english();
+        } else {
+            let list = self.english_list.get_or_insert_with(WordList::default);
+            if let Err(error) = list.upsert(&code, &stored_word, effective_freq) {
+                tracing::warn!(%error, "Failed to update personal English word list incrementally");
+                self.rebuild_english();
+            } else {
+                self.english_list_day = now;
+            }
+        }
     }
 
     fn user_english(&self) -> Option<&WordList> {
@@ -157,7 +174,6 @@ impl Learner for FrequencyLearner {
         }
         self.ngram.record_times(context, word, times);
         self.ngram_dirty = true;
-        tracing::debug!(?context, word, times, "记录词转移");
     }
 
     fn user_ngram(&self) -> Option<&UserNgram> {
@@ -177,7 +193,6 @@ impl Learner for FrequencyLearner {
             .or_insert_with(|| Decay::from_parts(0, now))
             .record(1, now);
         self.typos_dirty = true;
-        tracing::debug!(typed, intended, "记录敲错");
     }
 
     fn unrecord_typo(&mut self, typed: &str, intended: &str) {
@@ -235,7 +250,6 @@ impl Learner for FrequencyLearner {
             forgotten.learning = true;
             self.ngram_dirty = true;
         }
-        tracing::debug!(text, ?forgotten, "删除词");
         forgotten
     }
 
@@ -248,7 +262,6 @@ impl Learner for FrequencyLearner {
             .or_default();
         *count = (*count + 1).min(MAX_DEMOTION);
         self.demoted_dirty = true;
-        tracing::debug!(input, text, times = *count, "降权");
     }
 
     fn undemote(&mut self, input: &str, text: &str) -> bool {
@@ -268,11 +281,16 @@ impl Learner for FrequencyLearner {
     }
 
     fn forget_english(&mut self, word: &str) -> bool {
-        if self.english.remove(&word.to_ascii_lowercase()).is_none() {
+        let code = word.to_ascii_lowercase();
+        if self.english.remove(&code).is_none() {
             return false;
         }
         self.english_dirty = true;
-        self.rebuild_english();
+        if self.english.is_empty() {
+            self.english_list = None;
+        } else if let Some(list) = &mut self.english_list {
+            list.remove(&code);
+        }
         true
     }
 
@@ -280,80 +298,63 @@ impl Learner for FrequencyLearner {
         let Some(path) = self.path.clone() else {
             return;
         };
+        if !self.has_unsaved() {
+            return;
+        }
         self.tick();
         if self.dirty {
-            match self.save_to(&path) {
-                Ok(()) => {
-                    tracing::info!(path = %path.display(), entries = self.counts.len(), "用户词频已保存")
-                }
-                Err(error) => tracing::warn!(path = %path.display(), %error, "用户词频保存失败"),
-            }
+            let (main, days) = self.render_counts();
+            let days_path = Self::days_path(&path);
+            crate::persist::write_atomic_async(path.clone(), main);
+            crate::persist::write_atomic_async(days_path, days);
+            self.dirty = false;
+            self.pending_async = true;
         }
         if self.words_dirty {
             let words_path = Self::words_path(&path);
-            match self.save_words_to(&words_path) {
-                Ok(()) => {
-                    tracing::info!(path = %words_path.display(), entries = self.words.len(), "用户词已保存")
-                }
-                Err(error) => {
-                    tracing::warn!(path = %words_path.display(), %error, "用户词保存失败")
-                }
-            }
+            let content = self.render_words();
+            crate::persist::write_atomic_async(words_path, content);
+            self.words_dirty = false;
+            self.pending_async = true;
         }
         if self.english_dirty {
             let english_path = Self::english_path(&path);
-            match self.save_english_to(&english_path) {
-                Ok(()) => {
-                    tracing::info!(path = %english_path.display(), entries = self.english.len(), "个人英文词已保存")
-                }
-                Err(error) => {
-                    tracing::warn!(path = %english_path.display(), %error, "个人英文词保存失败")
-                }
-            }
+            let days_path = Self::english_days_path(&english_path);
+            let (main, days) = self.render_english();
+            crate::persist::write_atomic_async(english_path, main);
+            crate::persist::write_atomic_async(days_path, days);
+            self.english_dirty = false;
+            self.pending_async = true;
         }
         if self.ngram_dirty {
             let ngram_path = Self::ngram_path(&path);
-            match self.save_ngram_to(&ngram_path) {
-                Ok(()) => {
-                    tracing::info!(path = %ngram_path.display(), transitions = self.ngram.transition_count(), "个人 n-gram 已保存")
-                }
-                Err(error) => {
-                    tracing::warn!(path = %ngram_path.display(), %error, "个人 n-gram 保存失败")
-                }
-            }
+            let content = self.render_ngram();
+            crate::persist::write_atomic_async(ngram_path, content);
+            self.ngram_dirty = false;
+            self.pending_async = true;
         }
         if self.choices_dirty {
             let choices_path = Self::choices_path(&path);
-            match self.save_choices_to(&choices_path) {
-                Ok(()) => {
-                    tracing::info!(path = %choices_path.display(), entries = self.choice_count(), "输入串选择已保存")
-                }
-                Err(error) => {
-                    tracing::warn!(path = %choices_path.display(), %error, "输入串选择保存失败")
-                }
-            }
+            let content = self.render_choices();
+            crate::persist::write_atomic_async(choices_path, content);
+            self.choices_dirty = false;
+            self.pending_async = true;
         }
         if self.demoted_dirty {
             let demoted_path = Self::demoted_path(&path);
-            match self.save_demoted_to(&demoted_path) {
-                Ok(()) => {
-                    tracing::info!(path = %demoted_path.display(), entries = self.demoted_count(), "降权表已保存")
-                }
-                Err(error) => {
-                    tracing::warn!(path = %demoted_path.display(), %error, "降权表保存失败")
-                }
-            }
+            let content = self.render_demoted();
+            crate::persist::write_atomic_async(demoted_path, content);
+            self.demoted_dirty = false;
+            self.pending_async = true;
         }
         if self.typos_dirty {
             let typos_path = Self::typos_path(&path);
-            match self.save_typos_to(&typos_path) {
-                Ok(()) => {
-                    tracing::info!(path = %typos_path.display(), entries = self.typo_count_total(), "个人敲错表已保存")
-                }
-                Err(error) => {
-                    tracing::warn!(path = %typos_path.display(), %error, "个人敲错表保存失败")
-                }
-            }
+            let days_path = Self::typos_days_path(&typos_path);
+            let (main, days) = self.render_typos();
+            crate::persist::write_atomic_async(typos_path, main);
+            crate::persist::write_atomic_async(days_path, days);
+            self.typos_dirty = false;
+            self.pending_async = true;
         }
     }
 }

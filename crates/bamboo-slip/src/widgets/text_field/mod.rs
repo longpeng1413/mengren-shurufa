@@ -412,12 +412,6 @@ impl<'a> TextField<'a> {
         on_edit: &(impl Fn(Edit) -> M + Clone + 'static),
     ) -> Result<Vec<NodeId>, RenderError> {
         let colors = &theme.colors;
-        // 熄灭的半拍只换透明色，不拿掉节点：文字不跟着挪
-        let caret_color = if ui.caret_visible() {
-            colors.accent
-        } else {
-            colors.accent.transparent()
-        };
         let flow = TextFlow {
             text: self.edit.text(),
             preedit: self.edit.preedit(),
@@ -429,13 +423,15 @@ impl<'a> TextField<'a> {
             secret: self.secret,
             style: self.style(theme, colors.text),
             placeholder_style: self.style(theme, colors.secondary),
-            caret_bar: (theme.px(1.5), theme.px(16.0), caret_color),
+            caret_bar: (theme.px(1.5), theme.px(16.0), colors.accent),
             selection_paint: solid(Some(colors.selected), None, theme.px(2.0)),
         }
         .build(ui.scene())?;
         for target in flow.targets {
             match target {
                 FlowTarget::Caret(node) => {
+                    let visible = ui.caret_visible();
+                    ui.scene().register_caret(node, visible);
                     ui.interact(node, key.child("caret"), Interact::new());
                 }
                 _ if self.disabled => {}

@@ -61,10 +61,21 @@ impl Engine {
         {
             return Vec::new();
         }
-        let now = jiff::Zoned::now();
-        self.number_phrases(run)
+        let phrases = self.number_phrases(run);
+        if phrases.is_empty() {
+            return Vec::new();
+        }
+        let mut lazy_now: Option<jiff::Zoned> = None;
+        phrases
             .into_iter()
-            .map(|phrase| expand_variables(&phrase.text, &now).into_owned())
+            .map(|phrase| {
+                if phrase.text.contains(['{', '}']) {
+                    let now = lazy_now.get_or_insert_with(jiff::Zoned::now);
+                    expand_variables(&phrase.text, now).into_owned()
+                } else {
+                    phrase.text.clone()
+                }
+            })
             .filter(|text| text != run)
             .take(MAX_COMPLETIONS)
             .map(|text| (digits, text))

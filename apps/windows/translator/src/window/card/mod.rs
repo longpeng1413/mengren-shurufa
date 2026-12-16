@@ -7,7 +7,8 @@ mod arrange;
 mod show;
 mod words;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
 use qingjian_platform::Config;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -19,6 +20,7 @@ use windows::Win32::Graphics::Gdi::{HDC, HFONT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODT_MENU};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     BS_OWNERDRAW, CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, ES_AUTOVSCROLL, ES_MULTILINE,
     ES_READONLY, GetDlgCtrlID, HMENU, IDC_ARROW, LoadCursorW, RegisterClassW, WA_INACTIVE,
@@ -28,8 +30,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT,
-    HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, MSGF_MENU, WM_ENTERIDLE, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_MEASUREITEM, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SIZE, WM_SIZING,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, MINMAXINFO, MSGF_MENU, WM_DPICHANGED, WM_ENTERIDLE,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_MEASUREITEM, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SIZE,
+    WM_SIZING,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -44,6 +47,9 @@ pub(super) const CARD_COMMAND: u32 = windows::Win32::UI::WindowsAndMessaging::WM
 /// 卡片该收起了（点到别处、关闭）。
 pub(super) const CARD_CLOSE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 21;
 
+pub(super) const CARD_RESIZE: u32 = CARD_CLOSE + 2;
+pub(super) const CARD_ENGAGE: u32 = CARD_CLOSE + 3;
+
 /// 边框四周多宽算拖边框、标题一栏多高算拖动（96 DPI 下的像素）。
 const EDGE: i32 = 6;
 const HEADER: i32 = 46;
@@ -51,9 +57,33 @@ const HEADER: i32 = 46;
 thread_local! {
     /// 正在拖边框（`WM_SIZING` 到 `WM_EXITSIZEMOVE` 之间）：这期间的 `WM_SIZE` 才是用户改的大小。
     static SIZING: Cell<bool> = const { Cell::new(false) };
+    static BOUND: RefCell<Weak<RefCell<Card>>> = const { RefCell::new(Weak::new()) };
 
-    /// 卡片本体，见 [`Card::bind`]：拖边框时窗口过程直接重排，不排队（排队会在松手后一口气重排几十次、闪个不停）。
-    static BOUND: Cell<*mut Card> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+pub(super) fn bind(card: &Rc<RefCell<Card>>) {
+    BOUND.with_borrow_mut(|bound| *bound = Rc::downgrade(card));
+}
+
+fn request_resize(hwnd: HWND, manual: bool) {
+    let Some(card) = BOUND.with_borrow(Weak::upgrade) else {
+        return;
+    };
+    match card.try_borrow_mut() {
+        Ok(mut card) if card.hwnd == hwnd => card.resize_visible(manual),
+        Ok(_) => {}
+        Err(_) => super::EVENTS.with_borrow_mut(|queue| {
+            if let Some((_, queued, _)) =
+                queue.iter_mut().find(|(event, _, _)| *event == CARD_RESIZE)
+            {
+                if manual {
+                    *queued = 0;
+                }
+            } else {
+                queue.push_back((CARD_RESIZE, usize::from(!manual), 0));
+            }
+        }),
+    };
 }
 
 /// 正在拖卡片边框。
@@ -224,13 +254,6 @@ impl Card {
         }
     }
 
-    /// 登记卡片本体的地址，拖边框时窗口过程直接调 [`Card::resized`]。
-    /// 调用后卡片不能再挪动（翻译窗口建好后放在 `run` 的局部变量里，到进程退出都不动）。
-    /// 拖边框是系统在 `DispatchMessageW` 里跑的模态循环，那时没有别处借用卡片。
-    pub(super) fn bind(&mut self) {
-        BOUND.set(self as *mut Card);
-    }
-
     /// 用户动了卡片（拖边框、移动、点按钮）：按用户定的大小排，悬停卡片也不再因鼠标走开而收起。
     pub(super) fn engage(&mut self) {
         self.hover = false;
@@ -258,7 +281,13 @@ impl Card {
 
 impl Drop for Card {
     fn drop(&mut self) {
-        if let Some((title, font, small, _)) = self.fonts.take() {
+        let destroyed = unsafe {
+            DestroyWindow(self.hwnd).is_ok()
+                || !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(self.hwnd)).as_bool()
+        };
+        self.hwnd = HWND::default();
+        SIZING.set(false);
+        if destroyed && let Some((title, font, small, _)) = self.fonts.take() {
             for font in [title, font, small] {
                 let _ = unsafe { windows::Win32::Graphics::Gdi::DeleteObject(font.into()) };
             }
@@ -267,90 +296,93 @@ impl Drop for Card {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg {
-        // 卡片的「循环」菜单以卡片为归属窗口，菜单项的自绘也到这里
-        WM_DRAWITEM if l.0 != 0 => {
-            let item = unsafe { &*(l.0 as *const DRAWITEMSTRUCT) };
-            if item.CtlType == ODT_MENU {
-                super::popup::draw(item);
-            } else {
-                colors::draw_button(item);
-            }
-            LRESULT(1)
-        }
-        WM_MEASUREITEM if l.0 != 0 => {
-            super::popup::measure(unsafe { &mut *(l.0 as *mut MEASUREITEMSTRUCT) });
-            LRESULT(1)
-        }
-        WM_ENTERIDLE if w.0 as u32 == MSGF_MENU => {
-            super::popup::frame(HWND(l.0 as _));
-            LRESULT(0)
-        }
-        WM_ERASEBKGND if colors::erase_panels(hwnd, HDC(w.0 as _), &[ORIGINAL, BODY, DETAILS]) => {
-            LRESULT(1)
-        }
-        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
-            let id = unsafe { GetDlgCtrlID(HWND(l.0 as _)) } as usize;
-            let dc = HDC(w.0 as _);
-            match colors::brush(dc, matches!(id, ORIGINAL | BODY | DETAILS)) {
-                Some(brush) => {
-                    if matches!(id, PHONETIC | EXTRA | ORIGINAL) {
-                        colors::mute(dc);
-                    }
-                    LRESULT(brush.0 as isize)
+    qingjian_platform::ffi::guard(LRESULT(0), || {
+        match msg {
+            // 卡片的「循环」菜单以卡片为归属窗口，菜单项的自绘也到这里
+            WM_DRAWITEM if l.0 != 0 => {
+                let item = unsafe { &*(l.0 as *const DRAWITEMSTRUCT) };
+                if item.CtlType == ODT_MENU {
+                    super::popup::draw(item);
+                } else {
+                    colors::draw_button(item);
                 }
-                None => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+                LRESULT(1)
             }
-        }
-        WM_COMMAND => {
-            super::EVENTS.with_borrow_mut(|queue| queue.push_back((CARD_COMMAND, w.0)));
-            LRESULT(0)
-        }
-        WM_ACTIVATE if (w.0 & 0xffff) as u32 == WA_INACTIVE => {
-            super::EVENTS.with_borrow_mut(|queue| queue.push_back((CARD_CLOSE, 0)));
-            LRESULT(0)
-        }
-        WM_CLOSE => {
-            super::EVENTS.with_borrow_mut(|queue| queue.push_back((CARD_CLOSE, 0)));
-            LRESULT(0)
-        }
-        WM_NCHITTEST => hit_test(hwnd, l),
-        WM_GETMINMAXINFO => {
-            let info = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
-            info.ptMinTrackSize.x = arrange::MIN_WIDTH * dpi / 96;
-            info.ptMinTrackSize.y = arrange::MIN_HEIGHT * dpi / 96;
-            LRESULT(0)
-        }
-        WM_SIZING => {
-            SIZING.set(true);
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
-        }
-        WM_EXITSIZEMOVE => {
-            SIZING.set(false);
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
-        }
-        WM_SIZE if SIZING.get() => {
-            let card = BOUND.get();
-            if !card.is_null() {
-                // SAFETY: 见 Card::bind，拖边框的模态循环里没有别处借用卡片，卡片地址不变
-                let card = unsafe { &mut *card };
-                card.engage();
-                card.manual = true;
-                card.resized();
+            WM_MEASUREITEM if l.0 != 0 => {
+                super::popup::measure(unsafe { &mut *(l.0 as *mut MEASUREITEMSTRUCT) });
+                LRESULT(1)
             }
-            LRESULT(0)
-        }
-        WM_NCLBUTTONDOWN => {
-            let card = BOUND.get();
-            if !card.is_null() {
-                // SAFETY: 同上，按下标题栏或边框时还没进入别的借用
-                unsafe { (*card).engage() };
+            WM_ENTERIDLE if w.0 as u32 == MSGF_MENU => {
+                super::popup::frame(HWND(l.0 as _));
+                LRESULT(0)
             }
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            WM_ERASEBKGND
+                if colors::erase_panels(hwnd, HDC(w.0 as _), &[ORIGINAL, BODY, DETAILS]) =>
+            {
+                LRESULT(1)
+            }
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
+                let id = unsafe { GetDlgCtrlID(HWND(l.0 as _)) } as usize;
+                let dc = HDC(w.0 as _);
+                match colors::brush(dc, matches!(id, ORIGINAL | BODY | DETAILS)) {
+                    Some(brush) => {
+                        if matches!(id, PHONETIC | EXTRA | ORIGINAL) {
+                            colors::mute(dc);
+                        }
+                        LRESULT(brush.0 as isize)
+                    }
+                    None => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+                }
+            }
+            WM_COMMAND => {
+                super::EVENTS.with_borrow_mut(|queue| queue.push_back((CARD_COMMAND, w.0, 0)));
+                LRESULT(0)
+            }
+            WM_ACTIVATE if (w.0 & 0xffff) as u32 == WA_INACTIVE => {
+                super::EVENTS.with_borrow_mut(|queue| queue.push_back((CARD_CLOSE, 0, 0)));
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                super::EVENTS.with_borrow_mut(|queue| queue.push_back((CARD_CLOSE, 0, 0)));
+                LRESULT(0)
+            }
+            WM_NCHITTEST => hit_test(hwnd, l),
+            WM_GETMINMAXINFO => {
+                let info = l.0 as *mut MINMAXINFO;
+                if info.is_null() || !info.is_aligned() {
+                    return LRESULT(0);
+                }
+                let info = unsafe { &mut *info };
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+                info.ptMinTrackSize.x = arrange::MIN_WIDTH * dpi / 96;
+                info.ptMinTrackSize.y = arrange::MIN_HEIGHT * dpi / 96;
+                LRESULT(0)
+            }
+            WM_SIZING => {
+                SIZING.set(true);
+                unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            }
+            WM_EXITSIZEMOVE => {
+                SIZING.set(false);
+                unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            }
+            WM_SIZE if SIZING.get() => {
+                request_resize(hwnd, true);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                if unsafe { super::apply_dpi_bounds(hwnd, l) } {
+                    request_resize(hwnd, false);
+                }
+                LRESULT(0)
+            }
+            WM_NCLBUTTONDOWN => {
+                super::EVENTS.with_borrow_mut(|queue| queue.push_back((CARD_ENGAGE, 0, 0)));
+                unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
-    }
+    })
 }
 
 /// 卡片没有系统边框：四周一圈当边框拖大小，标题一栏当标题栏拖动；落在按钮等子控件上的不归这里管。
@@ -382,4 +414,103 @@ fn hit_test(hwnd: HWND, l: LPARAM) -> LRESULT {
         _ => HTCLIENT,
     };
     LRESULT(area as isize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BODY, BOUND, CARD_RESIZE, Card, SIZING, bind, request_resize};
+    use crate::window::EVENTS;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, GetWindowRect, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW,
+        SetWindowPos, WM_DPICHANGED,
+    };
+
+    #[test]
+    fn hidden_card_ignores_resize_and_reentrant_requests_coalesce() {
+        let card = Rc::new(RefCell::new(
+            Card::new(qingjian_platform::Config::default(), false).expect("hidden Win32 card"),
+        ));
+        bind(&card);
+        let hwnd = card.borrow().hwnd;
+
+        let borrowed = card.borrow_mut();
+        request_resize(hwnd, false);
+        request_resize(hwnd, true);
+        request_resize(hwnd, true);
+        drop(borrowed);
+
+        EVENTS.with_borrow_mut(|events| {
+            let event = events.pop_front().expect("deferred resize");
+            assert_eq!(event, (CARD_RESIZE, 0, 0));
+            assert!(events.is_empty());
+            card.borrow_mut().resize_visible(event.1 == 0);
+        });
+        request_resize(hwnd, true);
+        assert!(!card.borrow().manual);
+        assert!(card.borrow().fonts.is_none());
+        drop(card);
+        assert!(BOUND.with_borrow(|card| card.upgrade().is_none()));
+    }
+    #[test]
+    fn win32_resize_is_immediate_and_dpi_change_uses_the_suggested_bounds() {
+        let card = Rc::new(RefCell::new(
+            Card::new(qingjian_platform::Config::default(), false).expect("offscreen Win32 card"),
+        ));
+        bind(&card);
+        let (hwnd, body) = {
+            let card = card.borrow();
+            (card.hwnd, card.controls[BODY])
+        };
+        SIZING.set(true);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                -30000,
+                -30000,
+                420,
+                300,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+            )
+        }
+        .expect("dispatch live resize");
+        let mut first = RECT::default();
+        unsafe { GetClientRect(body, &mut first) }.expect("measure resized body");
+        assert!(first.right > 0);
+        assert!(card.borrow().manual);
+        EVENTS.with_borrow(|events| assert!(!events.iter().any(|event| event.0 == CARD_RESIZE)));
+
+        SIZING.set(false);
+        let suggested = RECT {
+            left: -30000,
+            top: -30000,
+            right: -29480,
+            bottom: -29640,
+        };
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM(0)),
+                Some(LPARAM((&raw const suggested) as isize)),
+            )
+        };
+        let mut actual = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut actual) }.expect("DPI window bounds");
+        assert_eq!(
+            (actual.left, actual.top, actual.right, actual.bottom),
+            (
+                suggested.left,
+                suggested.top,
+                suggested.right,
+                suggested.bottom
+            )
+        );
+        let mut second = RECT::default();
+        unsafe { GetClientRect(body, &mut second) }.expect("DPI body bounds");
+        assert!(second.right > first.right);
+    }
 }

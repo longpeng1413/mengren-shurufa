@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ASFW_ANY, AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId,
 };
 
-use qingjian_platform::protocol::IndicatorCommand;
+use qingjian_ipc::protocol::IndicatorCommand;
 
 use super::TextService_Impl;
 use crate::com::log::log;
@@ -58,7 +58,7 @@ impl TextService_Impl {
         match self.engine.borrow_mut().as_mut() {
             Some(client) => {
                 if let Err(error) = client.indicator(command) {
-                    log(&format!("右键菜单发给 Server 失败: {error}"));
+                    log(format_args!("右键菜单发给 Server 失败: {error}"));
                 }
             }
             None => log("右键菜单：没连上 Server"),

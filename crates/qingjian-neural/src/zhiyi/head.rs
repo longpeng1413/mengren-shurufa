@@ -27,7 +27,7 @@ pub(super) struct ChoiceHead {
 }
 
 impl ChoiceHead {
-    pub fn load(w: &Weights) -> Result<Self> {
+    pub fn load(w: &Weights<'_>) -> Result<Self> {
         let norm = |name: &str| -> Result<(Tensor, Tensor)> {
             Ok((
                 w.get(&format!("{name}.weight"))?,

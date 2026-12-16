@@ -75,7 +75,12 @@ fn menu_items() -> [&'static str; 4] {
     ]
 }
 
-fn list(ui: &mut Ui<Message>, context: &Context, size: (u32, u32)) -> Result<NodeId, RenderError> {
+fn list(
+    ui: &mut Ui<Message>,
+    context: &Context,
+    size: (u32, u32),
+    visible_only: bool,
+) -> Result<NodeId, RenderError> {
     let theme = &context.theme;
     let app = context.app;
     let horizontal = app.horizontal();
@@ -88,11 +93,36 @@ fn list(ui: &mut Ui<Message>, context: &Context, size: (u32, u32)) -> Result<Nod
     } else {
         card::Extent::Wide(size.0 as f32 - theme.px(PANEL_PADDING * 2.0))
     };
-    let mut cards = Vec::with_capacity(app.items.len());
+    let local = ("list", app.list_generation);
+    let (offset, measured) = ui.scroll(ui.key(local));
+    let (offset, viewport) = if horizontal {
+        (
+            offset.0,
+            measured.map_or(size.0 as f32, |extent| extent.viewport.0),
+        )
+    } else {
+        (
+            offset.1,
+            measured.map_or(size.1 as f32, |extent| extent.viewport.1),
+        )
+    };
+    let gap_px = theme.px(10.0);
+    let mut end = 0.0;
+    let mut cards = Vec::new();
     for (index, item) in app.items.iter().enumerate() {
-        cards.push(card::card(ui, context, item, index, extent)?);
+        let start = end;
+        let (width, height) = extent.dimensions(theme, item);
+        let length = if horizontal { width } else { height };
+        end += length + gap_px;
+        if !visible_only
+            || index == app.selected
+            || (start < offset + viewport + gap_px && start + length + gap_px > offset)
+        {
+            app.request_assets(item);
+            cards.push(card::card(ui, context, item, index, extent, start)?);
+        }
     }
-    if cards.is_empty() {
+    if app.items.is_empty() {
         let hint = if app.search.text().is_empty() {
             tr("panel.empty")
         } else {
@@ -116,7 +146,22 @@ fn list(ui: &mut Ui<Message>, context: &Context, size: (u32, u32)) -> Result<Nod
                 FlexDirection::Column
             },
             flex_grow: 1.0,
-            gap: gap(theme, 10.0),
+            size: if app.items.is_empty() {
+                bamboo_slip::taffy::Size {
+                    width: Dimension::auto(),
+                    height: Dimension::auto(),
+                }
+            } else if horizontal {
+                bamboo_slip::taffy::Size {
+                    width: Dimension::length(end - gap_px),
+                    height: Dimension::auto(),
+                }
+            } else {
+                bamboo_slip::taffy::Size {
+                    width: Dimension::auto(),
+                    height: Dimension::length(end - gap_px),
+                }
+            },
             ..Style::default()
         },
         Visual::Group,
@@ -127,8 +172,8 @@ fn list(ui: &mut Ui<Message>, context: &Context, size: (u32, u32)) -> Result<Nod
         flex_basis: Dimension::length(0.0),
         ..Style::default()
     });
-    let area = if horizontal { area.horizontal() } else { area };
-    area.build(ui, theme, ("list", app.list_generation), content)
+    let area = if horizontal { area.horizontal() } else { area }.virtualized();
+    area.build(ui, theme, local, content)
 }
 
 pub fn view(
@@ -136,6 +181,16 @@ pub fn view(
     app: &ClipboardApp,
     scale: f32,
     size: (u32, u32),
+) -> Result<NodeId, RenderError> {
+    build_view(ui, app, scale, size, true)
+}
+
+fn build_view(
+    ui: &mut Ui<Message>,
+    app: &ClipboardApp,
+    scale: f32,
+    size: (u32, u32),
+    visible_only: bool,
 ) -> Result<NodeId, RenderError> {
     let palette = Palette::new(app.dark, app.accent, app.acrylic);
     let window = palette.window;
@@ -153,7 +208,10 @@ pub fn view(
         Some(editing) => editor::editor(ui, &context, editing, size)?,
         None if app.showing_devices => devices::devices(ui, &context)?,
         None if app.showing_phrases => phrases::phrases(ui, &context)?,
-        None => vec![toolbar::toolbar(ui, &context)?, list(ui, &context, size)?],
+        None => vec![
+            toolbar::toolbar(ui, &context)?,
+            list(ui, &context, size, visible_only)?,
+        ],
     };
     if let Some(menu) = &app.menu {
         let items = menu_items();
@@ -214,3 +272,6 @@ pub(super) fn app_name(item: &ClipItem) -> String {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
+
+#[cfg(all(test, windows))]
+mod tests;

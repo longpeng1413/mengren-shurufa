@@ -22,6 +22,9 @@ impl Engine {
         } else {
             None
         };
+        if self.private {
+            return converted;
+        }
         if let Some(text) = converted {
             self.note_text(text);
             self.remember_commit(LastCommit::plain(text));
@@ -37,6 +40,9 @@ impl Engine {
     /// 壳把字符原样透传给应用后告知，用于「数字后的点保持半角」，也记入输入历史与输入日志（攒成一条 `passthrough`）。
     pub fn note_passthrough(&mut self, c: char) {
         self.punctuation.note_passthrough(c);
+        if self.private {
+            return;
+        }
         let text = c.encode_utf8(&mut [0; 4]).to_owned();
         self.note_text(&text);
         self.chain.reset();
@@ -61,6 +67,10 @@ impl Engine {
     pub fn break_chain(&mut self) {
         self.chain.reset();
         self.recent_commits.clear();
+        if self.private {
+            self.committed_since_break = false;
+            return;
+        }
         self.flush_passthrough();
         self.finish_examples();
         if self.committed_since_break {
@@ -133,6 +143,9 @@ impl Engine {
 
     /// 组句里要删东西了：第一次删之前把缓冲区留个快照，上屏时对比最终键串，不同就是一次重打（`retype`）。
     fn note_edit(&mut self) {
+        if self.private {
+            return;
+        }
         self.typing.edit(Instant::now());
         if self.retype_snapshot.is_none() && !self.composition.is_empty() {
             self.retype_snapshot = Some(self.composition.text().to_owned());
@@ -143,6 +156,9 @@ impl Engine {
     /// 接着重打那段拼音选了别的词，那次记的学习就退回去（见 `apply_retraction`）。
     /// 删得比记着的几次上屏加起来还多说明在改别处，全忘掉。
     pub fn note_backspace(&mut self) {
+        if self.private {
+            return;
+        }
         if let Some(trace) = &mut self.voice_trace {
             if trace.is_expired() {
                 self.voice_trace = None;
@@ -169,7 +185,7 @@ impl Engine {
 
     /// 记一次上屏到最近上屏列表，超出条数丢最早的。
     pub(super) fn remember_commit(&mut self, commit: LastCommit) {
-        if commit.chars == 0 {
+        if self.private || commit.chars == 0 {
             return;
         }
         if self.recent_commits.len() >= RECENT_COMMITS {
@@ -233,7 +249,7 @@ impl Engine {
 
     pub fn clear(&mut self) {
         self.composition.clear();
-        self.held.clear();
+        self.erase_held();
         self.take_panel();
         self.aux_code = None;
         self.chain.leave_buffer();
@@ -378,7 +394,7 @@ impl Engine {
     /// 用一段完整拼音替换当前缓冲区，供 CLI 和测试一次性喂入。
     pub fn set_input(&mut self, input: &str) {
         self.composition.clear();
-        self.held.clear();
+        self.erase_held();
         for c in input.chars() {
             self.push(c);
         }

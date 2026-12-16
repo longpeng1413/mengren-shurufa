@@ -130,14 +130,14 @@ impl Card {
 
     /// 激活没成功时的兜底：卡片不在前台时收不到「点到别处」，定时器里看到在卡片外按着鼠标就收起；
     /// 悬停卡片本来就不在前台，鼠标离开卡片一段距离就收起。
-    pub(in crate::window) fn watch_outside_click(&mut self) {
+    pub(in crate::window) fn watch_outside_click(&self) -> bool {
         // 拖边框时按着鼠标、指针也常在卡片外，不算点到别处
         if !self.visible() || super::sizing() {
-            return;
+            return false;
         }
         unsafe {
             if GetForegroundWindow() == self.hwnd {
-                return;
+                return false;
             }
             if self.hover {
                 let mut cursor = POINT::default();
@@ -148,8 +148,9 @@ impl Card {
                     let near = (rect.left - margin..rect.right + margin).contains(&cursor.x)
                         && (rect.top - margin..rect.bottom + margin).contains(&cursor.y);
                     if !near {
-                        self.hide();
-                        return;
+                        super::super::EVENTS
+                            .with_borrow_mut(|queue| queue.push_front((super::CARD_CLOSE, 0, 0)));
+                        return true;
                     }
                 }
             }
@@ -162,13 +163,15 @@ impl Card {
                 || GetCursorPos(&mut cursor).is_err()
                 || GetWindowRect(self.hwnd, &mut rect).is_err()
             {
-                return;
+                return false;
             }
             let inside = (rect.left..rect.right).contains(&cursor.x)
                 && (rect.top..rect.bottom).contains(&cursor.y);
             if !inside {
-                self.hide();
+                super::super::EVENTS
+                    .with_borrow_mut(|queue| queue.push_front((super::CARD_CLOSE, 0, 0)));
             }
+            !inside
         }
     }
 
@@ -249,16 +252,14 @@ impl Card {
     }
 
     /// 这个 DPI 下的标题、正文、小字字体，DPI 变了就重建。
-    pub(super) fn fonts(&mut self, dpi: u32) -> (HFONT, HFONT, HFONT) {
+    pub(super) fn fonts(
+        &mut self,
+        dpi: u32,
+    ) -> (super::arrange::Fonts, Option<super::arrange::Fonts>) {
         if let Some((title, font, small, at)) = self.fonts
             && at == dpi
         {
-            return (title, font, small);
-        }
-        if let Some((title, font, small, _)) = self.fonts.take() {
-            for old in [title, font, small] {
-                let _ = unsafe { DeleteObject(old.into()) };
-            }
+            return ((title, font, small), None);
         }
         let make = |size: i32, weight: i32| unsafe {
             CreateFontW(
@@ -279,8 +280,39 @@ impl Card {
             )
         };
         let fonts = (make(19, 700), make(14, 400), make(12, 400));
-        self.fonts = Some((fonts.0, fonts.1, fonts.2, dpi));
-        fonts
+        if [fonts.0, fonts.1, fonts.2]
+            .iter()
+            .any(|font| font.is_invalid())
+        {
+            for font in [fonts.0, fonts.1, fonts.2] {
+                if !font.is_invalid() && !unsafe { DeleteObject(font.into()) }.as_bool() {
+                    tracing::warn!("Could not release unused card font");
+                }
+            }
+            let fallback = self.current_font();
+            return ((fallback, fallback, fallback), None);
+        }
+        let old = self
+            .fonts
+            .replace((fonts.0, fonts.1, fonts.2, dpi))
+            .map(|(title, font, small, _)| (title, font, small));
+        (fonts, old)
+    }
+
+    pub(in crate::window) fn current_font(&self) -> HFONT {
+        self.fonts.map_or_else(
+            || {
+                HFONT(
+                    unsafe {
+                        windows::Win32::Graphics::Gdi::GetStockObject(
+                            windows::Win32::Graphics::Gdi::DEFAULT_GUI_FONT,
+                        )
+                    }
+                    .0,
+                )
+            },
+            |(_, font, _, _)| font,
+        )
     }
 
     /// 放得下按钮文字的宽度，不小于 `min`。
@@ -301,7 +333,8 @@ impl Card {
             let mut buffer = vec![0; length.max(0) as usize + 1];
             let read =
                 windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(control, &mut buffer);
-            String::from_utf16_lossy(&buffer[..read.max(0) as usize]).replace("\r\n", "\n")
+            String::from_utf16_lossy(&buffer[..(read.max(0) as usize).min(buffer.len())])
+                .replace("\r\n", "\n")
         }
     }
 
@@ -320,6 +353,9 @@ fn measure_line(hwnd: HWND, font: HFONT, text: &str) -> i32 {
     let mut size = SIZE::default();
     unsafe {
         let dc = GetDC(Some(hwnd));
+        if dc.is_invalid() {
+            return 0;
+        }
         let old = SelectObject(dc, font.into());
         let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
         SelectObject(dc, old);

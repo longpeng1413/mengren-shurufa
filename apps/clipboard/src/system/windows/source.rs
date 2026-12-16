@@ -87,11 +87,18 @@ unsafe fn color_bitmap(icon: &ICONINFO) -> Option<Pixmap> {
             size_of::<BITMAP>() as i32,
             Some((&raw mut bitmap).cast()),
         );
-        if written == 0 || bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0 {
+        const MAX_ICON_SIDE: i32 = 1024;
+        if written != size_of::<BITMAP>() as i32
+            || !(1..=MAX_ICON_SIDE).contains(&bitmap.bmWidth)
+            || !(1..=MAX_ICON_SIDE).contains(&bitmap.bmHeight)
+        {
             return None;
         }
         let (width, height) = (bitmap.bmWidth as u32, bitmap.bmHeight as u32);
-        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        let len = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let mut bgra = vec![0u8; len];
         let mut description = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -106,6 +113,9 @@ unsafe fn color_bitmap(icon: &ICONINFO) -> Option<Pixmap> {
             ..BITMAPINFO::default()
         };
         let screen = GetDC(None);
+        if screen.is_invalid() {
+            return None;
+        }
         let lines = GetDIBits(
             screen,
             icon.hbmColor,
@@ -116,7 +126,7 @@ unsafe fn color_bitmap(icon: &ICONINFO) -> Option<Pixmap> {
             DIB_RGB_COLORS,
         );
         ReleaseDC(None, screen);
-        if lines == 0 {
+        if lines != height as i32 {
             return None;
         }
         // 老式图标没有 alpha 通道，全是 0：当作不透明

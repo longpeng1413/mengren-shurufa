@@ -87,7 +87,7 @@ impl App for ClipboardApp {
             }
             Message::ClosePhrases => self.showing_phrases = false,
             Message::SyncPhrases => {
-                self.link.changed();
+                self.link.phrases_changed();
                 self.reload_phrases();
             }
             Message::PastePhrase(index) => self.paste_phrase(index),
@@ -112,7 +112,6 @@ impl App for ClipboardApp {
                     set_clipboard(&copied);
                 }
                 if self.search.text() != before {
-                    self.items.clear();
                     self.selected = 0;
                     self.menu = None;
                     self.reload();
@@ -222,7 +221,6 @@ impl App for ClipboardApp {
             Message::Filter(filter) => {
                 self.filter = filter;
                 self.list_generation += 1;
-                self.items.clear();
                 self.selected = 0;
                 self.menu = None;
                 self.reload();
@@ -245,7 +243,10 @@ impl App for ClipboardApp {
                 }
             }
             Message::EditSave => self.save_edit(),
-            Message::EditCancel => self.editing = None,
+            Message::EditCancel => {
+                self.editing = None;
+                self.reload();
+            }
             Message::Close => self.dismiss(),
         }
         true
@@ -266,6 +267,9 @@ impl App for ClipboardApp {
     fn set_waker(&mut self, waker: Waker) {
         let (sender, receiver) = mpsc::channel();
         self.signals = Some(receiver);
+        self.waker = Some(waker.clone());
+        self.respawn_cache();
+        self.reload();
         self.link.set_outbox(sender.clone(), waker.clone());
         self.link.apply(&self.settings);
         if let Some(watch) = self.watch.take() {
@@ -283,6 +287,69 @@ impl App for ClipboardApp {
             changed = true;
         }
         self.signals = Some(signals);
+        while let Some(result) = self.cache.as_ref().map(|cache| cache.results.try_recv()) {
+            match result {
+                Ok(super::cache::Result::Rows { query, rows, warm }) => {
+                    if query.generation != self.query_generation {
+                        continue;
+                    }
+                    self.warm_items = warm;
+                    if self.visible
+                        && self.editing.is_none()
+                        && !Arc::ptr_eq(&self.items, &rows)
+                        && (self.search.text(), self.filter)
+                            == (query.text.as_str(), query.filter)
+                    {
+                        self.accept_items(rows);
+                        changed = true;
+                    }
+                }
+                Ok(super::cache::Result::Failed { query }) => {
+                    if !self.visible
+                        || self.editing.is_some()
+                        || query.generation != self.query_generation
+                        || (self.search.text(), self.filter)
+                            != (query.text.as_str(), query.filter)
+                    {
+                        continue;
+                    }
+                    tracing::warn!("Clipboard cache query failed; reading synchronously");
+                    let result = self
+                        .store
+                        .search(self.search.text(), self.filter, super::SHOWN_ITEMS);
+                    changed |= self.accept_search(result);
+                }
+                Ok(super::cache::Result::Assets {
+                    icons,
+                    pictures,
+                    sizes,
+                }) => {
+                    if self.icons.borrow().len() + icons.len() > 512
+                        || self.thumbnails.len() + pictures.len() > super::SHOWN_ITEMS
+                    {
+                        self.icons.borrow_mut().clear();
+                        self.thumbnails.clear();
+                        self.size_labels.clear();
+                        if let Some(cache) = &self.cache {
+                            cache.reset_assets();
+                        }
+                    }
+                    self.icons.borrow_mut().extend(icons);
+                    self.thumbnails.extend(pictures);
+                    self.size_labels.extend(sizes);
+                    changed |= self.visible;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    tracing::warn!("Clipboard cache worker stopped; falling back");
+                    self.cache_stopped();
+                    self.warm_items = Arc::default();
+                    self.reload();
+                    changed = true;
+                    break;
+                }
+            }
+        }
         changed
     }
 
@@ -296,6 +363,15 @@ impl App for ClipboardApp {
         if !active && self.visible {
             self.hide();
         }
+    }
+
+    fn initial_focus(&self) -> Option<Key> {
+        (self.visible && self.editing.is_none() && !self.showing_devices && !self.showing_phrases)
+            .then(|| Key::ROOT.child("search"))
+    }
+
+    fn active_changes_view(&self) -> bool {
+        false
     }
 
     fn take_window_command(&mut self) -> Option<WindowCommand> {

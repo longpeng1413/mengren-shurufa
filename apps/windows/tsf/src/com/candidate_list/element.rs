@@ -10,7 +10,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{BOOL, BSTR, GUID, Result, implement};
 
-use qingjian_platform::protocol::Frame;
+use qingjian_ipc::protocol::Frame;
 
 /// 这类 UI 元素的 GUID（`ITfUIElement::GetGUID`）。
 const GUID_CANDIDATE_LIST: GUID = GUID::from_u128(0x3db2ddc0_ce7a_49a1_a29f_79de15f52eb5);
@@ -27,11 +27,14 @@ pub(crate) struct CandidateElement {
     shown: Cell<bool>,
 
     document: Option<ITfDocumentMgr>,
+
+    _module_ref: crate::com::module_ref::ModuleRefGuard,
 }
 
 impl CandidateElement {
     pub(crate) fn new(document: Option<ITfDocumentMgr>) -> Self {
         Self {
+            _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
             items: RefCell::default(),
             selection: Cell::new(0),
             shown: Cell::new(true),
@@ -72,77 +75,96 @@ impl CandidateElement {
 
 impl ITfUIElement_Impl for CandidateElement_Impl {
     fn GetDescription(&self) -> Result<BSTR> {
-        Ok(BSTR::from("青简候选"))
+        crate::com::ffi::ffi_guard_result(|| Ok(BSTR::from("青简候选")))
     }
 
     fn GetGUID(&self) -> Result<GUID> {
-        Ok(GUID_CANDIDATE_LIST)
+        crate::com::ffi::ffi_guard_result(|| Ok(GUID_CANDIDATE_LIST))
     }
 
     fn Show(&self, bshow: BOOL) -> Result<()> {
-        self.shown.set(bshow.as_bool());
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| {
+            self.shown.set(bshow.as_bool());
+            Ok(())
+        })
     }
 
     fn IsShown(&self) -> Result<BOOL> {
-        Ok(self.shown.get().into())
+        crate::com::ffi::ffi_guard_result(|| Ok(self.shown.get().into()))
     }
 }
 
 impl ITfCandidateListUIElement_Impl for CandidateElement_Impl {
     fn GetUpdatedFlags(&self) -> Result<u32> {
-        Ok(TF_CLUIE_DOCUMENTMGR
-            | TF_CLUIE_COUNT
-            | TF_CLUIE_SELECTION
-            | TF_CLUIE_STRING
-            | TF_CLUIE_PAGEINDEX
-            | TF_CLUIE_CURRENTPAGE)
+        crate::com::ffi::ffi_guard_result(|| {
+            Ok(TF_CLUIE_DOCUMENTMGR
+                | TF_CLUIE_COUNT
+                | TF_CLUIE_SELECTION
+                | TF_CLUIE_STRING
+                | TF_CLUIE_PAGEINDEX
+                | TF_CLUIE_CURRENTPAGE)
+        })
     }
 
     fn GetDocumentMgr(&self) -> Result<ITfDocumentMgr> {
-        self.document.clone().ok_or_else(|| E_FAIL.into())
+        crate::com::ffi::ffi_guard_result(|| self.document.clone().ok_or_else(|| E_FAIL.into()))
     }
 
     fn GetCount(&self) -> Result<u32> {
-        Ok(self.items.borrow().len() as u32)
+        crate::com::ffi::ffi_guard_result(|| Ok(self.items.borrow().len() as u32))
     }
 
     fn GetSelection(&self) -> Result<u32> {
-        Ok(self.selection.get())
+        crate::com::ffi::ffi_guard_result(|| Ok(self.selection.get()))
     }
 
     fn GetString(&self, uindex: u32) -> Result<BSTR> {
-        self.items
-            .borrow()
-            .get(uindex as usize)
-            .map(|text| BSTR::from(text.as_str()))
-            .ok_or_else(|| E_INVALIDARG.into())
+        crate::com::ffi::ffi_guard_result(|| {
+            self.items
+                .borrow()
+                .get(uindex as usize)
+                .map(|text| BSTR::from(text.as_str()))
+                .ok_or_else(|| E_INVALIDARG.into())
+        })
     }
 
     fn GetPageIndex(&self, pindex: *mut u32, usize: u32, pupagecnt: *mut u32) -> Result<()> {
-        unsafe {
-            *pupagecnt = 1;
-            if !pindex.is_null() && usize > 0 {
-                *pindex = 0;
+        crate::com::ffi::ffi_guard_result(|| {
+            if !crate::com::ffi::valid_pointer(pupagecnt)
+                || (usize > 0 && !crate::com::ffi::valid_pointer(pindex))
+            {
+                return Err(windows::Win32::Foundation::E_POINTER.into());
             }
-        }
-        Ok(())
+            unsafe {
+                pupagecnt.write(1);
+                if usize > 0 {
+                    pindex.write(0);
+                }
+            }
+            Ok(())
+        })
     }
 
     /// 翻页按青简的按键走，不接受应用改分页。
     fn SetPageIndex(&self, _pindex: *const u32, _upagecnt: u32) -> Result<()> {
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| Ok(()))
     }
 
     fn GetCurrentPage(&self) -> Result<u32> {
-        Ok(0)
+        crate::com::ffi::ffi_guard_result(|| Ok(0))
+    }
+}
+
+impl Drop for CandidateElement {
+    fn drop(&mut self) {
+        crate::com::external::forget_on_exit(&mut self.document);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qingjian_core::{Candidate, CandidateKind, CandidateList};
+    use qingjian_ipc::{Candidate, CandidateKind, CandidateList};
 
     fn frame(texts: &[&str], highlight: usize) -> Frame {
         let items = texts

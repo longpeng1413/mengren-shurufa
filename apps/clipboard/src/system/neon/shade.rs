@@ -1,6 +1,11 @@
 //! [`Edge`]：一条贴边窗口的形状，以及它每帧的像素（平台无关，窗口与贴图在各平台的 `neon_strip`）。
 
+use std::cell::RefCell;
 use std::f32::consts::TAU;
+
+thread_local! {
+    static WAVE: RefCell<Vec<f32>> = const { RefCell::new(Vec::new()) };
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
@@ -83,28 +88,50 @@ impl Edge {
         strength: f32,
     ) {
         let (columns, rows) = self.size;
-        let thickness = columns.min(rows) as f32;
-        for y in 0..rows {
-            for x in 0..columns {
-                let (phase, depth) = self.locate(x, y);
-                let fall = (1.0 - depth as f32 / thickness).max(0.0);
-                let wave = 0.62 + 0.38 * ((phase * 3.0 - time * 0.7) * TAU).cos();
-                let alpha = fall * fall * wave * strength;
-                let shade = color;
-                let offset = ((y * columns + x) * 4) as usize;
-                let Some(pixel) = pixels.get_mut(offset..offset + 4) else {
-                    return;
-                };
-                let (first, last) = match order {
-                    PixelOrder::Bgra => (shade[2], shade[0]),
-                    PixelOrder::Rgba => (shade[0], shade[2]),
-                };
-                pixel[0] = (first * alpha) as u8;
-                pixel[1] = (shade[1] * alpha) as u8;
-                pixel[2] = (last * alpha) as u8;
-                pixel[3] = (alpha * 255.0) as u8;
-            }
+        if columns <= 0 || rows <= 0 {
+            return;
         }
+        if strength == 0.0 {
+            pixels.fill(0);
+            return;
+        }
+        let horizontal = matches!(self.side, Side::Top | Side::Bottom);
+        let thickness = if horizontal { rows } else { columns };
+        let length = if horizontal { columns } else { rows };
+        let (first, last) = match order {
+            PixelOrder::Bgra => (color[2], color[0]),
+            PixelOrder::Rgba => (color[0], color[2]),
+        };
+        WAVE.with_borrow_mut(|wave| {
+            wave.clear();
+            wave.extend((0..length).map(|along| {
+                let (x, y) = if horizontal { (along, 0) } else { (0, along) };
+                let (phase, _) = self.locate(x, y);
+                0.62 + 0.38 * ((phase * 3.0 - time * 0.7) * TAU).cos()
+            }));
+            for (y, row) in pixels
+                .chunks_exact_mut(columns as usize * 4)
+                .take(rows as usize)
+                .enumerate()
+            {
+                for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
+                    let depth = match self.side {
+                        Side::Top => y,
+                        Side::Bottom => rows as usize - 1 - y,
+                        Side::Left => x,
+                        Side::Right => columns as usize - 1 - x,
+                    };
+                    let fall = (1.0 - depth as f32 / thickness as f32).max(0.0);
+                    let alpha = fall * fall * wave[if horizontal { x } else { y }] * strength;
+                    pixel.copy_from_slice(&[
+                        (first * alpha) as u8,
+                        (color[1] * alpha) as u8,
+                        (last * alpha) as u8,
+                        (alpha * 255.0) as u8,
+                    ]);
+                }
+            }
+        });
     }
 }
 
@@ -126,6 +153,49 @@ mod tests {
         edge.paint(&mut rgba, PixelOrder::Rgba, red, 0.0, 1.0);
         assert!(rgba[0] > 0 && rgba[2] == 0);
         assert_eq!((bgra[0], bgra[2]), (rgba[2], rgba[0]));
+    }
+
+    #[test]
+    fn phase_table_is_pixel_exact_and_reduces_4k_cosines() {
+        use std::f32::consts::TAU;
+        use std::time::Instant;
+        let edges = Edge::around((3840, 2160), (20, 64));
+        let mut original_calls = 0;
+        let mut cached_calls = 0;
+        let mut before = std::time::Duration::ZERO;
+        let mut after = std::time::Duration::ZERO;
+        for edge in edges {
+            let (w, h) = edge.size;
+            let mut actual = vec![0; (w * h * 4) as usize];
+            let start = Instant::now();
+            edge.paint(
+                &mut actual,
+                PixelOrder::Rgba,
+                [201.0, 130.0, 60.0],
+                1.25,
+                0.87,
+            );
+            after += start.elapsed();
+            let mut reference = vec![0; actual.len()];
+            let start = Instant::now();
+            for (index, pixel) in reference.chunks_exact_mut(4).enumerate() {
+                let (phase, depth) = edge.locate(index as i32 % w, index as i32 / w);
+                let fall = 1.0 - depth as f32 / w.min(h) as f32;
+                let alpha =
+                    fall * fall * (0.62 + 0.38 * ((phase * 3.0 - 1.25 * 0.7) * TAU).cos()) * 0.87;
+                pixel.copy_from_slice(
+                    &[201.0, 130.0, 60.0, 255.0].map(|value| (value * alpha) as u8),
+                );
+            }
+            before += start.elapsed();
+            assert_eq!(actual, reference);
+            original_calls += w * h;
+            cached_calls += w.max(h);
+        }
+        assert!(cached_calls * 50 <= original_calls);
+        eprintln!(
+            "4K cosine calls: {original_calls} -> {cached_calls}. Reference paint: {before:?}. LUT paint: {after:?}"
+        );
     }
 
     #[test]

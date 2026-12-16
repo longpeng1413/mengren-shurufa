@@ -19,14 +19,16 @@ use windows::core::w;
 use crate::system::neon::{BLUE, Edge, PixelOrder};
 
 pub(super) struct Strip {
-    window: HWND,
+    window: StripWindow,
 
-    context: HDC,
+    context: StripDc,
 
     bitmap: HBITMAP,
 
     /// DIB 的像素：预乘的 BGRA，从上到下。
     pixels: *mut u8,
+
+    len: usize,
 
     origin: POINT,
 
@@ -39,13 +41,20 @@ unsafe extern "system" fn procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: 原样转给系统的默认处理。
-    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    qingjian_ipc::ffi::guard(LRESULT(0), || {
+        // SAFETY: 原样转给系统的默认处理。
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    })
 }
 
 impl Strip {
     pub(super) fn create(edge: Edge, at: (i32, i32)) -> Option<Self> {
         let size = edge.size;
+        let len = usize::try_from(size.0)
+            .ok()?
+            .checked_mul(usize::try_from(size.1).ok()?)?
+            .checked_mul(4)
+            .filter(|&bytes| bytes > 0 && bytes <= isize::MAX as usize)?;
         let instance = unsafe { GetModuleHandleW(None) }.ok()?;
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
@@ -78,7 +87,11 @@ impl Strip {
             )
         }
         .ok()?;
-        let context = unsafe { CreateCompatibleDC(None) };
+        let window = StripWindow(window);
+        let context = StripDc(unsafe { CreateCompatibleDC(None) });
+        if context.0.is_invalid() {
+            return None;
+        }
         let header = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
             biWidth: size.0,
@@ -95,25 +108,31 @@ impl Strip {
         let mut pixels = std::ptr::null_mut();
         let bitmap =
             unsafe { CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0) }.ok()?;
-        unsafe { SelectObject(context, bitmap.into()) };
+        if pixels.is_null() || unsafe { SelectObject(context.0, bitmap.into()) }.is_invalid() {
+            if !unsafe { DeleteObject(bitmap.into()) }.as_bool() {
+                tracing::debug!("Could not release unused neon bitmap");
+            }
+            return None;
+        }
         let strip = Self {
             window,
             context,
             bitmap,
             pixels: pixels.cast(),
+            len,
             origin: POINT { x: at.0, y: at.1 },
             edge,
         };
+        let mut strip = strip;
         strip.draw(BLUE, 0.0, 0.0);
-        let _ = unsafe { ShowWindow(window, SW_SHOWNOACTIVATE) };
+        let _ = unsafe { ShowWindow(strip.window.0, SW_SHOWNOACTIVATE) };
         Some(strip)
     }
 
-    pub(super) fn draw(&self, color: [f32; 3], time: f32, strength: f32) {
+    pub(super) fn draw(&mut self, color: [f32; 3], time: f32, strength: f32) {
         let (width, height) = self.edge.size;
         // SAFETY: pixels 是这条窗口自己的 DIB，大小就是宽 × 高 × 4，只有这个线程写。
-        let pixels =
-            unsafe { std::slice::from_raw_parts_mut(self.pixels, (width * height * 4) as usize) };
+        let pixels = unsafe { std::slice::from_raw_parts_mut(self.pixels, self.len) };
         self.edge
             .paint(pixels, PixelOrder::Bgra, color, time, strength);
         let blend = BLENDFUNCTION {
@@ -125,14 +144,14 @@ impl Strip {
         let source = POINT::default();
         let _ = unsafe {
             UpdateLayeredWindow(
-                self.window,
+                self.window.0,
                 None,
                 Some(&self.origin),
                 Some(&SIZE {
                     cx: width,
                     cy: height,
                 }),
-                Some(self.context),
+                Some(self.context.0),
                 Some(&source),
                 COLORREF(0),
                 Some(&blend),
@@ -144,11 +163,33 @@ impl Strip {
 
 impl Drop for Strip {
     fn drop(&mut self) {
-        // SAFETY: 这些句柄都是这条窗口自己建的，只释放一次。
-        unsafe {
-            let _ = DestroyWindow(self.window);
-            let _ = DeleteDC(self.context);
-            let _ = DeleteObject(self.bitmap.into());
+        // 先解除内存 DC 对位图的选用，再释放位图。
+        drop(std::mem::replace(
+            &mut self.context,
+            StripDc(HDC::default()),
+        ));
+        if !unsafe { DeleteObject(self.bitmap.into()) }.as_bool() {
+            tracing::debug!("Could not release neon bitmap");
+        }
+    }
+}
+
+struct StripWindow(HWND);
+
+impl Drop for StripWindow {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { DestroyWindow(self.0) } {
+            tracing::debug!(code = error.code().0, "Could not destroy neon window");
+        }
+    }
+}
+
+struct StripDc(HDC);
+
+impl Drop for StripDc {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !unsafe { DeleteDC(self.0) }.as_bool() {
+            tracing::debug!("Could not release neon drawing context");
         }
     }
 }

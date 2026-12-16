@@ -1,0 +1,29 @@
+[package]
+name = "qingjian-ipc"
+description = "跨进程协议、候选纯数据模型与系统边界最小公共库"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+i18n = ["dep:bamboo-slip-i18n"]
+
+[lints]
+workspace = true
+
+[dependencies]
+bamboo-slip-i18n = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.189"
+
+[target."cfg(windows)".dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+toml.workspace = true

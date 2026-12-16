@@ -75,6 +75,11 @@ impl<'a, M> Ui<'a, M> {
         self.interaction.captured(key)
     }
 
+    /// 指针在根坐标里的位置（像素）；不在窗口里时为 `None`。
+    pub(crate) fn pointer(&self) -> Option<(f32, f32)> {
+        self.interaction.pointer()
+    }
+
     /// 元素上一帧在根坐标里的矩形（左、上、宽、高，像素）：弹出层贴着它定位。第一帧还没有。
     pub fn rect(&self, key: Key) -> Option<(f32, f32, f32, f32)> {
         self.interaction.rect(key)
@@ -140,6 +145,11 @@ impl<'a, M> Ui<'a, M> {
         self.interaction.caret_visible()
     }
 
+    /// 上一棵树使用的滚动偏移，可把上一帧元素位置反推回未滚动坐标。
+    pub fn laid_out_scroll(&self, key: Key) -> (f32, f32) {
+        self.interaction.laid_out_scroll(key)
+    }
+
     /// 滚动区的滚动位置与上一帧的大小，见 [`Interaction::scroll_offset`]、[`Interaction::scroll_extent`]。
     pub fn scroll(&self, key: Key) -> ((f32, f32), Option<ScrollExtent>) {
         (
@@ -192,7 +202,11 @@ impl<'a, M> Ui<'a, M> {
 
     /// 把浮层挂到 `root` 上；[`crate::Runner`] 建完树后调。
     pub fn attach_overlays(&mut self, root: NodeId) -> Result<(), crate::error::RenderError> {
-        for node in std::mem::take(&mut self.overlays) {
+        let overlays = std::mem::take(&mut self.overlays);
+        if !overlays.is_empty() {
+            self.scene.mark_overlays();
+        }
+        for node in overlays {
             self.scene.append(root, node)?;
         }
         Ok(())

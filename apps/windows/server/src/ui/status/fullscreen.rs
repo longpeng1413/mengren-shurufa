@@ -21,7 +21,7 @@ const INTERVAL_MS: u32 = 1000;
 pub(super) fn show(hwnd: HWND, hidden: &Cell<bool>) {
     unsafe { SetTimer(Some(hwnd), TIMER_ID, INTERVAL_MS, None) };
     hidden.set(false);
-    on_timer(hwnd, hidden);
+    let _ = on_timer(hwnd, hidden);
     if !hidden.get() {
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNA) };
     }
@@ -34,14 +34,16 @@ pub(super) fn hide(hwnd: HWND, hidden: &Cell<bool>) {
     let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
 }
 
-/// 每秒一次：进全屏收起，出全屏放回。
-pub(super) fn on_timer(hwnd: HWND, hidden: &Cell<bool>) {
+/// 每秒一次：进全屏收起，出全屏放回；返回这次是否刚从收起恢复显示。
+pub(super) fn on_timer(hwnd: HWND, hidden: &Cell<bool>) -> bool {
     let fullscreen = foreground_is_fullscreen();
-    if fullscreen != hidden.get() {
-        hidden.set(fullscreen);
-        let command = if fullscreen { SW_HIDE } else { SW_SHOWNA };
-        let _ = unsafe { ShowWindow(hwnd, command) };
+    if fullscreen == hidden.get() {
+        return false;
     }
+    hidden.set(fullscreen);
+    let command = if fullscreen { SW_HIDE } else { SW_SHOWNA };
+    let _ = unsafe { ShowWindow(hwnd, command) };
+    !fullscreen
 }
 
 /// 前台窗口盖满了它所在的整个显示器（连任务栏一起）。带标题栏的最大化窗口不算：

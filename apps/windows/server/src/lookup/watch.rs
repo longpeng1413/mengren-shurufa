@@ -28,6 +28,14 @@ const PERIOD: u32 = 80;
 /// 正在取词：取词可能被卡住的程序拖住，同时只取一个。
 static BUSY: AtomicBool = AtomicBool::new(false);
 
+struct Busy;
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
 /// 这次按住 Ctrl 期间弹过悬停卡片：Ctrl 还按着又按了别的键（Ctrl+C 这类快捷键）就把卡片收起。
 static CTRL_CARD: AtomicBool = AtomicBool::new(false);
 
@@ -75,23 +83,23 @@ fn start(x: i32, y: i32) -> bool {
     if !eligible_window(root_at(x, y)) || BUSY.swap(true, Ordering::AcqRel) {
         return false;
     }
+    let busy = Busy;
     let spawned = std::thread::Builder::new()
         .name("qingjian-hover-word".to_owned())
         .spawn(move || {
+            let _busy = busy;
             let found = super::point::word_at(x, y);
-            BUSY.store(false, Ordering::Release);
             if let Some((word, rect)) = found {
                 show(word, rect);
             }
         });
-    if spawned.is_err() {
-        BUSY.store(false, Ordering::Release);
-        return false;
-    }
-    true
+    spawned.is_ok()
 }
 
 fn show(word: String, rect: RECT) {
+    if super::is_private() {
+        return;
+    }
     let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = (word, rect);
     if card_visible() && last.as_ref() == Some(&key) {

@@ -46,7 +46,17 @@ impl Window {
         if unsafe { GetWindowRect(anchor, &mut rect) }.is_err() {
             return;
         }
-        match popup::show(owner, rect, self.font, &labels, &checked) {
+        let chosen = {
+            // 菜单自绘会一直使用这个字体；模态期间的卡片换 DPI 重排交给队列。
+            let card = self.card.borrow();
+            let font = if owner == card.hwnd {
+                card.current_font()
+            } else {
+                self.font
+            };
+            popup::show(owner, rect, font, &labels, &checked)
+        };
+        match chosen {
             Some(0) => self.speech.repeat.set(!on, count),
             Some(index) if index >= FIRST_COUNT => {
                 if let Some(&count) = LOOP_COUNTS.get(index - FIRST_COUNT) {
@@ -58,7 +68,7 @@ impl Window {
         let label = self.loop_label();
         self.set(LOOP, &label);
         self.set(SOURCE_LOOP, &label);
-        self.card.set_loop_label(&label);
+        self.card.borrow_mut().set_loop_label(&label);
     }
 }
 

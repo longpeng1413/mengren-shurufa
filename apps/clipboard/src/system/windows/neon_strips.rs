@@ -37,8 +37,8 @@ impl Strips {
         Self(strips)
     }
 
-    pub(crate) fn draw(&self, color: [f32; 3], time: f32, strength: f32) {
-        for strip in &self.0 {
+    pub(crate) fn draw(&mut self, color: [f32; 3], time: f32, strength: f32) {
+        for strip in &mut self.0 {
             strip.draw(color, time, strength);
         }
     }
@@ -51,17 +51,19 @@ fn monitors() -> Vec<RECT> {
         _: *mut RECT,
         list: LPARAM,
     ) -> BOOL {
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..MONITORINFO::default()
-        };
-        // SAFETY: list 是下面传进来的 Vec，枚举期间一直活着。
-        unsafe {
-            if GetMonitorInfoW(monitor, &mut info).as_bool() {
-                (*(list.0 as *mut Vec<RECT>)).push(info.rcMonitor);
+        qingjian_ipc::ffi::guard(BOOL(0), || {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..MONITORINFO::default()
+            };
+            // SAFETY: list 是下面传进来的 Vec，枚举期间一直活着。
+            unsafe {
+                if GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    (*(list.0 as *mut Vec<RECT>)).push(info.rcMonitor);
+                }
             }
-        }
-        BOOL(1)
+            BOOL(1)
+        })
     }
     let mut list: Vec<RECT> = Vec::new();
     // SAFETY: 回调只在这次调用内用这个指针。

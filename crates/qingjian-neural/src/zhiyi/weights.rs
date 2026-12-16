@@ -1,20 +1,17 @@
-use std::path::Path;
-
 use candle_core::quantized::{GgmlDType, QMatMul, QTensor};
-use candle_core::safetensors::MmapedSafetensors;
+use candle_core::safetensors::SliceSafetensors;
 use candle_core::{DType, Device, Module, Result, Tensor};
 
 /// safetensors 文件 mmap 着，张量按名一个个取出来；线性层取的时候量化成 Q8_0（模型说明要求这么跑才是它量过的准确率）。
 /// 不整份读进内存：文件 155MB，整份读再逐个转换，加载那一下的峰值要多出好几百 MB。
-pub(super) struct Weights {
-    file: MmapedSafetensors,
+pub(super) struct Weights<'a> {
+    file: SliceSafetensors<'a>,
     device: Device,
 }
 
-impl Weights {
-    pub fn load(path: &Path, device: &Device) -> Result<Self> {
-        // SAFETY：mmap 的权重文件在加载期间不改动；张量都拷到设备上，加载完就解除映射
-        let file = unsafe { MmapedSafetensors::new(path)? };
+impl<'a> Weights<'a> {
+    pub fn load(bytes: &'a [u8], device: &Device) -> Result<Self> {
+        let file = SliceSafetensors::new(bytes)?;
         Ok(Self {
             file,
             device: device.clone(),

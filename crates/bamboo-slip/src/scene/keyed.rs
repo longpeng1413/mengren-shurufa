@@ -117,7 +117,7 @@ impl Scene {
         anchor: (f32, f32),
         found: &mut Vec<Keyed>,
     ) -> Result<(), RenderError> {
-        let layout = self.tree.layout(node)?;
+        let layout = self.box_layout(node)?;
         let (x, y) = (x + layout.location.x, y + layout.location.y);
         let context = self.tree.get_node_context(node);
         let own = context.map_or(1.0, |context| context.opacity);

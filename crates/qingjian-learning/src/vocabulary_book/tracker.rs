@@ -28,22 +28,16 @@ impl VocabularyTracker for VocabularyBook {
         let now = jiff::Zoned::now().datetime();
         let now = now.with().subsec_nanosecond(0).build().unwrap_or(now);
         self.record_encounter_at(encounter, now);
-        // 当场追加：设置程序开着时间线时不用等下一次落盘
-        if let Err(error) = self.append_encounters() {
-            tracing::warn!(%error, "生词本时间线追加失败，落盘时再试");
-        }
+        self.enqueue_encounters();
     }
 
     fn record_example(&mut self, language: Language, word: &str, source: &str, example: &str) {
         self.record_example_on(language, word, source, example, today());
     }
 
-    /// 定时与停用时调：先合进设置程序那边的改动（标认识要尽快生效，所以没有新记录也看一眼），再写回。
+    /// 定时与停用时调：经后台队列合并设置程序那边的改动并异步写回，热路径不阻塞。
     fn flush(&mut self) {
-        self.refresh();
-        if let Err(error) = self.save() {
-            tracing::warn!(%error, "词汇记录保存失败");
-        }
+        self.enqueue_refresh_and_save();
     }
 
     fn summary(&self, language: Language) -> VocabularySummary {

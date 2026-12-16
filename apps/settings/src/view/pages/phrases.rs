@@ -70,11 +70,42 @@ pub fn phrases(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderE
             .control(buttons),
         "phrases-transfer",
     )?);
-    for (index, phrase) in config.custom_phrases.iter().enumerate() {
-        rows.push(phrase_row(ui, page, index, phrase)?);
-    }
     out.push(section_title(ui, theme, tr("phrases.section_phrases"))?);
     out.push(group(ui, theme, &rows)?);
+    let phrases = &config.custom_phrases;
+    if !phrases.is_empty() {
+        let scroll = ui.key(("content", crate::page_id::PageId::Phrases));
+        let list_key = ui.key("phrase-list");
+        let ((_, offset), extent) = ui.scroll(scroll);
+        let viewport = list_viewport(extent.map(|extent| extent.viewport.1), page.content_height);
+        let row = page.px(theme.control_height + 20.0);
+        let list_top = match (ui.rect(scroll), ui.rect(list_key)) {
+            (Some((_, viewport_top, _, _)), Some((_, top, _, _))) => {
+                top - viewport_top + ui.laid_out_scroll(scroll).1
+            }
+            _ => 0.0,
+        };
+        let range = visible_phrases(offset - list_top, viewport, row, phrases.len());
+        let mut visible = Vec::new();
+        for index in range {
+            let phrase = &phrases[index];
+            visible.push(phrase_row(ui, page, index, phrase, index as f32 * row)?);
+        }
+        let list = ui.scene().node(
+            Style {
+                size: Size {
+                    width: Dimension::percent(1.0),
+                    height: Dimension::length(phrases.len() as f32 * row),
+                },
+                flex_shrink: 0.0,
+                ..Style::default()
+            },
+            Visual::Group,
+            &visible,
+        )?;
+        ui.interact(list, list_key, bamboo_slip::Interact::new());
+        out.push(group(ui, theme, &[list])?);
+    }
 
     if Feature::SystemTextReplacements.here() {
         let replacements = toggle_info(
@@ -96,11 +127,23 @@ pub fn phrases(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderE
     Ok(out)
 }
 
+/// 上一帧的量测在首帧、切页与窗口拉高时偏小或没有：取当前内容区高度兜底，触发补建。
+fn list_viewport(measured: Option<f32>, content_height: f32) -> f32 {
+    measured.map_or(content_height, |viewport| viewport.max(content_height))
+}
+
+fn visible_phrases(top: f32, viewport: f32, row: f32, len: usize) -> std::ops::Range<usize> {
+    let first = ((top / row).floor() as usize).saturating_sub(2).min(len);
+    let last = (((top + viewport).max(0.0) / row).ceil() as usize + 3).min(len);
+    first..last
+}
+
 fn phrase_row(
     ui: &mut Ui<Message>,
     page: &Page,
     index: usize,
     phrase: &qingjian_core::CustomPhrase,
+    top: f32,
 ) -> Result<NodeId, RenderError> {
     let theme = &page.theme;
     let code_label = if phrase.code.is_empty() {
@@ -148,15 +191,45 @@ fn phrase_row(
         &[preview, edit],
     )?;
     let space = LengthPercentage::length(page.px(10.0));
+    let mut children = vec![leading, trailing];
+    if index > 0 {
+        // 组原本在行间放的 1px 分隔线；虚拟列表把行抽出来绝对定位后要自己补回来。
+        children.push(ui.scene().node(
+            Style {
+                position: bamboo_slip::taffy::Position::Absolute,
+                inset: Rect {
+                    left: LengthPercentageAuto::length(0.0),
+                    right: LengthPercentageAuto::length(0.0),
+                    top: LengthPercentageAuto::length(0.0),
+                    bottom: LengthPercentageAuto::auto(),
+                },
+                size: Size {
+                    width: Dimension::auto(),
+                    height: Dimension::length(page.px(1.0)),
+                },
+                ..Style::default()
+            },
+            Visual::solid(theme.colors.line, 0.0),
+            &[],
+        )?);
+    }
     ui.scene().node(
         Style {
             flex_direction: FlexDirection::Row,
             align_items: AlignItems::CENTER,
             justify_content: JustifyContent::SPACE_BETWEEN,
+            position: bamboo_slip::taffy::Position::Absolute,
+            inset: Rect {
+                left: LengthPercentageAuto::length(0.0),
+                right: LengthPercentageAuto::length(0.0),
+                top: LengthPercentageAuto::length(top),
+                bottom: LengthPercentageAuto::auto(),
+            },
             gap: page.gap(16.0),
-            min_size: Size {
-                width: LengthPercentageAuto::auto(),
-                height: LengthPercentageAuto::length(page.px(theme.control_height + 20.0)),
+            // 固定行高：窄窗里内容不再撑高这一行，和按索引算的绝对位置对不上。
+            size: Size {
+                width: Dimension::auto(),
+                height: Dimension::length(page.px(theme.control_height + 20.0)),
             },
             padding: Rect {
                 top: space,
@@ -167,7 +240,7 @@ fn phrase_row(
             ..Style::default()
         },
         Visual::Group,
-        &[leading, trailing],
+        &children,
     )
 }
 
@@ -362,4 +435,23 @@ fn preview(text: &str) -> String {
         shown.push('…');
     }
     shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{list_viewport, visible_phrases};
+
+    #[test]
+    fn first_frame_and_taller_windows_use_the_live_content_height() {
+        assert_eq!(list_viewport(None, 900.0), 900.0);
+        assert_eq!(list_viewport(Some(300.0), 900.0), 900.0);
+        assert_eq!(list_viewport(Some(1200.0), 900.0), 1200.0);
+    }
+
+    #[test]
+    fn thousand_phrases_only_build_the_visible_slice_even_after_a_jump() {
+        assert_eq!(visible_phrases(-130.0, 600.0, 50.0, 1000), 0..13);
+        assert_eq!(visible_phrases(25_050.0, 600.0, 50.0, 1000), 499..516);
+        assert_eq!(visible_phrases(49_700.0, 600.0, 50.0, 1000), 992..1000);
+    }
 }

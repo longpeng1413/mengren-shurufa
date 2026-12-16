@@ -14,7 +14,7 @@ CLAUDE.md 只保留目录地图与规则，每个 crate / app / tool 的实现�
 `lookup_pattern`（≥ 模式长度）与 `lookup_exact`（正好等长）同一套实现。词库键以 `v` 表示 ü，
 TSV 解析、查询与生成工具把 `lue` / `nue` 统一成 `lve` / `nve`。
 英文词表 `WordList`（`english.tsv`，9.5 万词）编码与原样词拼进一块缓冲、条目只记位置，按编码二分：每词三个 `String` 加 `HashMap` 时常驻 18 MB，现在约 4 MB（2026-10-28 探针）。
-旧 `.qj` 含这些键时，加载器建立规范化的内存词库。新 `.qj` 继续使用 mmap。
+旧 `.qj` 含这些键时，加载器建立规范化的内存词库。新 `.qj` 继续使用 mmap。打开时检查键非空、ASCII 且严格升序，也校验键、文字和声调分节的切片边界。
 TSV 的音节可带数字声调（`ni3`，轻声 5 或 0），键一律去调，声调只给显示（`Match::tones`，`tones.rs`）：五个音节以内压进 `Slot` 原来的 16 位填充（每音节 3 位，0 是不知道），
 多音字的读音占比：加载时走一遍单音节的键，记下有不止一个读音的字全部读音的词频之和（`dictionary/readings.rs`，不落盘），命中带上 `Match::reading_total`，`Match::reading_share` 是这个读音的词频占比（`区 ou` 约 0.05）；多音节的词不查表。
 更长的在那 16 位放溢出标记、声调进 `TSPL`（按词目下标升序，二分找）+ `TONE`（每音节一个 `0`–`5`）两节；没有长词带声调的词库与之前的旧文件没有这两节，旧文件填充是 0，读出来全是不知道。
@@ -157,7 +157,7 @@ mac 存在 `Session::spelling`（`Host::follow_highlight`）、Windows / Linux �
 `Engine::raw_preedit()`（`engine/raw/`）只读返回 `RawPreedit { text, cursor_bytes }`：完整未上屏组合及 UTF-8 字节光标，与随后 `take_raw()` 共用文本生成，保留大小写、显式分隔符及光标后的剩余内容，不包含待处理辅码；不运行候选查询、不学习、不记日志、统计、历史或展示回报。
 注音继续输出符号；光标按解码单元内按键前缀产生的符号数映射到完整单元的同序字符边界，轻声先敲时采用逻辑位置，一声空格不占显示字符。未知键仍按原解码规则聚到尾串，其光标跟随输出位置而可能不单调；首位固定 0，末位固定完整文本长度。`take_raw()` 的提交和清理顺序不变。
 
-`Engine::discard_input` / `EngineSession::discard_input` 用于隐私能力变化时无痕清理输入，包括透传缓冲、学习链和暂存词汇曝光；`set_private` 只切换写入开关，保留已输入的组句。
+`Engine::discard_input` / `EngineSession::discard_input` 用于隐私边界擦除组句、透传缓冲、会话历史和学习链的字符串。进入私密态关闭翻译面板，拦截直通日志、历史、词链、统计和降权写入，丢弃已到达的释义结果。离开私密态强制丢弃组句。Windows TSF 在聚焦后异步检查输入范围，首键在可组句且范围未知时按普通输入处理，首次组句编辑会话再核实。禁键盘的密码框原样投递键，空上下文复位私密标记以保留划词兜底。
 
 语音（`voice/`、`engine/voice.rs`）：`Transcriber` 是云端与本地离线识别的接口（非阻塞，`start` / `feed` 单声道 16 位 PCM / `finish` / `cancel`，`poll` 取 `TranscriptEvent`），现在只有 `NoTranscriber`；系统识别器留在各平台壳里。不论哪种识别方式，结果都经 `Engine::commit_voice` 上屏：繁体输出开着时转繁体，记输入历史、例句、输入日志（`InputSource::Voice`）与输入统计（词数按语言模型切，不算选词、不计键数时长），不记词频。设计见 `docs/design/voice-and-swipe.md`。
 
@@ -203,11 +203,11 @@ mac 存在 `Session::spelling`（`Host::follow_highlight`）、Windows / Linux �
   Engine `annotate` 据此填 `Sense::fresh`，看到轮次不到 `FRESH_UNTIL` = 3 的译词壳里画橙色；「看到」按上屏那一刻屏幕上那一页算，壳每次画完 `Engine::note_displayed` 告知当前页）。
 - `ClipboardHistory`：剪贴板历史（`clipboard.jsonl`，一行一条 `{text, image?, at}`，新的在前）。文字原样存（换行、缩进、制表符都在，所以不用 TSV），
   一条最多 2 万字符；同样的文字或同一张图再复制挪到最前；条数上限可设（`set_limit`，缺省 `DEFAULT_CLIPBOARD_LIMIT` = 1000），超了丢最旧的。
-  图片存在 `clipboard-images/`，按内容的 64 位 FNV-1a 取名（同一张只存一份），条目删了、没别的条目用这张图就删文件。增删时整份原子重写——
+  图片存在 `clipboard-images/`，按内容的 SHA-256 取名后用原子写落盘（同一张只存一份），磁盘总量上限 128 MiB，超了先淘汰最旧的图片条目，启动和裁剪时顺带清理没有条目引用的孤儿图片；条目删了、没别的条目用这张图就删文件。增删时整份原子重写——
   1000 条也就几百 KB，毫秒级；以后要全文搜索或上万条再换 SQLite，壳只经这个类型读写。壳只负责读系统剪贴板、把文字或图片交进来。
 - `PhraseBook`：自定义短语（`phrases.json`，`[{text, group, code}]`，靠前的常用）。增删改、移到最前（`move_to_top`）、分组（`groups`，「默认」总在第一）；
   输入码纯数字的原样留着（数字短语），否则只留字母、转小写，最多 32 个（`MAX_CODE_LEN`，与 Core 自定义短语一致；以前存下的超长码转换时跳过），`custom_phrases` 把带码的换成 Core `CustomPhrase`，权重与启用状态保留，未设置时按默认权重 10 和启用处理，同权重按先后排。
-- 各表落盘走 Core `storage::write_atomic`（临时文件 + fsync + 改名），加载按行容错（坏行警告跳过，真读不了壳退回内存学习），
+- 各表落盘走 Core `storage::write_atomic`（同目录独占的 PID 与序号临时文件，写入后同步，关闭句柄再改名），加载按行容错（坏行警告跳过，真读不了壳退回内存学习），
   壳激活期间每 60 秒 `Engine::flush_learning`；IMK 回调边界 `imk::catch_panic` 拦 panic、缓冲区字母原样上屏（见 architecture.md「崩溃不丢」）。
 
 ## crates/qingjian-predict
@@ -259,7 +259,7 @@ rustls 与 `webpki-roots` 提到了工作区依赖，与 `qingjian-predict` 的 
 
 本机离线语音识别，实现 Core 的 `Transcriber`：sherpa-onnx 的 C 接口跑 SenseVoice Small int8。与 `qingjian-voice` 分开是因为这里要 `unsafe` 调 C，那边 `forbid(unsafe_code)`。
 - `library/`：libloading 运行时加载 `sherpa-onnx-c-api`（Windows 先按完整路径载随包的 `onnxruntime.dll`，避开 System32 的旧版；安卓先按名字找，APK 里的库不一定解压到磁盘）。`config.rs` 逐字段对齐 2.0.1 版的 `SherpaOnnxOfflineRecognizerConfig`，尾部再垫 512 字节零；加载时核对 `SherpaOnnxGetVersionStr` 等于 `EXPECTED_VERSION`，不等就当库不可用。换库版本要对着新的绑定 / 头文件重核布局，并同步 `apps/android/app/build.gradle.kts` 的 `sherpaVersion` / `sherpaSha256`。
-- `recognizer.rs`：建识别器（`use_itn = 1`、贪心解码、CPU），一次识别整段，结果取 `GetOfflineStreamResultAsJson` 的 `text`；内部一把锁串行解码。
+- `recognizer.rs`：建识别器（`use_itn = 1`、贪心解码、CPU），一次识别整段，结果取 `GetOfflineStreamResultAsJson` 的 `text`；内部一把锁串行解码。进入 C 接口前拒绝 8,000–192,000 Hz 之外的采样率，流及结果缓冲按所有权自动释放。动态库只缓存首次成功加载的结果。
 - `shared.rs`：进程里一份识别器，按模型目录复用；`IDLE` 3 分钟没人用由后台线程释放（还有会话拿着 `Arc` 时不放）。
 - `transcriber/`：每段一个后台线程，约 0.9 秒重识别一次当前段当中间结果；`segmenter.rs` 在当前段超过 20 秒时于 10～20 秒间最安静的 0.1 秒处切段，中英文接缝英文补空格。
 - `model/`：`SpeechModel` 管 `<root>/sensevoice-int8-2024-07-17/`：`installed`（`.verified` 标记 + 大小）、`size`、`delete`、`cleanup`（别的版本文件夹、7 天前的 `.part`）；`download` 用 tokio 单线程运行时 + reqwest（rustls、内置根证书、可走代理）写 `.part`、Range 续传、30 秒无数据算卡住，下完核对 SHA-256 再改名，全部通过写标记。模型地址与哈希写死，和猛人快传同一份。
@@ -269,7 +269,7 @@ rustls 与 `webpki-roots` 提到了工作区依赖，与 `qingjian-predict` 的 
 
 `.qj` 数据容器（`Container` mmap 读、`Writer` 写、`Table<T>` / `Text` 零拷贝视图、`hash` 可落盘哈希索引、`Metadata` 名称 / 许可证 / 署名）。
 词库与语言模型都能 `write_qj` / 从 `.qj` 打开，启动 50 ms；`cargo run --release -p qingjian-dict-convert -- pack dict|lm --name … --license …`
-生成 `data/generated/{dict,lm}.qj`，`bundle.sh` 在 TSV 更新时自动重打并只把 `.qj` 打进包。设计见 `docs/design/architecture.md`「数据文件：`.qj` 容器」。
+生成 `data/generated/{dict,lm}.qj`，`bundle.sh` 在 TSV 更新时自动重打并只把 `.qj` 打进包。设计见 `docs/design/architecture.md`「数据文件：`.qj` 容器」。Windows 映射句柄允许读和删除共享，拒绝写共享。容器、知意三元模型和神经模型权重共用打开方式。写入器用 PID 和进程序号独占创建临时文件，关闭后再改名。
 
 ## crates/qingjian-neural
 
@@ -449,6 +449,9 @@ id 不能撞拼音侧的写法与日志里的 `wubi`（`is_valid_id`），因为
 
 画位图的部分已拆到自绘引擎 `crates/bamboo-slip`：下文的 `scene/`、`animation/`、`text/`、`fonts/`、`canvas.rs`、`shadow.rs`
 在 `crates/bamboo-slip/src/`，原 `renderer/{animate,retained,partial}.rs` 成了引擎的 `stage/`（`Stage::present` / `tick_at`），`theme/svg_image.rs` 成了 `SvgImage`。
+自绘管线保留光标、按钮悬停及普通滚动的布局。虚拟化列表在视口变化时更新构建范围。文字覆盖率和颜色调色板直接合成，纯色无边框的圆角盒阴影依像素几何在渲染器中缓存，循环动画就地更新脏矩形。
+Windows Server 各分层窗保留独立 DIB，候选应用外观由系统主题消息刷新缓存。设置页短语按视口构建，年度热力图日期共用画布，外观图在同参数下仅栅格一次。
+
 这里留下帧数据、主题格式、`renderer/build/` 建树、点击区域、状态条与云朵 / 齿轮图标（`icon/`，实现引擎的 `Icon` trait）。改了引擎回来跑本 crate 的快照测试。
 拼音行除了 `hits` 另出 `Rendered.preedit`（`PreeditHit`：行的上下沿与各字之间那道缝的 x，按敲的那段样式量，同光标的量法），壳点拼音行时按最近的缝定光标（Android 候选条，Core 的 `Engine::move_cursor_to_marked` 换回缓冲区位置：全拼按字母、双拼按音节，纠错 / 辅码 / 注音 / 九宫格不挪）。
 候选文字的显示截断在 `renderer/build/clip.rs`：建树前把带换行 / 制表符的画成一行（`↵` / `⇥`），超过 `MAX_TEXT_EMS` = 30 字宽的截尾加「…」（字宽估法与矩阵相同）；只改画出来的，壳按序号上屏不受影响。
@@ -591,6 +594,8 @@ PKG_CONFIG_PATH="$onig" PKG_CONFIG_ALLOW_CROSS=1 RUSTONIG_SYSTEM_LIBONIG=1 \
 - 端到端验证可用 `osascript` 的 System Events 往 TextEdit 发按键再读回文本（终端需要辅助功能权限；输入法得在中文模式）。
 
 ## apps/windows
+
+TSF 的 COM 方法、DLL 导出和轮询窗有完整 panic 守卫。COM 对象存活时计入 DLL 引用，进程退出时跳过宿主持有接口的 Release 和定时窗销毁。Server、独立翻译窗及剪贴板的 Win32 回调同样设有守卫。卡片拖边框时经弱引用即时重排，重入时合并为队列事件，跨 DPI 采用系统建议矩形。所有子控件换上新字体后才释放旧字体。联网朗读独立检查设备和下载进度，单次请求 10 秒，可重试两次，35 秒无下载进展后收尾。
 
 候选窗 `ui::candidates::CandidateWindow::show` 每次更新内容后用 `SetWindowPos(HWND_TOPMOST)` 重新升到置顶序列首位，并保留 `SWP_NOACTIVATE`；Windows 搜索页后弹出的置顶窗口可能盖住较早创建的候选窗。
 
@@ -790,6 +795,7 @@ Windows Server 受控退出使用 ExitCode 返回以刷新既有 tracing 队列�
 - 内容分文本、富文本、代码、图片、文件。HTML、RTF、文件列表存系统剪贴板的原始字节，写回时一字不差；图片存 PNG 加长边 640 的缩略图。同时有文字和图片时按文字记。重复靠内容指纹（FNV-1a，不含缩略图）。
 - 自己写剪贴板时用 `SELF_WRITE` 挡掉随后的变化通知，只把那一条挪到最前，图片不会重新编码一遍。来源程序取剪贴板主人窗口的进程，没有主人时看前台窗口。
 - 代码识别与高亮在 `qingjian-code`（从 core 搬出，core 用 `pub use` 转出 `code`），这样剪贴板不用带上引擎。
+- 面板在后台持有只读 SQLite 连接及最近 200 条快照。打开时先用快照，变更后的查询和可见卡片的缩略图、来源图标在后台更新；点击粘贴或复制时核对记录仍存在。霓虹像素按边长计算相位，沿厚度复用余弦。
 - 面板是 bamboo-slip 的面板窗口（`WindowOptions::panel` + `App::take_window_command`）。`Edge::horizontal` 决定卡片横排横滚（上下弹出）还是竖排竖滚（左右弹出）。
 - 回车放在根节点处理，不走 `SearchField` 的 `on_commit`：`TextField` 失焦时也发它，点一下卡片就会多粘贴一次。
 - 粘贴：写剪贴板 → 等 80 ms 面板藏好 → 切回呼出前的前台窗口 → 等 40 ms → 模拟 Ctrl+V。目标窗口是管理员权限时模拟按键会被系统拦下，内容留在剪贴板上。
@@ -823,6 +829,7 @@ Windows Server 受控退出使用 ExitCode 返回以刷新既有 tracing 队列�
 
 - Android `CloudServices` 独立保存各 API 预设和加密密钥，`route_predict/question/translate/gloss` 决定用途；旧配置保留在 legacy。问字通过 `PredictConfig.question` 单独路由，会员访问令牌通过不序列化且 Debug 脱敏的 `SessionToken` 注入，不能误用原 API Key。
 - `qingjian-predict::models` 负责模型目录请求与解析，会员地址固定，隐藏模型不进入选项；不发送输入内容。JNI 只转交配置和结果。
+- Android JNI 会话句柄使用不复用的编号，操作与销毁按会话加锁，全部导出都拦截 panic。候选画笔只在绘制线程存活，帧和像素按会话交接。
 - Android `TranslateBar` 长按显示系统粘贴菜单，用户选择后才读取剪贴板，经 Composer 写入浮动编辑框；最大 5000 字符。翻译框打开时关闭通用联想轮询，关闭后恢复所选联想服务。
 - Windows 打开网址使用 ShellExecuteW，不能把带长查询串的 OAuth 地址交给 explorer.exe（可能误开文档目录）。登录子进程结束后显示本地化成功/失败提示。
 - `WindowOptions.icon` 是通用可选窗口位图，host 转为非预乘 RGBA 传给 winit。设置程序用品牌 PNG 作为标题栏、侧栏和关于页标志；EXE、安装器、托盘及 TSF 使用同一张彩色天马 ICO。品牌资源由 `mengren/rebrand.py` 复制，`--check` 核对。
@@ -865,6 +872,8 @@ v0.3.7：共享 PrivateSender 弱句柄，接收权限/可用性短锁，私密�
 ### 猛人 0.4.0：短语收件箱与紧凑剪贴板
 
 `qingjian-learning::SyncedPhrases` 管理 `phrase-sync.json` 收件箱及 `phrase-sync-hidden.json` 本机隐藏记录；网络线程串行写收件箱，UI 只修改本机 `phrases.json` / 配置和隐藏记录，不让后台覆盖编辑文件。身份为规范化换行后的 `(code,text)` SHA-256；保留分组、权重、停用标记，重复不增加，同码冲突并存。每批最多 10000 条、正文单条 64 KiB、JSON 8 MiB；坏文件或不合法批次不覆写原文件。
+
+V2 状态在 `phrase-sync-v2.json`：每条带 `id`、`updated_at`、`deleted` 墓碑与完整 `code`/`text`/`weight`/`enabled`/`group`，按 id 做 LWW，时间相同按稳定字段序决胜且删除优先。首次读取时从 V1 收件箱与隐藏记录无损迁移：旧隐藏 id（包括已无正文的）转成墓碑，避免旧快照复活。`Hello` 的能力位 `CAP_PHRASES_V2` 只在双方都声明时启用新帧号（摘要/WANT/DATA），未声明的旧端继续走 V1 帧。
 
 `qingjian-clipboard-sync::PhraseSource` 从壳读取本机快照；mode=6 经原 Noise 配对公钥认证后先交换摘要，再按发起方先发、响应方后发的顺序交换限长批次及持久化确认，避免两端大消息同时写阻塞。入库前重新检查配对；旧端不支持新 mode 时不改变配对或普通/私密同步。Windows 监听收件箱与隐藏文件变化热装配短语；Android 收到元数据事件重挂候选并刷新面板，下次展开键盘也重读。
 

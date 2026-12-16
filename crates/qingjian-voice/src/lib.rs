@@ -3,6 +3,10 @@
 //! 设计见 `docs/design/voice-and-swipe.md`。
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
 
 mod error;
 mod tls;

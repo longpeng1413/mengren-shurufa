@@ -19,6 +19,7 @@ mod window_class;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -59,6 +60,52 @@ pub type UiStartHook = Box<dyn FnOnce() + Send>;
 
 /// 唤醒 UI 线程去排空命令队列的线程消息。
 const WM_WAKE: u32 = WM_APP;
+
+/// 系统深浅色切换：候选窗收到广播后请 UI 线程把可见窗口重画一遍。
+const WM_THEME: u32 = WM_APP + 2;
+
+/// 线程消息在模态循环里可能被系统丢掉，用这个标志在每轮消息循环兜底补做主题刷新。
+static THEME_DIRTY: AtomicBool = AtomicBool::new(false);
+
+fn is_wake(msg: &MSG) -> bool {
+    msg.hwnd.is_invalid() && msg.message == WM_WAKE
+}
+
+fn is_theme(msg: &MSG) -> bool {
+    msg.hwnd.is_invalid() && msg.message == WM_THEME
+}
+
+fn take_theme_refresh() -> bool {
+    THEME_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+/// 从 UI 线程的窗口过程请求一次外观刷新。
+pub(super) fn request_theme_refresh() {
+    THEME_DIRTY.store(true, Ordering::Release);
+    let thread = unsafe { GetCurrentThreadId() };
+    if let Err(error) = unsafe { PostThreadMessageW(thread, WM_THEME, WPARAM(0), LPARAM(0)) } {
+        tracing::warn!(%error, "failed to post theme refresh");
+    }
+}
+
+/// 外观变了：候选窗、右键菜单、状态条、面板与语音浮窗都换新外观。
+fn refresh_theme(
+    window: &CandidateWindow,
+    panel: Option<&PanelWindow>,
+    status: Option<&StatusBar>,
+    voice: Option<&VoiceWindow>,
+) {
+    window.theme_changed();
+    if let Some(panel) = panel {
+        panel.theme_changed();
+    }
+    if let Some(status) = status {
+        status.theme_changed();
+    }
+    if let Some(voice) = voice {
+        voice.theme_changed();
+    }
+}
 
 /// UI 线程句柄：发命令 = 投进通道 + 一条 `WM_WAKE`。线程 detached，随进程存活。
 #[derive(Clone)]
@@ -332,6 +379,9 @@ fn run(
     }
     let mut msg = MSG::default();
     loop {
+        if take_theme_refresh() {
+            refresh_theme(&window, panel.as_ref(), status.as_deref(), voice.as_ref());
+        }
         let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if got.0 <= 0 {
             if got.0 < 0 {
@@ -345,17 +395,23 @@ fn run(
             window.animation_frame();
             continue;
         }
-        if msg.message == WM_WAKE {
+        if is_wake(&msg) {
             // 一次唤醒排空整个队列，保住 Hide→Show 的先后。
             while let Ok(command) = commands.try_recv() {
                 apply(
                     &window,
                     panel.as_ref(),
-                    status.as_ref(),
+                    status.as_deref(),
                     voice.as_ref(),
                     &painter,
                     command,
                 );
+            }
+            continue;
+        }
+        if is_theme(&msg) {
+            if take_theme_refresh() {
+                refresh_theme(&window, panel.as_ref(), status.as_deref(), voice.as_ref());
             }
             continue;
         }
@@ -419,13 +475,7 @@ fn apply(
         }
         UiCommand::Configure(settings) => {
             Painter::configure(painter, &settings);
-            window.theme_changed();
-            if let Some(panel) = panel {
-                panel.theme_changed();
-            }
-            if let Some(voice) = voice {
-                voice.theme_changed();
-            }
+            refresh_theme(window, panel, status, voice);
         }
     }
 }
@@ -436,5 +486,40 @@ fn to_win_rect(rect: ScreenRect) -> RECT {
         top: rect.top,
         right: rect.right,
         bottom: rect.bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::c_void;
+
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::MSG;
+
+    use super::status::DPI_REDRAW;
+    use super::{WM_THEME, WM_WAKE, is_theme, is_wake};
+
+    fn message(hwnd: HWND, message: u32) -> MSG {
+        MSG {
+            hwnd,
+            message,
+            wParam: WPARAM(0),
+            lParam: LPARAM(0),
+            ..MSG::default()
+        }
+    }
+
+    #[test]
+    fn thread_messages_are_distinct_and_never_match_window_messages() {
+        assert_ne!(WM_WAKE, WM_THEME);
+        assert_ne!(WM_WAKE, DPI_REDRAW);
+        assert_ne!(WM_THEME, DPI_REDRAW);
+
+        assert!(is_wake(&message(HWND::default(), WM_WAKE)));
+        assert!(is_theme(&message(HWND::default(), WM_THEME)));
+
+        let window = HWND(std::ptr::dangling_mut::<c_void>());
+        assert!(!is_wake(&message(window, WM_WAKE)));
+        assert!(!is_theme(&message(window, WM_THEME)));
     }
 }

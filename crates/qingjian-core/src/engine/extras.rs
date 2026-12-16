@@ -11,6 +11,13 @@ use crate::shortcut;
 use qingjian_dictionary::WordList;
 
 impl Engine {
+    /// 单轮 `query()` 内按需获取当前本地时间：首次触发时取一次并缓存，普通击键 0 次系统时间与时区查询。
+    pub(in crate::engine) fn with_query_now<R>(&self, f: impl FnOnce(&jiff::Zoned) -> R) -> R {
+        let mut cached = self.query_now.borrow_mut();
+        let now = cached.get_or_insert_with(jiff::Zoned::now);
+        f(now)
+    }
+
     /// 叹词的标准音（嗯 ng、哼 hng、噷 hm）不是拼音音节（音节表不收叹词写法，`n` / `m` 要留给简拼），
     /// 整段正好是这几个键时按快捷候选给（#880）。双拼里 `ng` 是 neng，能 留在第一、嗯 排第二；
     /// hm / hng 在双拼里是别的音、注音里不是这些键，都不给。
@@ -58,11 +65,19 @@ impl Engine {
     /// 「置顶」按拼音加的那条，如 `he` → 和）在英文模式按空格上屏就是中文，与英文候选的语义冲突（#763）。
     /// 时间变量（`{year}` 这类）在这里按当时的时间换掉，候选窗显示与上屏的是同一串。
     pub(super) fn insert_custom_phrases(&self, items: &mut Vec<Candidate>) {
-        let now = jiff::Zoned::now();
-        let texts: Vec<String> = self
-            .scope_phrases()
+        let phrases = self.scope_phrases();
+        if phrases.is_empty() {
+            return;
+        }
+        let texts: Vec<String> = phrases
             .into_iter()
-            .map(|phrase| expand_variables(&phrase.text, &now).into_owned())
+            .map(|phrase| {
+                if phrase.text.contains(['{', '}']) {
+                    self.with_query_now(|now| expand_variables(&phrase.text, now).into_owned())
+                } else {
+                    phrase.text.clone()
+                }
+            })
             .collect();
         items.retain(|c| !texts.contains(&c.text));
         items.splice(
@@ -107,7 +122,8 @@ impl Engine {
                 self.modes().expression
             };
         self.insert_interjection(items, scope);
-        let shortcuts = shortcut::candidates(scope, expression_char, &jiff::Zoned::now());
+        let shortcuts =
+            shortcut::candidates_lazy(scope, expression_char, || self.with_query_now(Clone::clone));
         if shortcuts.is_empty() {
             return;
         }
@@ -122,7 +138,6 @@ impl Engine {
         if items.iter().any(|c| c.kind == CandidateKind::Shortcut) {
             return;
         }
-        let now = jiff::Zoned::now();
         let found = items
             .iter()
             .enumerate()
@@ -134,8 +149,10 @@ impl Engine {
             })
             .take(KEYWORD_SCAN)
             .find_map(|(i, c)| {
-                let forms = shortcut::keyword_forms(&c.text, &now);
-                (!forms.is_empty()).then_some((i, forms))
+                shortcut::is_time_keyword(&c.text)
+                    .then(|| self.with_query_now(|now| shortcut::keyword_forms(&c.text, now)))
+                    .filter(|forms| !forms.is_empty())
+                    .map(|forms| (i, forms))
             });
         if let Some((index, forms)) = found {
             let position = index + 1;

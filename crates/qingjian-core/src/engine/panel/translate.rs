@@ -43,7 +43,7 @@ impl Engine {
 
     /// 直接往框里加字（英文模式下敲的字母、空格）。不在翻译组返回 `false`。
     pub fn push_panel_text(&mut self, text: &str) -> bool {
-        if !self.panel_translating() {
+        if self.private || !self.panel_translating() {
             return false;
         }
         if let Some(panel) = self.panel.as_mut() {
@@ -67,7 +67,7 @@ impl Engine {
 
     /// 删选中的字或光标前一个字；框里没字时返回 `false`（壳照别的组收起面板），光标在最前面时什么都不做、返回 `true`。
     pub fn panel_backspace(&mut self) -> bool {
-        if !self.panel_translating() {
+        if self.private || !self.panel_translating() {
             return false;
         }
         let Some(panel) = self.panel.as_mut() else {
@@ -128,7 +128,7 @@ impl Engine {
 
     /// 在翻译组里选词：学习照常记，选出的字进框里的原文而不是交给应用。不在翻译组返回 `false`。
     pub fn commit_to_panel(&mut self, candidate: &Candidate) -> bool {
-        if !self.panel_translating() {
+        if self.private || !self.panel_translating() {
             return false;
         }
         let mut panel = self.panel.take().expect("刚看过面板开着");
@@ -181,7 +181,7 @@ impl Engine {
 
     /// 每拍调一次（先 [`Self::poll_prediction`]）：停键够久就查缓存或发请求。返回翻译框有没有变化要重画。
     pub fn tick_panel_translation(&mut self, now: Instant) -> bool {
-        if !self.panel_translating() {
+        if self.private || !self.panel_translating() {
             return false;
         }
         let Some(panel) = self.panel.as_mut() else {

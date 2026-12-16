@@ -22,7 +22,7 @@ impl TextService_Impl {
             request,
             SelectionUse::Review,
         ) {
-            log(&format!("请求读选区会话失败: {error}"));
+            log(format_args!("请求读选区会话失败: {error}"));
         }
     }
 
@@ -47,7 +47,7 @@ impl TextService_Impl {
             match client.commit() {
                 Ok(text) => text,
                 Err(error) => {
-                    log(&format!("失焦上屏失败，断开，下一键重连: {error}"));
+                    log(format_args!("失焦上屏失败，断开，下一键重连: {error}"));
                     drop(guard);
                     self.disconnect();
                     return;
@@ -59,11 +59,14 @@ impl TextService_Impl {
         }
         self.shared.end_composing();
         let Some(context) = self.shared.last_context() else {
-            log(&format!("失焦上屏没有上下文，丢弃: {text:?}"));
+            log("Discarded focus-loss commit without a context");
             self.shared.reset();
             return;
         };
-        log(&format!("失焦上屏: {text:?}"));
+        log(format_args!(
+            "Focus-loss commit chars={}",
+            text.as_deref().map_or(0, |text| text.chars().count())
+        ));
         let requested = request_update(
             &context,
             self.client_id.get(),
@@ -73,7 +76,7 @@ impl TextService_Impl {
             String::new(),
         );
         if let Err(error) = requested {
-            log(&format!("失焦上屏的编辑会话没被受理: {error}"));
+            log(format_args!("失焦上屏的编辑会话没被受理: {error}"));
             self.shared.reset();
         }
     }
@@ -94,9 +97,7 @@ impl TextService_Impl {
             return;
         }
         let Ok(context) = pic.ok() else {
-            log(&format!(
-                "无上下文，丢弃更新: commit={commit:?} preedit={preedit:?}"
-            ));
+            log("Discarded composition update without a context");
             return;
         };
         if let Err(error) = request_update(
@@ -107,7 +108,7 @@ impl TextService_Impl {
             commit,
             preedit,
         ) {
-            log(&format!("请求组句更新失败: {error}"));
+            log(format_args!("请求组句更新失败: {error}"));
         }
     }
 }

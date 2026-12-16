@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use qingjian_core::{Language, Translation, Translator};
 
 use crate::{Glossary, PersonalGlossary};
@@ -10,11 +12,22 @@ pub struct LayeredTranslator {
 
     /// 随包释义表。
     bundled: Glossary,
+
+    enqueue_save: Option<fn(PathBuf, String)>,
 }
 
 impl LayeredTranslator {
     pub fn new(bundled: Glossary, personal: PersonalGlossary) -> Self {
-        Self { personal, bundled }
+        Self {
+            personal,
+            bundled,
+            enqueue_save: None,
+        }
+    }
+
+    pub fn with_async_persistence(mut self, enqueue: fn(PathBuf, String)) -> Self {
+        self.enqueue_save = Some(enqueue);
+        self
     }
 
     /// 随包释义表的条数。
@@ -48,7 +61,9 @@ impl Translator for LayeredTranslator {
     }
 
     fn flush(&mut self) {
-        if let Err(error) = self.personal.save() {
+        if let Some(enqueue) = self.enqueue_save {
+            self.personal.enqueue_save(enqueue);
+        } else if let Err(error) = self.personal.save() {
             tracing::warn!(%error, "个人释义表保存失败");
         }
     }

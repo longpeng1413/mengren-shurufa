@@ -219,10 +219,27 @@ impl SpeechModel {
     }
 
     /// 删掉当前选中模型的目录。调用前要先 [`crate::release_shared`]，否则 Windows 上文件还被占着。
+    /// 若另一进程正持有 `.download.lock` 下载该模型，返回 `ErrorKind::WouldBlock`。
     pub fn delete(&self) -> std::io::Result<()> {
-        match std::fs::remove_dir_all(self.dir()) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+        let dir = self.dir();
+        if dir.exists() {
+            match download::acquire_dir_lock(&dir) {
+                Ok(lock_file) => {
+                    let _ = lock_file.unlock();
+                    drop(lock_file);
+                }
+                Err(crate::OfflineError::Busy) => {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                Err(crate::OfflineError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(crate::OfflineError::Io(error)) => return Err(error),
+                Err(other) => return Err(std::io::Error::other(other.to_string())),
+            }
+            match std::fs::remove_dir_all(&dir) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
         }
         if std::fs::read_dir(&self.root).is_ok_and(|mut it| it.next().is_none()) {
             let _ = std::fs::remove_dir(&self.root);

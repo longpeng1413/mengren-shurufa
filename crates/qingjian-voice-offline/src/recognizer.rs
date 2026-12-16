@@ -1,13 +1,13 @@
 //! 加载好的 SenseVoice 识别器：一次把一整段录音转成文字（非流式）。
 
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 
 use crate::OfflineError;
 use crate::library::SherpaApi;
-use crate::library::config::PaddedConfig;
+use crate::library::config::{PaddedConfig, RecognizerConfig};
 
 pub struct Recognizer {
     api: &'static SherpaApi,
@@ -38,17 +38,26 @@ pub enum RecognizerModel<'a> {
 }
 
 impl Recognizer {
-    /// 按指定离线模型规格建识别器。
+    /// 按指定离线模型规格建识别器，默认使用 CPU provider。
     pub fn from_model(
         api: &'static SherpaApi,
         spec: RecognizerModel<'_>,
         threads: i32,
     ) -> Result<Self, OfflineError> {
+        Self::from_model_with_provider(api, spec, threads, c"cpu")
+    }
+
+    /// 按指定 provider 建识别器；非 CPU provider 创建失败时自动安全降级回 `cpu`。
+    pub fn from_model_with_provider(
+        api: &'static SherpaApi,
+        spec: RecognizerModel<'_>,
+        threads: i32,
+        provider: &CStr,
+    ) -> Result<Self, OfflineError> {
         let mut padded = PaddedConfig::zeroed();
         let config = &mut padded.config;
         config.feat.sample_rate = SAMPLE_RATE as i32;
         config.model.num_threads = threads.max(1);
-        config.model.provider = c"cpu".as_ptr();
         config.decoding_method = c"greedy_search".as_ptr();
 
         // 保持 CString 活着直到 create_recognizer 返回
@@ -91,9 +100,7 @@ impl Recognizer {
                 _keep.push(tokenizer);
             }
         }
-        // SAFETY: 配置里的字符串在调用期间活着（库会自己拷一份）；返回空指针表示失败
-        let raw = unsafe { (api.create_recognizer)(&padded.config) };
-        NonNull::new(raw)
+        create_with_provider(api, &mut padded.config, provider)
             .map(|raw| Self {
                 api,
                 raw,
@@ -114,6 +121,7 @@ impl Recognizer {
         samples: &[f32],
         hotwords_csv: Option<&std::ffi::CStr>,
     ) -> Result<String, OfflineError> {
+        validate_sample_rate(sample_rate)?;
         if samples.is_empty() {
             return Ok(String::new());
         }
@@ -125,27 +133,31 @@ impl Recognizer {
             .unwrap_or_else(|poison| poison.into_inner());
         // SAFETY: 流由这个识别器建、在本函数里销毁；采样切片在调用期间有效
         unsafe {
-            let stream = (self.api.create_stream)(self.raw.as_ptr());
-            if stream.is_null() {
-                return Err(OfflineError::Decode("cannot create stream".to_owned()));
-            }
-            (self.api.accept_waveform)(stream, sample_rate as i32, samples.as_ptr(), length);
+            let raw = NonNull::new((self.api.create_stream)(self.raw.as_ptr()))
+                .ok_or_else(|| OfflineError::Decode("cannot create stream".to_owned()))?;
+            let stream = Stream { api: self.api, raw };
+            (self.api.accept_waveform)(
+                stream.raw.as_ptr(),
+                sample_rate as i32,
+                samples.as_ptr(),
+                length,
+            );
             if let Some(csv) = hotwords_csv
                 && !csv.to_bytes().is_empty()
             {
-                (self.api.set_stream_option)(stream, c"hotwords".as_ptr(), csv.as_ptr());
+                (self.api.set_stream_option)(
+                    stream.raw.as_ptr(),
+                    c"hotwords".as_ptr(),
+                    csv.as_ptr(),
+                );
             }
-            (self.api.decode)(self.raw.as_ptr(), stream);
-            let json = (self.api.result_json)(stream);
-            let text = if json.is_null() {
-                Err(OfflineError::Decode("no result".to_owned()))
-            } else {
-                let text = text_of(CStr::from_ptr(json).to_bytes());
-                (self.api.destroy_result_json)(json);
-                text
-            };
-            (self.api.destroy_stream)(stream);
-            text
+            (self.api.decode)(self.raw.as_ptr(), stream.raw.as_ptr());
+            let raw = (self.api.result_json)(stream.raw.as_ptr());
+            if raw.is_null() {
+                return Err(OfflineError::Decode("no result".to_owned()));
+            }
+            let json = ResultJson { api: self.api, raw };
+            text_of(CStr::from_ptr(json.raw).to_bytes())
         }
     }
 }
@@ -155,6 +167,71 @@ impl Drop for Recognizer {
         // SAFETY: raw 由 create_recognizer 返回，只在这里销毁一次
         unsafe { (self.api.destroy_recognizer)(self.raw.as_ptr()) }
     }
+}
+
+struct Stream {
+    api: &'static SherpaApi,
+
+    raw: NonNull<c_void>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: create_stream 移交的流由该 guard 独占。
+        unsafe { (self.api.destroy_stream)(self.raw.as_ptr()) };
+    }
+}
+
+struct ResultJson {
+    api: &'static SherpaApi,
+
+    raw: *const c_char,
+}
+
+impl Drop for ResultJson {
+    fn drop(&mut self) {
+        // SAFETY: result_json 移交的缓冲由该 guard 独占。
+        unsafe { (self.api.destroy_result_json)(self.raw) };
+    }
+}
+
+fn create_with_provider(
+    api: &'static SherpaApi,
+    config: &mut RecognizerConfig,
+    provider: &CStr,
+) -> Option<NonNull<c_void>> {
+    create_with_provider_fn(api.create_recognizer, config, provider)
+}
+
+fn create_with_provider_fn(
+    create_fn: unsafe extern "C" fn(*const RecognizerConfig) -> *mut c_void,
+    config: &mut RecognizerConfig,
+    provider: &CStr,
+) -> Option<NonNull<c_void>> {
+    config.model.provider = provider.as_ptr();
+    // SAFETY: 配置里的字符串在调用期间活着（库会自己拷一份）；返回空指针表示失败。
+    if let Some(raw) = NonNull::new(unsafe { create_fn(config) }) {
+        return Some(raw);
+    }
+    if provider.to_bytes() != b"cpu" {
+        tracing::warn!(
+            provider = %provider.to_string_lossy(),
+            "offline recognizer provider unavailable, falling back to cpu"
+        );
+        config.model.provider = c"cpu".as_ptr();
+        // SAFETY: 同上，降级回内置 cpu provider 再试一次。
+        return NonNull::new(unsafe { create_fn(config) });
+    }
+    None
+}
+
+pub(crate) fn validate_sample_rate(rate: u32) -> Result<(), OfflineError> {
+    if !(8_000..=192_000).contains(&rate) {
+        return Err(OfflineError::Decode(
+            "sample rate must be between 8000 and 192000 Hz".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// 结果 JSON 里的 `text`（SenseVoice 的语种、情绪标签已由库去掉）。
@@ -179,7 +256,23 @@ pub const SAMPLE_RATE: u32 = 16_000;
 
 #[cfg(test)]
 mod tests {
-    use super::text_of;
+    use std::ffi::{CStr, c_void};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{create_with_provider_fn, text_of};
+    use crate::library::config::{PaddedConfig, RecognizerConfig};
+
+    static CREATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn fake_create(config: *const RecognizerConfig) -> *mut c_void {
+        CREATE_CALLS.fetch_add(1, Ordering::SeqCst);
+        let provider = unsafe { CStr::from_ptr((*config).model.provider) };
+        if provider.to_bytes() == b"cpu" {
+            std::ptr::dangling_mut::<c_void>()
+        } else {
+            std::ptr::null_mut()
+        }
+    }
 
     #[test]
     fn reads_text_from_result_json() {
@@ -187,5 +280,17 @@ mod tests {
         assert_eq!(text_of(json.as_bytes()).unwrap(), "你好。");
         assert_eq!(text_of(b"{}").unwrap(), "");
         assert!(text_of(b"not json").is_err());
+    }
+
+    #[test]
+    fn non_cpu_provider_falls_back_to_cpu_safely() {
+        CREATE_CALLS.store(0, Ordering::SeqCst);
+        let mut padded = PaddedConfig::zeroed();
+        let ptr = create_with_provider_fn(fake_create, &mut padded.config, c"nnapi")
+            .expect("should fall back to cpu");
+        assert_eq!(ptr.as_ptr(), std::ptr::dangling_mut::<c_void>());
+        assert_eq!(CREATE_CALLS.load(Ordering::SeqCst), 2);
+        let final_provider = unsafe { CStr::from_ptr(padded.config.model.provider) };
+        assert_eq!(final_provider.to_bytes(), b"cpu");
     }
 }

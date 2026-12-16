@@ -23,7 +23,11 @@ impl Router {
 
     /// 候选窗口上右键了这一页第 `offset` 格（UI 线程经工人通道送来），`point` 是光标的屏幕坐标。
     pub fn handle_candidate_menu(&mut self, offset: usize, point: (i32, i32)) {
-        if self.click_session().is_none() || self.translation.is_some() || !self.composing() {
+        if self.is_private()
+            || self.click_session().is_none()
+            || self.translation.is_some()
+            || !self.composing()
+        {
             return;
         }
         let Some(candidate) = self.candidate_in_slot(offset) else {
@@ -50,7 +54,7 @@ impl Router {
     }
 
     fn handle_translation_edited(&mut self, offset: usize, text: &str) {
-        if self.translation.is_some() || !self.composing() {
+        if self.is_private() || self.translation.is_some() || !self.composing() {
             return;
         }
         let Some(candidate) = self.candidate_in_slot(offset) else {
@@ -73,7 +77,7 @@ impl Router {
         let Some(action) = CandidateAction::from_id(id) else {
             return;
         };
-        if self.translation.is_some() || !self.composing() {
+        if self.is_private() || self.translation.is_some() || !self.composing() {
             return;
         }
         let Some(candidate) = self.candidate_in_slot(offset) else {
@@ -116,11 +120,14 @@ impl Router {
         );
         // 不等热加载那一秒：短语当场换上
         if outcome.phrases_changed
-            && let Err(error) = self.engine.set_custom_phrases(self.configured_phrases())
+            && self
+                .engine
+                .set_custom_phrases(self.configured_phrases())
+                .is_err()
         {
-            tracing::warn!(%error, "置顶后的自定义短语未应用");
+            tracing::warn!("Could not apply custom phrases after pinning");
         }
-        tracing::info!(?action, notice = %outcome.notice, "候选右键菜单");
+        tracing::info!(?action, "Candidate menu action applied");
         self.notice = Some(outcome.notice);
         self.recompose();
         let shown = self.self_drawn_frame();

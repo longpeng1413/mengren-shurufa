@@ -25,6 +25,14 @@ pub use result::Query;
 pub(super) use result::{join_marked, join_spelled};
 pub(super) use snapshot::QuerySnapshot;
 
+struct QueryClock<'a>(&'a std::cell::RefCell<Option<jiff::Zoned>>);
+
+impl Drop for QueryClock<'_> {
+    fn drop(&mut self) {
+        self.0.replace(None);
+    }
+}
+
 impl Engine {
     /// 解析当前缓冲区并生成排好序的候选。**不带译文**，译文由 [`Self::annotate`] 补。
     ///
@@ -35,6 +43,8 @@ impl Engine {
         self.last_choice.set(None);
         self.last_choice_scores.borrow_mut().clear();
         self.corrected_alternates.borrow_mut().clear();
+        self.query_now.replace(None);
+        let _clock = QueryClock(&self.query_now);
         self.forget_stale_compose();
         // 数字短语：只出短语，不解析拼音，也不记进输入日志的查询摘要（号码不留痕）
         if self.number_mode() {

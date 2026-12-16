@@ -100,9 +100,21 @@ fn parse_day_line(line: &str) -> Option<(Date, Usage)> {
     Some((date, usage))
 }
 
-/// 追加一行；文件是新建的先写表头。一行一次写完，进程被杀最多留半行，读的时候跳过；
+/// 将整份按小时统计序列化为带表头的紧凑 TSV 文本。
+pub fn render_hours(hours: &BTreeMap<(Date, u8), Usage>) -> String {
+    let mut text = String::from(HEADER);
+    for ((date, hour), usage) in hours {
+        text.push_str(&hour_line(*date, *hour, usage));
+    }
+    text
+}
+
+/// 追加一行或多行；文件是新建的先写表头。一行一次写完，进程被杀最多留半行，读的时候跳过；
 /// 末尾是这样的半行时先换行，免得新的一行接在它后面一起作废。
 pub fn append(path: &Path, line: &str) -> io::Result<()> {
+    if line.is_empty() {
+        return Ok(());
+    }
     if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }

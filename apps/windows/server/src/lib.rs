@@ -1,5 +1,10 @@
 //! Server 的库部分：Engine 装配（[`assembly`]）、协议分派（[`Router`]）与传输（[`ipc`]），供 bin 与集成测试共用。
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
+
 pub mod assembly;
 /// WASAPI 麦克风采集；仅 Windows。
 #[cfg(windows)]

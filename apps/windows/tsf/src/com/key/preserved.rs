@@ -10,8 +10,8 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{GUID, Result};
 
-use qingjian_platform::protocol::{KeyEvent, KeyModifiers};
-use qingjian_platform::{Config, KeyCombo};
+use qingjian_ipc::KeyCombo;
+use qingjian_ipc::protocol::{KeyEvent, KeyModifiers};
 
 use crate::com::log::log;
 
@@ -49,25 +49,196 @@ pub(crate) fn unregister_traditional(keystroke: &ITfKeystrokeMgr, combo: KeyComb
 /// msctf.h 的 `TF_MOD_LWIN`（windows crate 没导出）。
 const TF_MOD_LWIN: u32 = 0x08;
 
-/// 读 `%APPDATA%\Qingjian\config.toml` 里的「翻译选中文字」与「翻译组」两个组合；读不到 / 解析失败用缺省。
+/// 轻量读取 `%APPDATA%\Qingjian\config.toml` 里 `[shortcut]` 的 `translate_selection` 与 `translate_panel`；
+/// 不走完整 `Config::load`，避免把词库与配置解析依赖树带入宿主进程的 TSF DLL。
 pub(crate) fn load_combos() -> (KeyCombo, KeyCombo) {
     let defaults = (
         KeyCombo::TRANSLATE_DEFAULT,
         KeyCombo::TRANSLATE_PANEL_DEFAULT,
     );
-    let Some(path) = qingjian_platform::dirs::config_path() else {
+    let Some(path) = qingjian_ipc::dirs::config_path() else {
         return defaults;
     };
-    match Config::load(&path) {
-        Ok(config) => (
-            config.shortcut.translate_selection,
-            config.shortcut.translate_panel,
-        ),
+    match std::fs::read_to_string(&path) {
+        Ok(source) => parse_shortcut_combos(&source),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => defaults,
         Err(error) => {
-            log(&format!("读配置取翻译快捷键失败，用缺省: {error}"));
+            log(format_args!(
+                "failed to read shortcut config, using defaults: {error}"
+            ));
             defaults
         }
     }
+}
+
+fn parse_shortcut_combos(source: &str) -> (KeyCombo, KeyCombo) {
+    let source = source.strip_prefix('\u{FEFF}').unwrap_or(source);
+    let mut selection = KeyCombo::TRANSLATE_DEFAULT;
+    let mut panel = KeyCombo::TRANSLATE_PANEL_DEFAULT;
+    let mut in_shortcut = false;
+    let mut multiline: Option<u8> = None;
+    for raw_line in source.lines() {
+        let Some(line) = scan_toml_line(raw_line, &mut multiline) else {
+            continue;
+        };
+        if line.is_empty() {
+            continue;
+        }
+        if multiline.is_none() && line.starts_with('[') && line.ends_with(']') {
+            in_shortcut = !line.starts_with("[[") && line[1..line.len() - 1].trim() == "shortcut";
+            continue;
+        }
+        if !in_shortcut {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !matches!(key, "translate_selection" | "translate_panel") {
+            continue;
+        }
+        let Some(unquoted) = unquote_toml_string(value.trim()) else {
+            log(format_args!(
+                "invalid shortcut string for {key}, using default"
+            ));
+            continue;
+        };
+        match unquoted.parse::<KeyCombo>() {
+            Ok(combo) if key == "translate_selection" => selection = combo,
+            Ok(combo) => panel = combo,
+            Err(error) => log(format_args!(
+                "failed to parse shortcut {key}, using default: {error}"
+            )),
+        }
+    }
+    (selection, panel)
+}
+
+fn scan_toml_line<'a>(raw_line: &'a str, multiline: &mut Option<u8>) -> Option<&'a str> {
+    let started_in_multiline = multiline.is_some();
+    let bytes = raw_line.as_bytes();
+    let mut i = 0;
+    let mut inline_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut comment_start = bytes.len();
+
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if let Some(q) = *multiline {
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if q == b'"' && byte == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if bytes[i..].starts_with(&[q, q, q]) {
+                i += 3;
+                let mut extra = 0;
+                while extra < 2 && i < bytes.len() && bytes[i] == q {
+                    i += 1;
+                    extra += 1;
+                }
+                *multiline = None;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(q) = inline_quote {
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if q == b'"' && byte == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if byte == q {
+                inline_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *multiline = Some(b'"');
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *multiline = Some(b'\'');
+            i += 3;
+            continue;
+        }
+        if byte == b'"' || byte == b'\'' {
+            inline_quote = Some(byte);
+            i += 1;
+            continue;
+        }
+        if byte == b'#' {
+            comment_start = i;
+            break;
+        }
+        i += 1;
+    }
+
+    if started_in_multiline {
+        None
+    } else {
+        Some(raw_line[..comment_start].trim())
+    }
+}
+
+fn unquote_toml_string(value: &str) -> Option<String> {
+    if !value.starts_with("'''")
+        && let Some(inner) = value.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+    {
+        return (!inner.contains('\'')).then(|| inner.to_owned());
+    }
+    if !value.starts_with("\"\"\"")
+        && let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+    {
+        return unescape_basic_string(inner);
+    }
+    None
+}
+
+fn unescape_basic_string(inner: &str) -> Option<String> {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => return None,
+            '\\' => match chars.next()? {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                'b' => out.push('\u{0008}'),
+                't' => out.push('\t'),
+                'n' => out.push('\n'),
+                'f' => out.push('\u{000C}'),
+                'r' => out.push('\r'),
+                'u' => out.push(parse_unicode_escape(&mut chars, 4)?),
+                'U' => out.push(parse_unicode_escape(&mut chars, 8)?),
+                _ => return None,
+            },
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+fn parse_unicode_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Option<char> {
+    let mut hex = String::with_capacity(digits);
+    for _ in 0..digits {
+        hex.push(chars.next()?);
+    }
+    u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
 }
 
 /// Ctrl + Alt + Space 的 `TF_PRESERVEDKEY`。不用 Ctrl + Space：中文 Windows 把它绑成系统的
@@ -179,5 +350,61 @@ mod tests {
         assert_eq!(key.uVKey, u32::from(VK_OEM_PERIOD.0));
         assert_eq!(key.uModifiers, TF_MOD_CONTROL | TF_MOD_SHIFT);
         assert_eq!(preserved_key("ctrl+t".parse().unwrap()).uVKey, b'T' as u32);
+    }
+
+    #[test]
+    fn lightweight_shortcut_parser_reads_only_shortcut_section() {
+        use super::{KeyCombo, parse_shortcut_combos};
+        let toml = r#"
+[general]
+translate_selection = "ctrl+a"
+[shortcut]
+# 注释里的 translate_selection = "ctrl+b"
+translate_selection = "ctrl+shift+t" # 行尾注释
+translate_panel = 'ctrl+alt+p'
+[predict]
+translate_panel = "ctrl+z"
+"#;
+        let (sel, panel) = parse_shortcut_combos(toml);
+        assert_eq!(sel, "ctrl+shift+t".parse::<KeyCombo>().unwrap());
+        assert_eq!(panel, "ctrl+alt+p".parse::<KeyCombo>().unwrap());
+        assert_eq!(
+            parse_shortcut_combos("[shortcut]\ntranslate_selection = \"invalid\"\n"),
+            (
+                KeyCombo::TRANSLATE_DEFAULT,
+                KeyCombo::TRANSLATE_PANEL_DEFAULT
+            )
+        );
+    }
+
+    #[test]
+    fn lightweight_shortcut_parser_handles_bom_multiline_and_escapes() {
+        use super::{KeyCombo, parse_shortcut_combos};
+        let bom_toml = "\u{FEFF}[shortcut]\ntranslate_selection = \"ctrl+alt+\\\\\" # backslash\ntranslate_panel = \"ctrl+alt+\\\"\"\n";
+        let (sel, panel) = parse_shortcut_combos(bom_toml);
+        assert_eq!(sel, "ctrl+alt+\\".parse::<KeyCombo>().unwrap());
+        assert_eq!(panel, "ctrl+alt+\"".parse::<KeyCombo>().unwrap());
+
+        let multiline_toml = concat!(
+            "[[custom_phrases]]\n",
+            "code = \"m1\"\n",
+            "text = \"\"\"\n",
+            "[shortcut]\n",
+            "translate_selection = \"ctrl+a\"\n",
+            "\"\"\"\n",
+            "[[custom_phrases]]\n",
+            "code = \"m2\"\n",
+            "text = '''\n",
+            "[shortcut]\n",
+            "translate_panel = 'ctrl+b'\n",
+            "'''\n",
+            "translate_selection = \"ctrl+c\"\n",
+            "[shortcut]\n",
+            "translate_selection = 'ctrl+alt+\\'\n",
+            "translate_panel = 'ctrl+alt+\\\\'\n",
+        );
+        let (sel, panel) = parse_shortcut_combos(multiline_toml);
+        assert_eq!(sel, "ctrl+alt+\\".parse::<KeyCombo>().unwrap());
+        assert_eq!(panel, KeyCombo::TRANSLATE_PANEL_DEFAULT);
     }
 }

@@ -173,12 +173,17 @@ class CandidateBarView(
 
     /** 拼音行右侧的提示（删候选的结果）由渲染器从 Rust 那边的帧里取，这里只要拼音和候选。 */
     fun show(preedit: String, candidates: List<Candidate>) {
-        composing = preedit.isNotEmpty()
-        closePopup()
-        if (preedit.isNotEmpty() || candidates.isNotEmpty()) clearNotice.run()
-        strip.show(preedit, candidates)
-        scroller.forceFinished(true)
-        scrollTo(0, 0)
+        updatingStrip = true
+        try {
+            composing = preedit.isNotEmpty()
+            closePopup()
+            if (preedit.isNotEmpty() || candidates.isNotEmpty()) clearNotice.run()
+            strip.show(preedit, candidates)
+            scroller.forceFinished(true)
+            scrollTo(0, 0)
+        } finally {
+            updatingStrip = false
+        }
         repaint()
     }
 
@@ -195,10 +200,34 @@ class CandidateBarView(
         resizing = true
     }
 
-    /** 按当前高亮重画位图：新的一帧到了、或长按气泡换了对着的候选。 */
+    private var updatingStrip = false
+    private var lastStripScroll = 0
+
+    /** 按当前高亮与滚动位置刷新视口窗口位图：新帧到达、长按气泡切换候选、或横向滚动逼近窗口边缘时调用。 */
     private fun repaint() {
-        strip.paint(if (strip.isEmpty) null else source.render(popupIndex.coerceAtLeast(0), palette.dark, stripWidth))
+        if (updatingStrip) return
+        lastStripScroll = scrollX
+        val targetWidth = stripWidth.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        strip.paint(
+            if (strip.isEmpty) null
+            else source.render(popupIndex.coerceAtLeast(0), palette.dark, targetWidth, scrollX),
+        )
         invalidate()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw && !strip.isEmpty) repaint()
+    }
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        if (!updatingStrip && !toolbarShown && !strip.isEmpty &&
+            l != lastStripScroll && (l == 0 || l == maxScroll() ||
+                kotlin.math.abs(l - lastStripScroll) >= (stripWidth / 8).coerceIn(8, 48)) &&
+            strip.needsWindowRefresh(l, stripWidth)) {
+            repaint()
+        }
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -212,17 +241,25 @@ class CandidateBarView(
         }
     }
 
-    override fun onDraw(canvas: Canvas) = when {
-        resizing -> resizeHandle.draw(canvas, width)
-        privateHintShown -> toolbar.drawPrivateNotice(canvas, width, context.getString(privateHint!!))
-        clipboardHintShown -> toolbar.drawPrivateNotice(canvas, width, clipboardHint!!)
-        strip.isEmpty && notice != null -> toolbar.drawNotice(canvas, width, notice!!.first)
-        strip.isEmpty -> toolbar.draw(canvas, width)
-        else -> {
-            strip.draw(canvas, scrollX, stripWidth)
-            if (expandable) drawExpand(canvas)
-            // 候选条与键盘之间一道细线，分出层次；滚动时线不跟着走
-            canvas.drawRect(scrollX.toFloat(), height - divider.strokeWidth, scrollX + width.toFloat(), height.toFloat(), divider)
+    override fun onDraw(canvas: Canvas) {
+        val currentPrivateHint = privateHint
+        val currentClipboardHint = clipboardHint
+        val currentNotice = notice
+        when {
+            resizing -> resizeHandle.draw(canvas, width)
+            privateHintShown && currentPrivateHint != null ->
+                toolbar.drawPrivateNotice(canvas, width, context.getString(currentPrivateHint))
+            clipboardHintShown && currentClipboardHint != null ->
+                toolbar.drawPrivateNotice(canvas, width, currentClipboardHint)
+            strip.isEmpty && currentNotice != null ->
+                toolbar.drawNotice(canvas, width, currentNotice.first)
+            strip.isEmpty -> toolbar.draw(canvas, width)
+            else -> {
+                strip.draw(canvas, scrollX, stripWidth)
+                if (expandable) drawExpand(canvas)
+                // 候选条与键盘之间一道细线，分出层次；滚动时线不跟着走
+                canvas.drawRect(scrollX.toFloat(), height - divider.strokeWidth, scrollX + width.toFloat(), height.toFloat(), divider)
+            }
         }
     }
 

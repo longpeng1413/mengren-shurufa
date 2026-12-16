@@ -178,6 +178,7 @@ fn run() -> Result<(), CliError> {
         }
     }
     engine.learner_mut().flush();
+    qingjian_learning::flush_blocking();
     Ok(())
 }
 

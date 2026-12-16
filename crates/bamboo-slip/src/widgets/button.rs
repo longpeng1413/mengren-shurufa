@@ -52,25 +52,33 @@ impl<'a> Button<'a> {
         let state = ui.state(key);
         let colors = &theme.colors;
         let active = !self.disabled;
-        let (fill, text, border) = if self.primary {
-            let fill = if active && state.pressed {
-                over(colors.accent, Color::gray(0, 40))
-            } else if active && state.hovered {
-                over(colors.accent, Color::gray(255, 30))
-            } else {
-                colors.accent
-            };
-            (fill, colors.on_accent, None)
+        let (fills, text, border) = if self.primary {
+            (
+                [
+                    colors.accent,
+                    over(colors.accent, Color::gray(255, 30)),
+                    over(colors.accent, Color::gray(0, 40)),
+                ],
+                colors.on_accent,
+                None,
+            )
         } else {
-            let fill = if active && state.pressed {
-                over(colors.button, colors.pressed)
-            } else if active && state.hovered {
-                over(colors.button, colors.hover)
-            } else {
-                colors.button
-            };
-            (fill, colors.text, Some((theme.px(1.0), colors.line)))
+            (
+                [
+                    colors.button,
+                    over(colors.button, colors.hover),
+                    over(colors.button, colors.pressed),
+                ],
+                colors.text,
+                Some((theme.px(1.0), colors.line)),
+            )
         };
+        let variant = if active && state.pressed {
+            2
+        } else {
+            usize::from(active && state.hovered)
+        };
+        let fill = fills[variant];
         let radius = theme.px(theme.radius);
         let text = label(ui, theme, self.label, theme.font.size, 500, text)?;
         let mut children = vec![text];
@@ -97,7 +105,8 @@ impl<'a> Button<'a> {
             Interact::new()
                 .on_click(on_click)
                 .focusable()
-                .disabled(self.disabled),
+                .disabled(self.disabled)
+                .paint_hover(if active { fills } else { [fills[0]; 3] }),
         );
         Ok(node)
     }

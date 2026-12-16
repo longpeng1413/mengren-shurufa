@@ -20,6 +20,8 @@ pub struct Canvas {
 
     /// 裁剪区栈，最后一个是当前的（已与外层取交集）。
     clips: Vec<Clip>,
+
+    mask_palette: Option<(Color, [PremultipliedColorU8; 256])>,
 }
 
 impl Canvas {
@@ -28,14 +30,20 @@ impl Canvas {
             .map(|pixmap| Self {
                 pixmap,
                 clips: Vec::new(),
+                mask_palette: None,
             })
             .ok_or(RenderError::InvalidSize { width, height })
+    }
+
+    pub(crate) fn pixmap(&self) -> &Pixmap {
+        &self.pixmap
     }
 
     pub fn from_pixmap(pixmap: Pixmap) -> Self {
         Self {
             pixmap,
             clips: Vec::new(),
+            mask_palette: None,
         }
     }
 
@@ -342,6 +350,26 @@ impl Canvas {
         data: &[u8],
         color: Color,
     ) {
+        self.blend_coverage((x, y, width, height), data, color, None);
+    }
+
+    pub(crate) fn blend_glyph(
+        &mut self,
+        rect: (i32, i32, u32, u32),
+        data: &[u8],
+        color: Color,
+        gamma: &[u8; 256],
+    ) {
+        self.blend_coverage(rect, data, color, Some(gamma));
+    }
+
+    fn blend_coverage(
+        &mut self,
+        (x, y, width, height): (i32, i32, u32, u32),
+        data: &[u8],
+        color: Color,
+        gamma: Option<&[u8; 256]>,
+    ) {
         // 按行裁到画布（与裁剪区）内，逐像素的算法与 blend_pixel 相同（结果逐位一致），只是省掉每个像素的越界检查
         let (left, top, right, bottom) = self.bounds();
         let canvas_width = self.pixmap.width() as usize;
@@ -351,8 +379,17 @@ impl Canvas {
             return;
         }
         // 覆盖率 → 预乘颜色查表（同 Skia 的 A8 遮罩），每像素只剩一次查表加一次混合
-        let table: Vec<PremultipliedColorU8> =
-            (0..=255u8).map(|c| color.premultiplied(c)).collect();
+        if self
+            .mask_palette
+            .as_ref()
+            .is_none_or(|(previous, _)| *previous != color)
+        {
+            self.mask_palette =
+                Some((color, std::array::from_fn(|c| color.premultiplied(c as u8))));
+        }
+        let Some((_, table)) = &self.mask_palette else {
+            return;
+        };
         let shaped = self.clips.last().filter(|clip| clip.shaped);
         let pixels = self.pixmap.pixels_mut();
         for row in 0..height as i32 {
@@ -367,7 +404,8 @@ impl Canvas {
             };
             let base = py as usize * canvas_width;
             for col in col_start..col_end {
-                let mut coverage = line[col as usize];
+                let raw = line[col as usize];
+                let mut coverage = gamma.map_or(raw, |table| table[raw as usize]);
                 if let Some(clip) = shaped {
                     coverage = mul_u8(coverage, clip.coverage(x + col, py));
                 }
@@ -597,3 +635,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod allocation_tests;

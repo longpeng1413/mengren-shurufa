@@ -24,9 +24,7 @@ impl ClipboardApp {
                 if capture.kind != qingjian_clipboard::ClipKind::Files {
                     self.link.changed();
                 }
-                if self.visible && self.editing.is_none() {
-                    self.reload();
-                }
+                self.reload();
             }
             Signal::Sync(event) => self.handle_sync(event),
             #[cfg(windows)]
@@ -38,12 +36,35 @@ impl ClipboardApp {
             }
             #[cfg(windows)]
             Signal::VoiceCast(text) => {
-                if let Some(sender) = self.link.service().map(|s| s.voice_text_sender()) {
-                    std::thread::spawn(move || {
-                        let delivered = sender.send(text);
-                        tracing::info!(delivered, "voice cast sent to peers");
-                    });
-                }
+                let chars = text.chars().count();
+                let Some(service) = self.link.service() else {
+                    tracing::warn!(
+                        chars,
+                        "remote voice cast skipped: clipboard sync service is not running"
+                    );
+                    crate::system::windows::listener::notice("voice.cast_failed");
+                    return;
+                };
+                let sender = service.voice_text_sender();
+                let outbox = self.link.outbox();
+                std::thread::spawn(move || {
+                    let delivered = sender.send(text);
+                    if delivered == 0 {
+                        tracing::warn!(
+                            chars,
+                            delivered,
+                            "remote voice cast undelivered to any paired peer"
+                        );
+                        crate::system::windows::listener::notice("voice.cast_failed");
+                        if let Some((outbox, waker)) = outbox
+                            && outbox.send(Signal::Reconnect).is_ok()
+                        {
+                            waker.wake();
+                        }
+                    } else {
+                        tracing::info!(chars, delivered, "voice cast sent to peers");
+                    }
+                });
             }
             Signal::Settings(settings) => {
                 let sync_changed = settings.relay_enabled != self.settings.relay_enabled
@@ -75,7 +96,11 @@ impl ClipboardApp {
                 if let Err(error) = self.store.set_limit(settings.history_limit, now_millis()) {
                     tracing::warn!(%error, "clipboard limit change failed");
                 }
+                self.reload();
                 bamboo_slip_i18n::set_locale(settings.locale());
+                if let Some(service) = self.link.service() {
+                    service.notify_phrases_changed();
+                }
                 if !self.fixed_edge && settings.edge != self.edge {
                     if self.visible {
                         self.dismiss();
@@ -99,7 +124,7 @@ impl ClipboardApp {
                 self.search = TextEdit::new("");
                 self.filter = ClipFilter::All;
                 self.list_generation += 1;
-                self.items.clear();
+                self.items = self.warm_items.clone();
                 self.selected = 0;
                 self.menu = None;
                 self.reload();
@@ -209,9 +234,7 @@ impl ClipboardApp {
                 if let Some(newest) = newest {
                     self.put_on_clipboard(&newest);
                 }
-                if self.visible && self.editing.is_none() {
-                    self.reload();
-                }
+                self.reload();
             }
             SyncEvent::ReceiveFailed { .. } | SyncEvent::SendFailed { .. } => {
                 if self.neon_on {

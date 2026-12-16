@@ -51,7 +51,7 @@ pub(super) fn input_attribute() -> TF_DISPLAYATTRIBUTE {
 /// 给组句范围打上下划线属性。失败只记日志。
 pub(crate) fn mark(context: &ITfContext, ec: u32, range: &ITfRange) {
     if let Err(error) = mark_inner(context, ec, range) {
-        log(&format!("组句下划线属性写入失败: {error}"));
+        log(format_args!("组句下划线属性写入失败: {error}"));
     }
 }
 
@@ -62,24 +62,31 @@ fn mark_inner(context: &ITfContext, ec: u32, range: &ITfRange) -> Result<()> {
 }
 
 fn guid_atom() -> Result<u32> {
-    let cached = ATOM.with(Cell::get);
+    let cached = ATOM
+        .try_with(Cell::get)
+        .map_err(|_| windows::Win32::Foundation::E_FAIL)?;
     if cached != 0 {
         return Ok(cached);
     }
     let manager: ITfCategoryMgr =
         unsafe { CoCreateInstance(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)? };
     let atom = unsafe { manager.RegisterGUID(&GUID_DISPLAY_ATTRIBUTE_INPUT)? };
-    ATOM.with(|a| a.set(atom));
+    ATOM.try_with(|a| a.set(atom))
+        .map_err(|_| windows::Win32::Foundation::E_FAIL)?;
     Ok(atom)
 }
 
 pub(crate) fn enumerator() -> IEnumTfDisplayAttributeInfo {
     AttributeEnum {
+        _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
         done: Cell::new(false),
     }
     .into()
 }
 
 pub(crate) fn info() -> ITfDisplayAttributeInfo {
-    AttributeInfo.into()
+    AttributeInfo {
+        _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+    }
+    .into()
 }

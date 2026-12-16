@@ -40,16 +40,10 @@ object ClipboardSync {
     fun privateDelivery(peer: String): Boolean? = privateDeliveries[peer]
     private var discovery: NsdDiscovery? = null
 
-    /** 刚由同步放上系统剪贴板的文字：3 秒内监听到它不再记一遍，不然时刻变新又传回去，两边来回传。 */
-    @Volatile
-    var lastReceived: String? = null
-        private set
+    private val receivedEcho = ReceivedEcho(32)
 
-    @Volatile
-    private var lastReceivedAt: Long = 0L
-
-    fun isRecentlyReceived(text: String): Boolean =
-        text == lastReceived && (System.currentTimeMillis() - lastReceivedAt) < 3_000L
+    /** 刚由同步放上系统剪贴板的文字；监听端首次看到同一指纹时消费掉，不写入历史也不回传。 */
+    fun consumeReceivedEcho(text: String): Boolean = receivedEcho.consume(text)
 
     val isRunning get() = running
 
@@ -85,8 +79,10 @@ object ClipboardSync {
     fun apply(context: Context) {
         val app = context.applicationContext
         if (enabled(app)) {
-            if (!running) start(app)
-        } else if (running) {
+            synchronized(this) {
+                if (!running) start(app)
+            }
+        } else {
             stop()
         }
     }
@@ -95,7 +91,9 @@ object ClipboardSync {
     fun restart(context: Context) {
         val app = context.applicationContext
         stop()
-        if (enabled(app)) start(app)
+        synchronized(this) {
+            if (enabled(app) && !running) start(app)
+        }
     }
 
     private fun relayConfig(context: Context): String {
@@ -108,6 +106,8 @@ object ClipboardSync {
         val limit = Settings.load(context).clipboardLimit
         val started = runCatching {
             Native.clipboardSyncStart(ClipboardStore.userDir(context), deviceName(context), Build.MODEL.orEmpty(), limit, relayConfig(context))
+        }.onFailure {
+            app.qingjian.inputmethod.core.AppLog.warn("clipboardSyncStart failed: ${it.javaClass.simpleName}")
         }.getOrDefault(false)
         if (!started) return
         running = true
@@ -119,29 +119,64 @@ object ClipboardSync {
                 start(deviceName(context), Build.MODEL.orEmpty(), info.getInt("port"))
             }
         }
-        poller = thread(name = "qingjian-clipboard-sync", isDaemon = true) { poll(context) }
+        val worker = thread(start = false, name = "qingjian-clipboard-sync", isDaemon = true) { poll(context) }
+        poller = worker
+        worker.start()
     }
 
     private fun stop() {
-        app.qingjian.inputmethod.clipboard.files.LanNetwork.stop()
-        PrivateReceive.stop()
-        privateDeliveries.clear()
-        running = false
-        poller = null
-        runCatching { Native.clipboardSyncStop() }
-        discovery?.stop()
-        discovery = null
+        val previous = synchronized(this) {
+            if (!running && poller == null && discovery == null) return@synchronized null
+            app.qingjian.inputmethod.clipboard.files.LanNetwork.stop()
+            PrivateReceive.stop()
+            privateDeliveries.clear()
+            receivedEcho.clear()
+            running = false
+            val worker = poller
+            poller = null
+            runCatching { Native.clipboardSyncStop() }
+                .onFailure { app.qingjian.inputmethod.core.AppLog.warn("clipboardSyncStop failed: ${it.javaClass.simpleName}") }
+            worker?.interrupt()
+            discovery?.stop()
+            discovery = null
+            worker
+        }
+        if (previous != null && previous !== Thread.currentThread()) {
+            runCatching { previous.join(300) }
+        }
     }
 
     /** 本机内容变了。 */
     fun changed() {
-        if (running) runCatching { Native.clipboardSyncChanged() }
+        if (running) {
+            runCatching { Native.clipboardSyncChanged() }
+                .onFailure { app.qingjian.inputmethod.core.AppLog.warn("clipboardSyncChanged failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    /** 本机自定义短语变了。 */
+    fun phrasesChanged() {
+        if (running) {
+            runCatching { Native.clipboardSyncPhrasesChanged() }
+                .onFailure { app.qingjian.inputmethod.core.AppLog.warn("clipboardSyncPhrasesChanged failed: ${it.javaClass.simpleName}") }
+        }
     }
 
     /** 切回前台或弹出键盘时主动唤醒双向同步。 */
     fun poke(context: Context) {
         apply(context)
-        if (running) runCatching { Native.clipboardSyncPoke() }
+        if (running) {
+            runCatching { Native.clipboardSyncPoke() }
+                .onFailure { app.qingjian.inputmethod.core.AppLog.warn("clipboardSyncPoke failed: ${it.javaClass.simpleName}") }
+        }
+    }
+
+    /** 切网后主动探活并重建可能半死的连接；由 LanNetwork 防抖后调用。 */
+    fun reconnect() {
+        if (running) {
+            runCatching { Native.clipboardSyncReconnect() }
+                .onFailure { app.qingjian.inputmethod.core.AppLog.warn("clipboardSyncReconnect failed: ${it.javaClass.simpleName}") }
+        }
     }
 
     /** 将语音文字直输到在线设备（后台执行，主线程返回送达设备数）。 */
@@ -163,13 +198,16 @@ object ClipboardSync {
             val json = runCatching { Native.clipboardSyncPoll(POLL_MILLIS) }.getOrNull() ?: continue
             val event = runCatching { JSONObject(json) }.getOrNull() ?: continue
             val type = event.optString("type")
-            if (type == "finished" && !event.isNull("text")) putOnClipboard(context, event.getString("text"))
+            if (type == "finished" && !event.isNull("text")) putOnClipboard(context, event.getString("text"), self)
             if (type == "finished" && !event.isNull("image")) {
                 val uri = app.qingjian.inputmethod.clipboard.ClipboardImageProvider.uriOf(event.getString("image"))
-                main.post { runCatching {
-                    context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
-                        ClipData.newUri(context.contentResolver, "猛人输入法", uri))
-                } }
+                main.post {
+                    if (!running || poller !== self) return@post
+                    runCatching {
+                        context.getSystemService(ClipboardManager::class.java)?.setPrimaryClip(
+                            ClipData.newUri(context.contentResolver, "猛人输入法", uri))
+                    }
+                }
             }
             main.post {
                 // 重启服务之后丢弃旧 poller 已投递的回调，避免迟到事件污染当前状态。
@@ -184,17 +222,21 @@ object ClipboardSync {
                     "lan_file", "file_status" -> app.qingjian.inputmethod.clipboard.files.LanFiles.event(context,type,event)
                     "private_sent" -> PrivateNotice.show(context, context.getString(app.qingjian.inputmethod.R.string.private_sent, event.optInt("count")))
                     "private_failed" -> PrivateNotice.show(context, context.getString(app.qingjian.inputmethod.R.string.private_failed))
-                    "private_received" -> if (PrivateReceive.pending()) PrivateNotice.show(context, context.getString(app.qingjian.inputmethod.R.string.private_received))
+                    "private_received" -> {
+                        val fillFailed = PrivateReceive.consumeFillFailure()
+                        if (!fillFailed && PrivateReceive.pending()) PrivateNotice.show(context, context.getString(app.qingjian.inputmethod.R.string.private_received))
+                    }
                 }
             }
         }
     }
 
     /** 输入法在后台也可以写系统剪贴板；读才受限。 */
-    private fun putOnClipboard(context: Context, text: String) {
-        lastReceived = text
-        lastReceivedAt = System.currentTimeMillis()
+    private fun putOnClipboard(context: Context, text: String, self: Thread) {
+        if (!running || poller !== self) return
+        receivedEcho.remember(text)
         main.post {
+            if (!running || poller !== self) return@post
             runCatching {
                 context.getSystemService(ClipboardManager::class.java)
                     ?.setPrimaryClip(ClipData.newPlainText(context.getString(app.qingjian.inputmethod.R.string.app_name), text))
@@ -202,3 +244,12 @@ object ClipboardSync {
         }
     }
 }
+
+/** 校验并提取远端语音直输事件中的非空文本；非语音事件、缺字段或纯空白均返回 null。 */
+internal fun normalizeVoiceTextEvent(type: String?, hasText: Boolean, text: String?): String? {
+    if (type != "voice_text" || !hasText) return null
+    return text?.takeIf { it.isNotBlank() }
+}
+
+internal fun extractVoiceText(event: JSONObject): String? =
+    normalizeVoiceTextEvent(event.optString("type"), !event.isNull("text"), event.optString("text", ""))

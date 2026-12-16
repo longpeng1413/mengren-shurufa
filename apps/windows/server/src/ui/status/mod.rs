@@ -11,7 +11,7 @@ mod placement;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use windows::Win32::Foundation::{
     COLORREF, E_INVALIDARG, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -21,9 +21,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{DragDetect, ReleaseCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HTCAPTION, HTCLIENT, IDC_HAND,
-    LoadCursorW, MA_NOACTIVATE, SendMessageW, WM_EXITSIZEMOVE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
-    WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    LoadCursorW, MA_NOACTIVATE, SendMessageW, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_LBUTTONDOWN,
+    WM_MOUSEACTIVATE, WM_MOVING, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
@@ -47,15 +47,22 @@ static CLASS: WindowClass = WindowClass::new();
 
 /// 状态条与屏幕边缘的间隙（逻辑像素）。
 const EDGE_GAP: i32 = 8;
+pub(super) const DPI_REDRAW: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
 thread_local! {
     /// 本线程活着的状态条：HWND → 摆放状态。窗口过程按 HWND 查，查不到（已析构）就忽略。
+    static WINDOWS: RefCell<HashMap<isize, Weak<StatusBar>>> = RefCell::new(HashMap::new());
     static PLACEMENTS: RefCell<HashMap<isize, Rc<Placement>>> = RefCell::new(HashMap::new());
 }
 
 /// 悬浮状态条窗口。
 pub(super) struct StatusBar {
     hwnd: HWND,
+    surface: layered::Surface,
+    pending_dpi: Cell<Option<(u32, RECT)>>,
+
+    /// DPI 在拖动 / 隐藏期间变了（没当场重画）：可见时按最新 DPI 补画一次。
+    dpi_dirty: Cell<bool>,
 
     /// 最近一次要显示的内容；还没显示过时为 `None`。
     data: RefCell<Option<StatusView>>,
@@ -91,7 +98,7 @@ const PANEL_TEXT: &str = "符";
 
 impl StatusBar {
     /// 建一个隐藏的状态条窗口。
-    pub(super) fn new(events: StatusEvents, painter: SharedPainter) -> Result<Self> {
+    pub(super) fn new(events: StatusEvents, painter: SharedPainter) -> Result<Rc<Self>> {
         CLASS.ensure(|| WNDCLASSEXW {
             lpfnWndProc: Some(wndproc),
             hInstance: super::module_handle(),
@@ -120,15 +127,53 @@ impl StatusBar {
         };
         let placement = Rc::new(Placement::new(hwnd, layered::shadow_margin(dpi), events));
         PLACEMENTS.with(|map| map.borrow_mut().insert(hwnd.0 as isize, placement.clone()));
-        Ok(Self {
+        let window = Rc::new(Self {
             hwnd,
+            surface: layered::Surface::default(),
+            pending_dpi: Cell::new(None),
+            dpi_dirty: Cell::new(false),
             data: RefCell::new(None),
             theme: RefCell::new(Rc::new(Theme::new(dpi, dark))),
             dpi: Cell::new(dpi),
             dark: Cell::new(dark),
             placement,
             painter,
-        })
+        });
+        WINDOWS.with_borrow_mut(|map| map.insert(hwnd.0 as isize, Rc::downgrade(&window)));
+        Ok(window)
+    }
+
+    fn redraw_dpi(&self) {
+        let Some((dpi, rect)) = self.pending_dpi.take() else {
+            return;
+        };
+        if dpi == 0 || self.data.borrow().is_none() {
+            return;
+        }
+        // 拖动中建议矩形会随拖动过时，隐藏时也画不出去：只记下要按最新 DPI 重画，
+        // 等松手 / 重新可见时再推进 dpi 与 offset，别拿半截状态算错位置。
+        if self.placement.moving.get()
+            || !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }
+                .as_bool()
+        {
+            self.dpi_dirty.set(true);
+            return;
+        }
+        let (x, y) = self.placement.offset.get();
+        let scale = |offset: i32| {
+            ((i64::from(offset) * i64::from(dpi)) / i64::from(self.dpi.get().max(1))) as i32
+        };
+        self.placement.pos.set(Some((
+            rect.left.saturating_add(scale(x)),
+            rect.top.saturating_add(scale(y)),
+        )));
+        self.dpi.set(dpi);
+        *self.theme.borrow_mut() = Rc::new(Theme::new(dpi, self.dark.get()));
+        // UpdateLayeredWindow 同步提交建议位置与按新 DPI 画出的尺寸。
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }.as_bool()
+        {
+            self.render();
+        }
     }
 
     /// 显示 / 更新：按记住的位置（首次用 `view.anchor`，都没有就右下角）摆放并重绘。
@@ -143,6 +188,15 @@ impl StatusBar {
 
     pub(super) fn hide(&self) {
         fullscreen::hide(self.hwnd, &self.placement.fullscreen_hidden);
+    }
+
+    /// 系统深浅色或设置里的外观变了：刷新主题，可见时按新配色重画。
+    pub(super) fn theme_changed(&self) {
+        self.sync_theme();
+        if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }.as_bool()
+        {
+            self.render();
+        }
     }
 
     /// DPI 或深浅变了就重建主题。DPI 优先取所在位置显示器的，理由同候选窗口（#146）。
@@ -291,6 +345,7 @@ impl StatusBar {
                     .collect();
                 let anchor = self.anchor(offset, size, content);
                 layered::present(
+                    &self.surface,
                     self.hwnd,
                     &bitmap.pixmap,
                     (anchor.0 - offset.0, anchor.1 - offset.1),
@@ -299,10 +354,24 @@ impl StatusBar {
             None => self.render_gdi(),
         };
         if updated.is_ok() {
+            self.dpi_dirty.set(false);
             fullscreen::show(self.hwnd, &self.placement.fullscreen_hidden);
         } else {
             self.hide();
         }
+    }
+
+    /// 拖完或全屏收起后恢复显示：拖动 / 隐藏期间攒下的 DPI 变更按最新位置补画一次。
+    fn refresh_if_dpi_dirty(&self) {
+        if !self.dpi_dirty.get()
+            || !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.hwnd) }
+                .as_bool()
+        {
+            return;
+        }
+        self.dpi_dirty.set(false);
+        self.sync_theme();
+        self.render();
     }
 
     /// 内容左上角：记住的位置，没有就右下角，再夹进工作区；顺带记下，连同这次的留白与内容大小（拖动时用）。
@@ -357,6 +426,7 @@ impl StatusBar {
         let separator = theme.pos_color;
         let inset = theme.padding / 2;
         layered::composite(
+            &self.surface,
             self.hwnd,
             &Layered {
                 content,
@@ -407,6 +477,7 @@ fn paint_cells(
 
 impl Drop for StatusBar {
     fn drop(&mut self) {
+        WINDOWS.with_borrow_mut(|map| map.remove(&(self.hwnd.0 as isize)));
         PLACEMENTS.with(|map| map.borrow_mut().remove(&(self.hwnd.0 as isize)));
         let _ = unsafe { DestroyWindow(self.hwnd) };
     }
@@ -446,47 +517,118 @@ fn placement_of(hwnd: HWND) -> Option<Rc<Placement>> {
 
 /// 按下：拖动交给系统移动循环，没拖就是点击；点击不激活；拖动结束报位置。
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_NCHITTEST => LRESULT(HTCLIENT as isize),
-        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN => {
-            let mut point = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut point) };
-            if unsafe { DragDetect(hwnd, point) }.as_bool() {
-                let _ = unsafe { ReleaseCapture() };
-                unsafe {
-                    SendMessageW(
-                        hwnd,
-                        WM_NCLBUTTONDOWN,
-                        Some(WPARAM(HTCAPTION as usize)),
-                        Some(LPARAM(0)),
-                    )
-                };
-            } else if let Some(placement) = placement_of(hwnd) {
-                // lparam 低 16 位是客户区 x（有符号）。
-                placement.on_click((lparam.0 & 0xFFFF) as i16 as i32);
+    qingjian_platform::ffi::guard(LRESULT(0), || {
+        match msg {
+            WM_NCHITTEST => LRESULT(HTCLIENT as isize),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_LBUTTONDOWN => {
+                let mut point = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut point) };
+                if unsafe { DragDetect(hwnd, point) }.as_bool() {
+                    let _ = unsafe { ReleaseCapture() };
+                    unsafe {
+                        SendMessageW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            Some(WPARAM(HTCAPTION as usize)),
+                            Some(LPARAM(0)),
+                        )
+                    };
+                } else if let Some(placement) = placement_of(hwnd) {
+                    // lparam 低 16 位是客户区 x（有符号）。
+                    placement.on_click((lparam.0 & 0xFFFF) as i16 as i32);
+                }
+                LRESULT(0)
             }
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == fullscreen::TIMER_ID => {
-            if let Some(placement) = placement_of(hwnd) {
-                fullscreen::on_timer(hwnd, &placement.fullscreen_hidden);
+            WM_TIMER if wparam.0 == fullscreen::TIMER_ID => {
+                if let Some(placement) = placement_of(hwnd) {
+                    let restored = fullscreen::on_timer(hwnd, &placement.fullscreen_hidden);
+                    if restored
+                        && let Some(window) = WINDOWS
+                            .with_borrow(|map| map.get(&(hwnd.0 as isize)).and_then(Weak::upgrade))
+                    {
+                        window.refresh_if_dpi_dirty();
+                    }
+                }
+                LRESULT(0)
             }
-            LRESULT(0)
-        }
-        WM_MOVING => {
-            if let Some(placement) = placement_of(hwnd) {
-                // lparam 指向系统移动循环这一步算出的窗口矩形，改它就改了落点。
-                placement.on_moving(unsafe { &mut *(lparam.0 as *mut RECT) });
+            WM_ENTERSIZEMOVE => {
+                if let Some(placement) = placement_of(hwnd) {
+                    placement.moving.set(true);
+                }
+                LRESULT(0)
             }
-            LRESULT(1)
-        }
-        WM_EXITSIZEMOVE => {
-            if let Some(placement) = placement_of(hwnd) {
-                placement.on_moved();
+            WM_MOVING => {
+                let bounds = lparam.0 as *mut RECT;
+                if bounds.is_null() || !bounds.is_aligned() {
+                    return LRESULT(0);
+                }
+                if let Some(placement) = placement_of(hwnd) {
+                    // lparam 指向系统移动循环这一步算出的窗口矩形，改它就改了落点。
+                    placement.on_moving(unsafe { &mut *bounds });
+                }
+                LRESULT(1)
             }
-            LRESULT(0)
+            windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => {
+                let bounds = lparam.0 as *const RECT;
+                if !bounds.is_null()
+                    && bounds.is_aligned()
+                    && let Some(window) = WINDOWS
+                        .with_borrow(|map| map.get(&(hwnd.0 as isize)).and_then(Weak::upgrade))
+                {
+                    let dpi = (wparam.0 & 0xffff) as u32;
+                    let visible =
+                        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd) }
+                            .as_bool();
+                    if window.placement.moving.get() || !visible || window.data.borrow().is_none() {
+                        // 拖动中建议矩形会随拖动过时，隐藏时也画不出去：只记一笔，
+                        // 松手 / 重新可见时按最新 DPI 重画，别用旧矩形挪窗口。
+                        window.pending_dpi.set(None);
+                        window.dpi_dirty.set(true);
+                    } else {
+                        let pending = window.pending_dpi.replace(Some((dpi, unsafe { *bounds })));
+                        if pending.is_none()
+                            && unsafe {
+                                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                    Some(hwnd),
+                                    DPI_REDRAW,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                )
+                            }
+                            .is_err()
+                        {
+                            window.pending_dpi.set(None);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            DPI_REDRAW => {
+                if let Some(window) =
+                    WINDOWS.with_borrow(|map| map.get(&(hwnd.0 as isize)).and_then(Weak::upgrade))
+                {
+                    window.redraw_dpi();
+                }
+                LRESULT(0)
+            }
+            WM_EXITSIZEMOVE => {
+                if let Some(placement) = placement_of(hwnd) {
+                    placement.moving.set(false);
+                    placement.on_moved();
+                }
+                if let Some(window) =
+                    WINDOWS.with_borrow(|map| map.get(&(hwnd.0 as isize)).and_then(Weak::upgrade))
+                {
+                    // 拖动期间排队的 DPI 重画作废：旧建议矩形不再用来挪窗口，按松手后的新位置重画。
+                    if window.pending_dpi.take().is_some() {
+                        window.dpi_dirty.set(true);
+                    }
+                    window.refresh_if_dpi_dirty();
+                }
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    })
 }

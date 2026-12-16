@@ -2,6 +2,11 @@
 //! 不联网、不收费；引擎库运行时加载（`library` 模块），模型首次使用时下载到本机（[`SpeechModel`]）。
 //! 与云端识别（`qingjian-voice`）分开成 crate：这里要调 C 接口，那边禁止 unsafe。设计见 `docs/design/voice-and-swipe.md`。
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
+
 mod config;
 mod error;
 mod library;
@@ -40,8 +45,8 @@ pub fn test_recognizer(config: &OfflineConfig) -> Result<Duration, OfflineError>
         recognizer::SAMPLE_RATE,
         &[0.0; recognizer::SAMPLE_RATE as usize / 2],
     )?;
-    drop(recognizer);
     shared::touch();
+    drop(recognizer);
     Ok(started.elapsed())
 }
 
@@ -51,14 +56,15 @@ pub fn transcribe(
     sample_rate: u32,
     samples: &[i16],
 ) -> Result<String, OfflineError> {
+    recognizer::validate_sample_rate(sample_rate)?;
     let recognizer = shared::acquire(config)?;
     let floats: Vec<f32> = samples
         .iter()
         .map(|&sample| f32::from(sample) / 32_768.0)
         .collect();
     let text = recognizer.decode(sample_rate, &floats);
-    drop(recognizer);
     shared::touch();
+    drop(recognizer);
     text
 }
 
@@ -135,4 +141,21 @@ mod local_verify {
         }
         panic!("timeout waiting for Qwen3-ASR Final event");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_bad_rates_before_loading_the_library() {
+    for rate in [0, 7999, 192_001, u32::MAX] {
+        assert!(recognizer::validate_sample_rate(rate).is_err());
+    }
+    assert!(recognizer::validate_sample_rate(8000).is_ok());
+    assert!(recognizer::validate_sample_rate(192_000).is_ok());
+
+    let model = SpeechModel::new(std::path::Path::new("missing-sample-rate-test-model"));
+    let config = OfflineConfig::new(model, None);
+    assert!(matches!(
+        transcribe(&config, 0, &[]),
+        Err(OfflineError::Decode(_))
+    ));
 }

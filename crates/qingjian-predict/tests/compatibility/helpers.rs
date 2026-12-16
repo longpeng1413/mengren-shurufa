@@ -137,6 +137,9 @@ pub fn with_server<R>(
             write!(reader.get_mut(),
                 "HTTP/1.1 {status} Test\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()).unwrap();
+            let _ = reader.get_mut().flush();
+            let _ = reader.get_mut().shutdown(std::net::Shutdown::Write);
+            let _ = reader.get_mut().read(&mut [0u8; 1]);
         }
         calls
     });

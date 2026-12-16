@@ -1,5 +1,7 @@
 //! 猛人输入法的独立在线中转。只读环境变量，不输出令牌或用户数据。
 
+#![forbid(unsafe_code)]
+
 use qingjian_clipboard_sync::relay::server::RelayServer;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

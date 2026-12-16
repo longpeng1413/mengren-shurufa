@@ -32,9 +32,17 @@ pub use uuid_forms::{UUID_KEYWORD, uuid_forms};
 
 /// 表达式键之后整段是 `uuid` / `ts` 时生成的写法；别的词为 `None`。每次调用都重新生成，组句里的缓存在 Engine。
 pub fn generated_forms(keyword: &str, now: &Zoned) -> Option<Vec<String>> {
+    generated_forms_lazy(keyword, || now.clone())
+}
+
+/// 同 [`generated_forms`]，仅在真正需要当前时间（`ts`）时才调用 `now`（`uuid` 0 次系统时间调用）。
+pub(crate) fn generated_forms_lazy(
+    keyword: &str,
+    mut now: impl FnMut() -> Zoned,
+) -> Option<Vec<String>> {
     match keyword {
         UUID_KEYWORD => Some(uuid_forms()),
-        TIMESTAMP_KEYWORD => Some(timestamp_forms(now)),
+        TIMESTAMP_KEYWORD => Some(timestamp_forms(&now())),
         _ => None,
     }
 }
@@ -94,10 +102,19 @@ pub fn expression_char(c: char) -> Option<char> {
 
 /// 按输入算快捷候选；不是快捷输入时为空。`expression` 是表达式键；`now` 由调用方给，测试可固定时间。
 pub fn candidates(input: &str, expression: char, now: &Zoned) -> Vec<Candidate> {
+    candidates_lazy(input, expression, || now.clone())
+}
+
+/// 同 [`candidates`]，仅当 `input` 命中 `rq` / `sj` / `xq` 时才调用 `now`（普通拼音与算式 `v1+2` 均为 0 次时间查询）。
+pub(crate) fn candidates_lazy(
+    input: &str,
+    expression: char,
+    mut now: impl FnMut() -> Zoned,
+) -> Vec<Candidate> {
     let texts: Vec<String> = match input {
-        "rq" => date_forms(now),
-        "sj" => time_forms(now),
-        "xq" => weekday_forms(now),
+        "rq" => date_forms(&now()),
+        "sj" => time_forms(&now()),
+        "xq" => weekday_forms(&now()),
         _ => match input.strip_prefix(expression) {
             Some(body) => expression_forms(body),
             None => Vec::new(),
@@ -119,6 +136,11 @@ pub(crate) fn as_candidates(texts: Vec<String>) -> Vec<Candidate> {
             aux_code: None,
         })
         .collect()
+}
+
+/// 是否为触发日期/时间/星期快捷候选的中文词。
+pub(crate) fn is_time_keyword(word: &str) -> bool {
+    matches!(word, "日期" | "时间" | "星期")
 }
 
 /// 打全拼出的词是「日期 / 时间 / 星期」时对应的快捷写法，同 `rq` / `sj` / `xq`；别的词为空。
@@ -311,5 +333,48 @@ mod tests {
         assert_eq!(expression_char('÷'), Some('/'));
         assert_eq!(expression_char('3'), Some('3'));
         assert_eq!(expression_char('='), None);
+    }
+
+    #[test]
+    fn lazy_shortcuts_invoke_clock_zero_times_for_non_time_inputs() {
+        let fixed = || {
+            date(2026, 4, 15)
+                .at(14, 30, 5, 0)
+                .to_zoned(TimeZone::UTC)
+                .unwrap()
+        };
+        let mut calls = 0usize;
+        assert!(
+            candidates_lazy("jintian", 'v', || {
+                calls += 1;
+                fixed()
+            })
+            .is_empty()
+        );
+        assert_eq!(
+            candidates_lazy("v1+2", 'v', || {
+                calls += 1;
+                fixed()
+            })
+            .len(),
+            2
+        );
+        assert!(
+            generated_forms_lazy(UUID_KEYWORD, || {
+                calls += 1;
+                fixed()
+            })
+            .is_some()
+        );
+        assert_eq!(calls, 0);
+
+        assert!(
+            !candidates_lazy("rq", 'v', || {
+                calls += 1;
+                fixed()
+            })
+            .is_empty()
+        );
+        assert_eq!(calls, 1);
     }
 }

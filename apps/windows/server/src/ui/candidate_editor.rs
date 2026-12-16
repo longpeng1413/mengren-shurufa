@@ -159,10 +159,18 @@ unsafe extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match message {
+    let failure = LRESULT(if message == WM_CREATE { -1 } else { 0 });
+    qingjian_platform::ffi::guard(failure, || match message {
         WM_CREATE => {
-            let create = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-            let offset = unsafe { *(create.lpCreateParams as *const usize) };
+            let create = lparam.0 as *const CREATESTRUCTW;
+            if create.is_null() || !create.is_aligned() {
+                return LRESULT(-1);
+            }
+            let offset = unsafe { (*create).lpCreateParams.cast::<usize>() };
+            if offset.is_null() || !offset.is_aligned() {
+                return LRESULT(-1);
+            }
+            let offset = unsafe { offset.read() };
             EDITOR.with(|state| {
                 *state.borrow_mut() = Some(Editor {
                     hwnd,
@@ -189,9 +197,29 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-    }
+    })
 }
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn create_rejects_bad_parameters_and_aborts_on_reentrant_panic() {
+    let create = |payload| unsafe { wndproc(HWND::default(), WM_CREATE, WPARAM(0), payload) }.0;
+    assert_eq!(create(LPARAM(0)), -1);
+    let mut input = CREATESTRUCTW::default();
+    let param = LPARAM((&raw const input) as isize);
+    assert_eq!(create(LPARAM(param.0 + 1)), -1);
+    assert_eq!(create(param), -1);
+
+    let mut offset = 42usize;
+    input.lpCreateParams = (&raw mut offset).cast::<u8>().wrapping_add(1).cast();
+    assert_eq!(create(LPARAM((&raw const input) as isize)), -1);
+    input.lpCreateParams = (&raw mut offset).cast();
+    EDITOR.with_borrow_mut(|slot| {
+        assert_eq!(create(LPARAM((&raw const input) as isize)), -1);
+        assert!(slot.is_none());
+    });
 }

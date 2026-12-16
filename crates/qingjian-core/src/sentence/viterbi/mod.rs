@@ -169,7 +169,7 @@ where
             let span = &positions[start..end];
             let span_tones = input.tones.get(start..end).unwrap_or(&[]);
             let limit = span_limit(span, &limits);
-            let hits = cache.get_or_insert_with(SpanCache::toned_key(span, span_tones), || {
+            let hits = cache.get_or_insert_span(span, span_tones, || {
                 span_candidates(input, span, start, span_tones, limit + EMITTED_SPAN_POOL)
             });
             if hits.is_empty() {

@@ -55,7 +55,7 @@ object ClipboardStore {
     private fun phrases(context: Context, request: JSONObject): PhrasePage {
         val json = runCatching { Native.phrases(userDir(context), request.toString()) }.getOrNull()
             ?: return PhrasePage(listOf(PhraseRules.defaultGroup), emptyList())
-        if (request.optString("op") != "list") app.qingjian.inputmethod.clipboard.sync.ClipboardSync.changed()
+        if (request.optString("op") != "list") app.qingjian.inputmethod.clipboard.sync.ClipboardSync.phrasesChanged()
         val page = JSONObject(json)
         val groups = page.getJSONArray("groups")
         val phrases = page.getJSONArray("phrases")

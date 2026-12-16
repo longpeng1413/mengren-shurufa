@@ -38,10 +38,17 @@ class Engine(context: Context, private val onReady: () -> Unit) {
 
     /** 候选条的像素中转与位图，只增不减地复用：每次敲键都画一帧，不能每次新开几 MB。 */
     private var stripBuffer: ByteBuffer? = null
-    private var stripBitmap: Bitmap? = null
+    private val stripBitmaps = arrayOfNulls<Bitmap>(2)
+    private var stripSlot = 0
 
     /** 候选条的主题与字号档；引擎（重新）装好时照这份交过去。 */
     private var appearance: Pair<String, Float>? = null
+
+    /** 缓存的候选条左右内边距（点），避免单键热路径重复查询 SharedPreferences。 */
+    private var candidatePadding: Float = readCandidatePadding()
+
+    private fun readCandidatePadding(): Float =
+        Settings.preferences(app).getInt("candidate_padding", 8).coerceIn(2, 24).toFloat()
 
     val ready: Boolean get() = handle != 0L
 
@@ -208,30 +215,39 @@ class Engine(context: Context, private val onReady: () -> Unit) {
     fun mayEndCalculation(c: Char): Boolean = Native.mayEndCalculation(c)
 
     /**
-     * 画最新一帧的候选条。返回的位图下次调用时会被改写（复用），只在这一帧里用；没装好或画不出来为 null。
+     * 画最新一帧候选条的当前视口窗口。复用 Direct ByteBuffer 与同容量/同尺寸 Bitmap 减少 GC 抖动；没装好或画不出来为 null。
      */
-    fun renderStrip(highlighted: Int, dark: Boolean, visibleWidth: Int): StripImage? {
+    fun renderStrip(highlighted: Int, dark: Boolean, visibleWidth: Int, scrollX: Int = 0): StripImage? {
         if (!ready) return null
-        val meta = Native.renderStrip(handle, highlighted, density, dark, visibleWidth, Settings.preferences(app).getInt("candidate_padding", 8).coerceIn(2,24).toFloat())?.let(::JSONObject) ?: return null
+        val meta = Native.renderStrip(handle, highlighted, density, dark, visibleWidth, scrollX, candidatePadding)
+            ?.let(::JSONObject) ?: return null
         val width = meta.getInt("width")
         val height = meta.getInt("height")
         if (width <= 0 || height <= 0) return null
         val bytes = width * height * 4
         val buffer = stripBuffer?.takeIf { it.capacity() >= bytes }
-            ?: ByteBuffer.allocateDirect(bytes).also { stripBuffer = it }
+            ?: ByteBuffer.allocateDirect(maxOf(bytes, DEFAULT_STRIP_BUFFER_BYTES)).also { stripBuffer = it }
+        buffer.position(0).limit(bytes)
         if (!Native.copyStrip(handle, buffer)) return null
         buffer.position(0).limit(bytes)
-        val bitmap = stripBitmap?.takeIf { it.allocationByteCount >= bytes }
-            ?.apply { if (this.width != width || this.height != height) reconfigure(width, height, Bitmap.Config.ARGB_8888) }
-            ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { stripBitmap = it }
+        val existing = stripBitmaps[stripSlot]
+        val bitmap = if (existing != null && existing.width == width && existing.height == height) {
+            existing
+        } else {
+            Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { stripBitmaps[stripSlot] = it }
+        }
         bitmap.copyPixelsFromBuffer(buffer)
+        stripSlot = stripSlot xor 1
         buffer.clear()
-        return StripImage.parse(meta, bitmap)
+        // Canvas 的 RenderThread 可以晚于两个绘制请求消费旧帧，展示对象保持不可变。
+        val published = bitmap.copy(Bitmap.Config.ARGB_8888, false) ?: return null
+        return StripImage.parse(meta, published)
     }
 
     /** 候选条换主题与字号档（[textScale] 是候选字与译文一起的倍数）；没装好时记着，装好再交。 */
     fun setAppearance(theme: String, textScale: Float) {
         appearance = theme to textScale
+        candidatePadding = readCandidatePadding()
         if (ready) Native.setAppearance(handle, theme, textScale)
     }
 
@@ -259,6 +275,15 @@ class Engine(context: Context, private val onReady: () -> Unit) {
 
     /** Rust 侧有能用的识别方（云端、离线模型）：「语音识别」里配好了。 */
     val voiceAvailable: Boolean get() = ready && Native.voiceAvailable(handle)
+
+    /** 在后台线程触发离线模型轻量预热（已加载或非离线时零开销跳过）。 */
+    fun warmupVoice() {
+        if (!ready) return
+        voiceWarmupExecutor.execute {
+            runCatching { Native.voiceWarmup() }
+                .onFailure { AppLog.warn("voice warmup failed: ${it.javaClass.simpleName}") }
+        }
+    }
 
     fun voiceStart(sampleRate: Int) {
         if (ready) Native.voiceStart(handle, sampleRate)
@@ -294,8 +319,15 @@ class Engine(context: Context, private val onReady: () -> Unit) {
     }
 
     companion object {
+        /** 预留约 2048 x 200 ARGB_8888 的共享直接缓冲容量，避免视口宽度微调时反复分配。 */
+        private const val DEFAULT_STRIP_BUFFER_BYTES = 2048 * 200 * 4
+
         /** 进程里开着的引擎（输入法服务那一个；App 与输入法同进程）。只在主线程用。 */
         private val live = mutableSetOf<Engine>()
+
+        private val voiceWarmupExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "mengren-voice-warmup").apply { isDaemon = true }
+        }
 
         fun userDir(context: Context) = File(context.filesDir, "user").apply { mkdirs() }
 

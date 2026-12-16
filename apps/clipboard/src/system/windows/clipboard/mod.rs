@@ -10,7 +10,7 @@ use qingjian_clipboard::{
     Capture, ClipFormat, ClipKind, FORMAT_FILES, FORMAT_HTML, FORMAT_PNG, FORMAT_RTF,
     MAX_FILE_LIST_BYTES, MAX_FORMAT_BYTES, MAX_TEXT_CHARS,
 };
-use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -123,10 +123,14 @@ impl Opened {
 
     fn write(&self, format: u32, bytes: &[u8]) {
         unsafe {
-            let Ok(global) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+            let Ok(global) = GlobalAlloc(
+                GMEM_MOVEABLE | windows::Win32::System::Memory::GMEM_ZEROINIT,
+                bytes.len().max(1),
+            ) else {
                 tracing::warn!("clipboard allocation failed");
                 return;
             };
+            let allocation = ClipboardMemory(global);
             let pointer = GlobalLock(global);
             if pointer.is_null() {
                 return;
@@ -134,9 +138,20 @@ impl Opened {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
             let _ = GlobalUnlock(global);
             // 成功后这块内存归系统
-            if let Err(error) = SetClipboardData(format, Some(HANDLE(global.0))) {
-                tracing::warn!(%error, format, "clipboard write failed");
+            match SetClipboardData(format, Some(HANDLE(global.0))) {
+                Ok(_) => std::mem::forget(allocation),
+                Err(error) => tracing::warn!(%error, format, "clipboard write failed"),
             }
+        }
+    }
+}
+
+struct ClipboardMemory(HGLOBAL);
+
+impl Drop for ClipboardMemory {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { GlobalFree(Some(self.0)) } {
+            tracing::debug!(code = error.code().0, "Could not free clipboard memory");
         }
     }
 }

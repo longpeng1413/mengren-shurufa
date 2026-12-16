@@ -1,6 +1,5 @@
 //! 打开 `.ngram` 文件、校验各数组的边界，并按 ARPA 的回退规则查 log10 P。
 
-use std::fs::File;
 use std::path::Path;
 
 use memmap2::Mmap;
@@ -41,13 +40,12 @@ pub struct TrigramModel {
 impl TrigramModel {
     /// 映射并校验：魔数不对、数组越界或分段对不上都报 [`LmError::Corrupt`]。
     pub fn open(path: &Path) -> Result<Self, LmError> {
-        let file = File::open(path)?;
-        // SAFETY: 只读映射，文件在使用期间不被本进程改写；外部改写同 `.qj` 一样不在防范范围内。
-        let map = unsafe { Mmap::map(&file)? };
+        // SAFETY: 模型文件只整体替换，不就地写入。
+        let map = unsafe { qingjian_format::map_read_only(path)? };
         if map.len() < 24 || &map[..8] != MAGIC {
             return Err(LmError::Corrupt("not a .ngram file"));
         }
-        let header = |i: usize| read_u32(&map, 8 + 4 * i) as usize;
+        let header = |i| index_u32(&map, 8, i) as usize;
         let (n1, n2, n3) = (header(0), header(1), header(2));
         if n1 == 0 {
             return Err(LmError::Corrupt("empty n-gram vocabulary"));
@@ -56,23 +54,26 @@ impl TrigramModel {
             pos: 24,
             len: map.len(),
         };
-        let word_off = cursor.take((n1 + 1) * 4)?;
-        let words_len = read_u32(&map, word_off + 4 * n1) as usize;
-        let words = cursor.take(words_len)?;
-        let p1 = cursor.take(n1 * 2)?;
-        let b1 = cursor.take(n1 * 2)?;
-        let bi_start = cursor.take((n1 + 1) * 4)?;
-        let bi_w = cursor.take(n2 * 4)?;
-        let bi_p = cursor.take(n2 * 2)?;
-        let bi_b = cursor.take(n2 * 2)?;
-        let tri_start = cursor.take((n2 + 1) * 4)?;
-        let tri_w = cursor.take(n3 * 4)?;
-        let tri_p = cursor.take(n3 * 2)?;
-        if read_u32(&map, bi_start + 4 * n1) as usize != n2
-            || read_u32(&map, tri_start + 4 * n2) as usize != n3
-        {
-            return Err(LmError::Corrupt("n-gram sections are inconsistent"));
-        }
+        let offsets = |count: usize| {
+            count
+                .checked_add(1)
+                .ok_or(LmError::Corrupt("n-gram offset count overflows"))
+        };
+        let word_off = cursor.take(offsets(n1)?, 4)?;
+        let words_len = read_u32(&map, offset(word_off, n1, 4)?) as usize;
+        let words = cursor.take(words_len, 1)?;
+        let p1 = cursor.take(n1, 2)?;
+        let b1 = cursor.take(n1, 2)?;
+        let bi_start = cursor.take(offsets(n1)?, 4)?;
+        let bi_w = cursor.take(n2, 4)?;
+        let bi_p = cursor.take(n2, 2)?;
+        let bi_b = cursor.take(n2, 2)?;
+        let tri_start = cursor.take(offsets(n2)?, 4)?;
+        let tri_w = cursor.take(n3, 4)?;
+        let tri_p = cursor.take(n3, 2)?;
+        validate_offsets(&map, word_off, n1, words_len)?;
+        validate_offsets(&map, bi_start, n1, n2)?;
+        validate_offsets(&map, tri_start, n2, n3)?;
         let mut model = Self {
             map,
             n1,
@@ -176,10 +177,12 @@ impl TrigramModel {
     }
 
     /// 分段表 `starts` 里第 `i` 段的 [起, 止)。
+    // 表尺寸及每段的上界都已在 open 时校验；调用者的 i 来自词表或二分命中。
     fn segment(&self, starts: usize, i: usize) -> (usize, usize) {
         (
-            read_u32(&self.map, starts + 4 * i) as usize,
-            read_u32(&self.map, starts + 4 * (i + 1)) as usize,
+            index_u32(&self.map, starts, i) as usize,
+            i.checked_add(1)
+                .map_or(0, |next| index_u32(&self.map, starts, next)) as usize,
         )
     }
 
@@ -188,7 +191,7 @@ impl TrigramModel {
         let (mut lo, mut hi) = (start, end);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match read_u32(&self.map, ids + 4 * mid).cmp(&w) {
+            match index_u32(&self.map, ids, mid).cmp(&w) {
                 std::cmp::Ordering::Equal => return Some(mid),
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -198,14 +201,15 @@ impl TrigramModel {
     }
 
     fn value(&self, array: usize, i: usize) -> f64 {
-        f64::from(read_i16(&self.map, array + 2 * i)) * SCALE
+        f64::from(offset(array, i, 2).map_or(0, |at| read_i16(&self.map, at))) * SCALE
     }
 
     fn word_bytes(&self, i: usize) -> &[u8] {
-        let start = read_u32(&self.map, self.word_off + 4 * i) as usize;
-        let end = read_u32(&self.map, self.word_off + 4 * (i + 1)) as usize;
-        self.map
-            .get(self.words + start..self.words + end)
+        let (start, end) = self.segment(self.word_off, i);
+        self.words
+            .checked_add(start)
+            .zip(self.words.checked_add(end))
+            .and_then(|(start, end)| self.map.get(start..end))
             .unwrap_or_default()
     }
 }
@@ -217,10 +221,9 @@ struct Cursor {
 }
 
 impl Cursor {
-    fn take(&mut self, bytes: usize) -> Result<usize, LmError> {
-        let start = self.pos.div_ceil(8) * 8;
-        let end = start
-            .checked_add(bytes)
+    fn take(&mut self, count: usize, width: usize) -> Result<usize, LmError> {
+        let start = offset(0, self.pos.div_ceil(8), 8)?;
+        let end = Some(offset(start, count, width)?)
             .filter(|&end| end <= self.len)
             .ok_or(LmError::Corrupt("n-gram file is shorter than its counts"))?;
         self.pos = end;
@@ -228,14 +231,74 @@ impl Cursor {
     }
 }
 
+fn index_u32(bytes: &[u8], base: usize, index: usize) -> u32 {
+    offset(base, index, 4).map_or(0, |at| read_u32(bytes, at))
+}
+
 fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    bytes
-        .get(at..at + 4)
+    at.checked_add(4)
+        .and_then(|end| bytes.get(at..end))
         .map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn read_i16(bytes: &[u8], at: usize) -> i16 {
-    bytes
-        .get(at..at + 2)
+    at.checked_add(2)
+        .and_then(|end| bytes.get(at..end))
         .map_or(0, |b| i16::from_le_bytes([b[0], b[1]]))
+}
+
+fn offset(base: usize, index: usize, width: usize) -> Result<usize, LmError> {
+    index
+        .checked_mul(width)
+        .and_then(|bytes| base.checked_add(bytes))
+        .ok_or(LmError::Corrupt("n-gram section offset overflows"))
+}
+
+fn validate_offsets(bytes: &[u8], base: usize, count: usize, limit: usize) -> Result<(), LmError> {
+    let mut previous = 0;
+    if read_u32(bytes, base) != 0 {
+        return Err(LmError::Corrupt("n-gram section does not start at zero"));
+    }
+    for index in 1..=count {
+        let current = read_u32(bytes, offset(base, index, 4)?) as usize;
+        if current < previous || current > limit {
+            return Err(LmError::Corrupt(
+                "n-gram section offsets are unordered or out of bounds",
+            ));
+        }
+        previous = current;
+    }
+    if previous != limit {
+        return Err(LmError::Corrupt(
+            "n-gram section has an inconsistent length",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_overflow_and_unordered_or_out_of_range_offsets() {
+        assert!(offset(24, usize::MAX, 4).is_err());
+        assert!(
+            Cursor {
+                pos: usize::MAX,
+                len: usize::MAX
+            }
+            .take(1, 4)
+            .is_err()
+        );
+        let table = |values: [u32; 4]| {
+            values
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        assert!(validate_offsets(&table([0, 1, 3, 4]), 0, 3, 4).is_ok());
+        assert!(validate_offsets(&table([0, 3, 1, 4]), 0, 3, 4).is_err());
+        assert!(validate_offsets(&table([0, 1, 5, 4]), 0, 3, 4).is_err());
+    }
 }

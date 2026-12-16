@@ -5,7 +5,7 @@ pub mod config;
 
 use std::ffi::{CStr, c_char, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use libloading::Library;
 
@@ -54,12 +54,19 @@ pub struct SherpaApi {
     _onnxruntime: Option<Library>,
 }
 
-/// 进程里那一份；第一次调用时按 `library_dir` 找库，之后传什么都用第一次的结果。
+/// 成功加载的库留在进程内；失败后允许用修复过的路径重试。
 pub fn api(library_dir: Option<&Path>) -> Result<&'static SherpaApi, OfflineError> {
-    static API: OnceLock<Result<SherpaApi, String>> = OnceLock::new();
-    API.get_or_init(|| load(library_dir).map_err(|error| error.to_string()))
-        .as_ref()
-        .map_err(|error| OfflineError::Library(error.clone()))
+    static API: OnceLock<SherpaApi> = OnceLock::new();
+    static LOAD: Mutex<()> = Mutex::new(());
+    if let Some(api) = API.get() {
+        return Ok(api);
+    }
+    let _loading = LOAD.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(api) = API.get() {
+        return Ok(api);
+    }
+    let loaded = load(library_dir)?;
+    Ok(API.get_or_init(|| loaded))
 }
 
 fn load(library_dir: Option<&Path>) -> Result<SherpaApi, OfflineError> {

@@ -18,43 +18,143 @@ pub trait CredentialStore: Send + Sync {
     fn save(&self, account: &Account) -> Result<(), String>;
 }
 
+enum RefreshState {
+    Idle,
+    InFlight(std::sync::Arc<tokio::sync::Notify>),
+}
+
 static STORE: std::sync::OnceLock<std::sync::Arc<dyn CredentialStore>> = std::sync::OnceLock::new();
-static REFRESH: std::sync::LazyLock<std::sync::Mutex<()>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+static REFRESH: std::sync::LazyLock<std::sync::Mutex<RefreshState>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(RefreshState::Idle));
 
 pub fn install_store(store: std::sync::Arc<dyn CredentialStore>) {
     let _ = STORE.set(store);
 }
 
-/// 串行刷新令牌并保存轮换结果，避免同一进程同时使用旧 refresh token。
+struct RefreshGuard<'a>(&'a std::sync::Mutex<RefreshState>);
+
+impl Drop for RefreshGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let RefreshState::InFlight(notify) = std::mem::replace(&mut *state, RefreshState::Idle) {
+            notify.notify_waiters();
+        }
+    }
+}
+
+fn unix_now() -> Result<u64, SubscriptionError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| SubscriptionError::NoAccount)
+}
+
+fn load_account(store: &dyn CredentialStore) -> Result<Account, SubscriptionError> {
+    let _platform_guard = store.lock().map_err(|_| SubscriptionError::NoAccount)?;
+    store.load().map_err(|_| SubscriptionError::NoAccount)
+}
+
+/// 串行刷新令牌并保存轮换结果，避免同一进程同时使用旧 refresh token；刷新网络 I/O 绝不持锁。
 pub async fn access_token(client: &reqwest::Client) -> Result<String, SubscriptionError> {
     let store = STORE.get().ok_or(SubscriptionError::NoAccount)?;
-    let store = store.clone();
-    let client = client.clone();
-    tokio::task::spawn_blocking(move || {
-        let _guard = REFRESH.lock().map_err(|_| SubscriptionError::NoAccount)?;
-        let _platform_guard = store.lock().map_err(|_| SubscriptionError::NoAccount)?;
-        let mut account = store.load().map_err(|_| SubscriptionError::NoAccount)?;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| SubscriptionError::NoAccount)?
-            .as_secs();
-        if account.expires_at <= now.saturating_add(180) {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(|_| SubscriptionError::NoAccount)?;
-            runtime
-                .block_on(account.refresh(&client))
-                .map_err(|_| SubscriptionError::NoAccount)?;
-            store
-                .save(&account)
-                .map_err(|_| SubscriptionError::NoAccount)?;
-        }
-        Ok(account.access_token)
-    })
+    access_token_from(
+        store.as_ref(),
+        client,
+        "https://auth.openai.com/api/accounts/oauth/token",
+    )
     .await
-    .map_err(|_| SubscriptionError::NoAccount)?
+}
+
+async fn access_token_from(
+    store: &dyn CredentialStore,
+    client: &reqwest::Client,
+    endpoint: &str,
+) -> Result<String, SubscriptionError> {
+    access_token_with_state(store, client, endpoint, &REFRESH, false).await
+}
+
+async fn access_token_with_state(
+    store: &dyn CredentialStore,
+    client: &reqwest::Client,
+    endpoint: &str,
+    refresh_state: &std::sync::Mutex<RefreshState>,
+    yield_before_wait_enable: bool,
+) -> Result<String, SubscriptionError> {
+    let mut should_yield = yield_before_wait_enable;
+    loop {
+        let mut account = load_account(store)?;
+        let now = unix_now()?;
+        if account.expires_at > now.saturating_add(180) {
+            return Ok(account.access_token);
+        }
+        enum Role {
+            Leader,
+            Wait(std::sync::Arc<tokio::sync::Notify>),
+        }
+        let role = {
+            let mut state = refresh_state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            match &*state {
+                RefreshState::InFlight(notify) => Role::Wait(std::sync::Arc::clone(notify)),
+                RefreshState::Idle => {
+                    let notify = std::sync::Arc::new(tokio::sync::Notify::new());
+                    *state = RefreshState::InFlight(notify);
+                    Role::Leader
+                }
+            }
+        };
+        match role {
+            Role::Wait(notify) => {
+                if should_yield {
+                    should_yield = false;
+                    tokio::task::yield_now().await;
+                }
+                // 在等待前注册通知，并用 Arc::ptr_eq 校验同一轮飞行实例，避免 ABA 切换导致唤醒丢失。
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let state = refresh_state
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let same_flight = matches!(
+                        &*state,
+                        RefreshState::InFlight(current) if std::sync::Arc::ptr_eq(current, &notify)
+                    );
+                    if !same_flight {
+                        continue;
+                    }
+                }
+                notified.await;
+                let refreshed = load_account(store)?;
+                let now = unix_now()?;
+                if refreshed.expires_at > now.saturating_add(180) {
+                    return Ok(refreshed.access_token);
+                }
+                return Err(SubscriptionError::NoAccount);
+            }
+            Role::Leader => {
+                let _guard = RefreshGuard(refresh_state);
+                let previous_refresh = account.refresh_token.clone();
+                account
+                    .refresh_at(client, endpoint)
+                    .await
+                    .map_err(|_| SubscriptionError::NoAccount)?;
+                {
+                    let _platform_guard = store.lock().map_err(|_| SubscriptionError::NoAccount)?;
+                    if let Ok(latest) = store.load()
+                        && latest.refresh_token == previous_refresh
+                    {
+                        store
+                            .save(&account)
+                            .map_err(|_| SubscriptionError::NoAccount)?;
+                    }
+                }
+                return Ok(account.access_token);
+            }
+        }
+    }
 }
 
 const MAX_STREAM_BYTES: usize = 2 * 1024 * 1024;
@@ -190,49 +290,4 @@ pub fn text_delta(data: &str) -> Result<Option<String>, serde_json::Error> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{SubscriptionError, parse_stream, request, text_delta};
-
-    #[test]
-    fn subscription_request_is_streaming_and_stateless() {
-        let body = request("model", "translate", "你好");
-        assert_eq!(body["stream"], true);
-        assert_eq!(body["store"], false);
-        assert_eq!(body["instructions"], "translate");
-        assert_eq!(body["input"][0]["role"], "user");
-        assert_eq!(body["input"][0]["content"], "你好");
-        for field in ["temperature", "max_output_tokens", "background"] {
-            assert!(body.get(field).is_none());
-        }
-    }
-
-    #[test]
-    fn extracts_only_text_deltas() {
-        assert_eq!(
-            text_delta(r#"{"type":"response.output_text.delta","delta":"你好"}"#).unwrap(),
-            Some("你好".to_owned())
-        );
-        assert_eq!(
-            text_delta(r#"{"type":"response.completed"}"#).unwrap(),
-            None
-        );
-        assert!(text_delta("not json").is_err());
-    }
-
-    #[test]
-    fn requires_completion_and_preserves_failure_code() {
-        let delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"你好\"}\r\n\r\n";
-        assert!(matches!(
-            parse_stream(delta.as_bytes()),
-            Err(SubscriptionError::Incomplete)
-        ));
-        let success = format!("{delta}data: {{\"type\":\"response.completed\"}}\n\n");
-        assert_eq!(parse_stream(success.as_bytes()).unwrap(), "你好");
-        let fail = format!(
-            "{delta}data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"subscription_sharing_usage_limit_exceeded\"}}}}}}\n\n"
-        );
-        assert!(
-            matches!(parse_stream(fail.as_bytes()), Err(SubscriptionError::ResponseFailed(code)) if code == "subscription_sharing_usage_limit_exceeded")
-        );
-    }
-}
+mod tests;

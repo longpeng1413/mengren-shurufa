@@ -25,6 +25,15 @@ impl Engine {
         }
     }
 
+    pub(super) fn erase_held(&mut self) {
+        use zeroize::Zeroize;
+        for held in &mut self.held {
+            held.text.zeroize();
+            held.keys.erase();
+        }
+        self.held.clear();
+    }
+
     /// 取走留着的全部文本（按选的先后连起来），组句里的拼音不动。
     /// 壳在「上屏候选后紧接着插入别的东西」（组句中敲标点）时先把它交给应用，免得标点插到前面。
     pub fn take_held(&mut self) -> String {
@@ -59,7 +68,7 @@ impl Engine {
     pub fn set_hold_selections(&mut self, on: bool) {
         self.hold_selections = on;
         if !on {
-            self.held.clear();
+            self.erase_held();
         }
     }
 }

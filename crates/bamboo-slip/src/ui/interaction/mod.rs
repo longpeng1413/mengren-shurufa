@@ -44,6 +44,8 @@ pub struct Interaction<M> {
     /// 各滚动区的滚动位置（像素，向右、向下为正），元素暂时不在树里也留着，回来时接着原来的位置。
     offsets: HashMap<Key, (f32, f32)>,
 
+    laid_out_offsets: HashMap<Key, (f32, f32)>,
+
     /// 这一帧各滚动区能滚多远，与视口、内容的高度。
     extents: HashMap<Key, ScrollExtent>,
 
@@ -75,11 +77,16 @@ impl<M> Interaction<M> {
             focused: None,
             focus_visible: false,
             offsets: HashMap::new(),
+            laid_out_offsets: HashMap::new(),
             extents: HashMap::new(),
             scroll_generation: 0,
             caret_hidden: false,
             spotlight: None,
         }
+    }
+
+    pub(crate) fn pointer(&self) -> Option<(f32, f32)> {
+        self.pointer
     }
 
     /// 输入框的光标这一刻亮着（闪烁中熄灭的半拍为 `false`）。
@@ -116,12 +123,12 @@ impl<M> Interaction<M> {
         self.pressed == Some(key)
     }
 
-    /// 元素上一帧在根坐标里的矩形（左、上、宽、高，像素）：弹出层定位、测试里找点击位置用。
     /// 这一帧所有元素的 key，按树序（自动化测试逐个点控件用）。
     pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
         self.elements.iter().map(|element| element.key)
     }
 
+    /// 元素上一帧在根坐标里的矩形（左、上、宽、高，像素）：弹出层定位、测试里找点击位置用。
     pub fn rect(&self, key: Key) -> Option<(f32, f32, f32, f32)> {
         self.element(key).map(Element::rect)
     }
@@ -205,9 +212,25 @@ impl<M> Interaction<M> {
             self.focused = Some(element.key);
             changed = true;
         }
+        self.laid_out_offsets.clear();
+        for element in self
+            .elements
+            .iter()
+            .filter(|element| element.interact.scroll_content.is_some())
+        {
+            if let Some(offset) = self.offsets.get(&element.key) {
+                self.laid_out_offsets.insert(element.key, *offset);
+            }
+        }
         changed |= self.measure_scrolls(&boxes);
         changed |= self.rehover();
         Ok(changed)
+    }
+
+    pub(crate) fn prime_focus(&mut self, key: Option<Key>) {
+        if self.focused.is_none() {
+            self.focused = key;
+        }
     }
 
     /// 窗口藏起来了：焦点、按下、指针位置都作废，再显示时从头来。
@@ -279,6 +302,32 @@ impl<M> Interaction<M> {
         let changed = hovered != self.hovered;
         self.hovered = hovered;
         changed
+    }
+
+    pub(crate) fn laid_out_scroll(&self, key: Key) -> (f32, f32) {
+        self.laid_out_offsets.get(&key).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn refresh_positions(&mut self, located: Vec<crate::scene::Located>) -> bool {
+        let next: HashMap<_, _> = located
+            .into_iter()
+            .map(|place| (place.node, place))
+            .collect();
+        let mut moved_under_pointer = false;
+        for element in &mut self.elements {
+            if let Some(place) = next.get(&element.node()) {
+                moved_under_pointer |= place.rect != element.located.rect
+                    && element.interact.hover_colors.is_none()
+                    && self.hovered.contains(&element.key);
+                element.located = *place;
+            }
+            if element.interact.scroll_content.is_some()
+                && let Some(offset) = self.offsets.get(&element.key)
+            {
+                self.laid_out_offsets.insert(element.key, *offset);
+            }
+        }
+        self.rehover() || moved_under_pointer
     }
 
     /// 命中：画序最后（最上面）的、矩形包含这一点的元素，加上它的可交互上级，从里到外。

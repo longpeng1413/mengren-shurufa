@@ -32,10 +32,18 @@ impl SentenceScorer for CharScorer {
 pub struct P2cScorer(pub CharScorer);
 
 impl P2cScorer {
+    /// 字表含 `<sep>` 时包成 P2C 打分器，否则原样退回装箱的 [`CharScorer`] 复用，不二次加载。
+    pub fn try_new(scorer: CharScorer) -> Result<Self, Box<CharScorer>> {
+        if scorer.vocab().sep().is_some() {
+            Ok(Self(scorer))
+        } else {
+            Err(Box::new(scorer))
+        }
+    }
+
     /// 字表里没有 `<sep>` 的不是 P2C 模型，建不出来。
     pub fn new(scorer: CharScorer) -> Option<Self> {
-        scorer.vocab().sep()?;
-        Some(Self(scorer))
+        Self::try_new(scorer).ok()
     }
 }
 

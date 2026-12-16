@@ -9,7 +9,10 @@ use crate::private::{LIFETIME, MAX_SECRET_BYTES, PrivateVault, Secret};
 use crate::{Peer, SyncError};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -80,7 +83,11 @@ pub(super) fn send_once(shared: Arc<Shared>, secret: Secret) -> bool {
                         let shared = &shared;
                         let secret = secret.clone();
                         scope.spawn(move || {
-                            let confirmed = deliver_fast(shared, peer, secret, expires, generation);
+                            let claimed = Arc::new(AtomicBool::new(false));
+                            let secret_id = super::session::secret_id_of(expires, secret.as_str());
+                            let confirmed = deliver_fast(
+                                shared, peer, secret, expires, generation, &secret_id, &claimed,
+                            );
                             if shared.private_generation.load(Ordering::SeqCst) == generation {
                                 tracing::info!(
                                     peer = %crate::default_name::short_id(&peer.device_id),
@@ -116,21 +123,39 @@ fn deliver_fast(
     secret: Arc<Secret>,
     expires: i64,
     generation: u64,
+    secret_id: &str,
+    claimed: &Arc<AtomicBool>,
 ) -> bool {
     if shared.private_generation.load(Ordering::SeqCst) != generation {
         return false;
     }
+    shared.sessions.sync_peers(shared);
+    let mut timed_out = false;
     if let Some(reply) = shared.sessions.try_send_private(
-        shared,
         &peer.device_id,
         generation,
         secret.clone(),
+        secret_id.to_owned(),
         expires,
-    ) && reply.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
-    {
-        return true;
+        claimed.clone(),
+    ) {
+        match reply.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(_) => timed_out = true,
+        }
     }
     if shared.private_generation.load(Ordering::SeqCst) != generation {
+        return false;
+    }
+    if timed_out {
+        // The long-lived handler may still wait for its ACK; the receiver deduplicates by (peer_id, secret_id).
+        claimed.store(false, Ordering::Release);
+    }
+    if claimed
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
         return false;
     }
     match deliver(shared, peer, &secret, expires) {
@@ -179,6 +204,8 @@ pub(super) fn respond<S: Read + Write>(
         return Err(SyncError::Handshake);
     }
     let text = std::str::from_utf8(text).map_err(|_| SyncError::Handshake)?;
+    let peer_id = device_id_of(channel.remote());
+    let secret_id = super::session::secret_id_of(expires, text);
     let secret = Secret::new(text.to_owned()).ok_or(SyncError::Handshake)?;
     // 关闭接收、锁屏或退出与网络回调并发时由保险箱的撤销状态阻止迟到内容。
     if !shared.private_receiver.load(Ordering::SeqCst) {
@@ -188,9 +215,12 @@ pub(super) fn respond<S: Read + Write>(
     let book = lock(&shared.book);
     if !shared.private_receiver.load(Ordering::SeqCst)
         || !book.contains(channel.remote())
-        || !shared
-            .private_vault
-            .store(secret, Duration::from_millis(remaining as u64))
+        || !shared.private_vault.store_once(
+            &peer_id,
+            &secret_id,
+            secret,
+            Duration::from_millis(remaining as u64),
+        )
     {
         return Err(SyncError::Handshake);
     }

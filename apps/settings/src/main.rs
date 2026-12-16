@@ -47,22 +47,31 @@ fn init_logging() {
     use tracing_subscriber::fmt::writer::MakeWriterExt;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let file = paths::log_dir().and_then(|dir| {
-        tracing_appender::rolling::Builder::new()
-            .rotation(tracing_appender::rolling::Rotation::DAILY)
-            .filename_prefix("qingjian-settings")
-            .filename_suffix("log")
-            .max_log_files(7)
-            .build(dir)
-            .ok()
-    });
+    static LOG_FILE: std::sync::OnceLock<tracing_appender::rolling::RollingFileAppender> =
+        std::sync::OnceLock::new();
+    let file = paths::log_dir()
+        .and_then(|dir| {
+            tracing_appender::rolling::Builder::new()
+                .rotation(tracing_appender::rolling::Rotation::DAILY)
+                .filename_prefix("qingjian-settings")
+                .filename_suffix("log")
+                .max_log_files(7)
+                .build(dir)
+                .ok()
+        })
+        .and_then(|file| LOG_FILE.set(file).ok())
+        .and_then(|()| LOG_FILE.get());
     let builder = tracing_subscriber::fmt().with_env_filter(filter);
+    use qingjian_platform::logs::secrets::MaskingWriter;
+    let stderr = || MaskingWriter::new(std::io::stderr());
     match file {
         Some(file) => builder
             .with_ansi(false)
-            .with_writer(std::io::stderr.and(file))
+            .with_writer(stderr.and(move || {
+                MaskingWriter::new(tracing_subscriber::fmt::MakeWriter::make_writer(file))
+            }))
             .init(),
-        None => builder.init(),
+        None => builder.with_writer(stderr).init(),
     }
 }
 

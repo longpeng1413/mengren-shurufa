@@ -24,20 +24,25 @@ pub(crate) mod registry;
 pub(crate) mod service;
 pub(crate) mod window_class;
 
+mod external;
+mod ffi;
+mod module_ref;
+
 use core::ffi::c_void;
 use core::ptr;
-use core::sync::atomic::{AtomicIsize, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{
-    CLASS_E_CLASSNOTAVAILABLE, E_FAIL, HINSTANCE, HMODULE, S_FALSE, S_OK,
+    CLASS_E_CLASSNOTAVAILABLE, E_FAIL, E_POINTER, HINSTANCE, HMODULE, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::IClassFactory;
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
-use windows::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
+use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, DLL_PROCESS_DETACH};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::UnregisterClassW;
 use windows::core::{BOOL, GUID, HRESULT, HSTRING, Interface};
 
-use qingjian_platform::protocol::SessionId;
+use qingjian_ipc::protocol::SessionId;
 
 /// 文本服务的 CLSID。注册表 InprocServer32、TSF profile、[`DllGetClassObject`] 都认它。
 pub(crate) const CLSID_QINGJIAN: GUID = GUID::from_u128(0x4fdca82d_e923_49bf_9e75_bb906b93b8bb);
@@ -54,19 +59,19 @@ pub(crate) const LANGID_ZH_CN: u16 = 0x0804;
 /// 输入法在系统里显示的名字。
 pub(crate) const SERVICE_DESCRIPTION: &str = "猛人输入法";
 
-/// 存活的 COM 对象 + LockServer 计数，[`DllCanUnloadNow`] 据它判断能否卸载。
-static DLL_REFERENCES: AtomicIsize = AtomicIsize::new(0);
+/// COM 对象引用独立计数，宿主多次解锁不得抵消存活对象。
+static OBJECT_REFS: AtomicUsize = AtomicUsize::new(0);
+static SERVER_LOCKS: AtomicUsize = AtomicUsize::new(0);
 
-/// 本 DLL 的模块句柄，[`DllMain`] 加载时记下。
+/// 进程终止时避免调用已经退出的宿主组件。
+static PROCESS_EXITING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn process_exiting() -> bool {
+    PROCESS_EXITING.load(Ordering::Acquire)
+}
+
+/// 本 DLL 的模块句柄，[DllMain] 加载时记下。
 static DLL_MODULE: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
-
-pub(crate) fn lock_module() {
-    DLL_REFERENCES.fetch_add(1, Ordering::SeqCst);
-}
-
-pub(crate) fn unlock_module() {
-    DLL_REFERENCES.fetch_sub(1, Ordering::SeqCst);
-}
 
 /// 本 DLL 的实例句柄（注册窗口类 / 建窗口用）。
 pub(crate) fn dll_instance() -> HINSTANCE {
@@ -102,49 +107,86 @@ extern "system" fn DllGetClassObject(
     riid: *const GUID,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if rclsid.is_null() || riid.is_null() || ppv.is_null() {
-        return E_FAIL;
-    }
-    if unsafe { *rclsid } != CLSID_QINGJIAN {
-        return CLASS_E_CLASSNOTAVAILABLE;
-    }
-    let factory: IClassFactory = factory::ClassFactory.into();
-    unsafe { factory.query(riid, ppv) }
+    ffi::ffi_guard_hr(E_FAIL, || {
+        if !ffi::valid_pointer(ppv) {
+            return E_POINTER;
+        }
+        unsafe { ppv.write(ptr::null_mut()) };
+        let clsid = match unsafe { ffi::read_guid(rclsid) } {
+            Ok(clsid) => clsid,
+            Err(error) => return error.code(),
+        };
+        if !ffi::valid_pointer(riid) {
+            return E_POINTER;
+        }
+        if clsid != CLSID_QINGJIAN {
+            return CLASS_E_CLASSNOTAVAILABLE;
+        }
+        let factory: IClassFactory = factory::ClassFactory::new().into();
+        unsafe { factory.query(riid, ppv) }
+    })
 }
 
 #[unsafe(no_mangle)]
 extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if DLL_REFERENCES.load(Ordering::SeqCst) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    ffi::ffi_guard_hr(S_FALSE, || {
+        if OBJECT_REFS.load(Ordering::SeqCst) == 0 && SERVER_LOCKS.load(Ordering::SeqCst) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
 extern "system" fn DllRegisterServer() -> HRESULT {
-    match registry::register() {
+    ffi::ffi_guard_hr(E_FAIL, || match registry::register() {
         Ok(()) => S_OK,
         Err(error) => {
-            log::log(&format!("DllRegisterServer 失败: {error}"));
+            log::error(format_args!("DllRegisterServer failed: {}", error.code()));
             error.code()
         }
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
 extern "system" fn DllUnregisterServer() -> HRESULT {
-    match registry::unregister() {
+    ffi::ffi_guard_hr(E_FAIL, || match registry::unregister() {
         Ok(()) => S_OK,
         Err(error) => error.code(),
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, _reserved: *mut c_void) -> BOOL {
-    if reason == DLL_PROCESS_ATTACH {
-        DLL_MODULE.store(hinst.0, Ordering::SeqCst);
-        log::log("DllMain: DLL_PROCESS_ATTACH");
-    }
-    true.into()
+extern "system" fn DllMain(hinst: HINSTANCE, reason: u32, reserved: *mut c_void) -> BOOL {
+    ffi::ffi_guard_bool(|| {
+        match reason {
+            DLL_PROCESS_ATTACH => DLL_MODULE.store(hinst.0, Ordering::SeqCst),
+            DLL_PROCESS_DETACH if !reserved.is_null() => {
+                PROCESS_EXITING.store(true, Ordering::Release);
+            }
+            DLL_PROCESS_DETACH => {
+                // 可能从未创建过轮询窗，此时窗口类不存在。
+                drop(unsafe { UnregisterClassW(poll::CLASS_NAME, Some(hinst)) });
+            }
+            _ => {}
+        }
+        true.into()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn class_object_failure_clears_output() {
+    let clsid = GUID::zeroed();
+    let mut out = std::ptr::dangling_mut::<c_void>();
+    assert_eq!(
+        DllGetClassObject(&clsid, &IClassFactory::IID, &mut out),
+        CLASS_E_CLASSNOTAVAILABLE
+    );
+    assert!(out.is_null());
+    assert_eq!(
+        DllGetClassObject(&clsid, &IClassFactory::IID, ptr::null_mut()),
+        E_POINTER
+    );
 }

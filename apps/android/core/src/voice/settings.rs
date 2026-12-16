@@ -89,6 +89,9 @@ impl VoiceSettings {
     /// 这份配置对应的识别方；没选服务是 `NoTranscriber`（没填密钥、没下模型的 `available()` 为假，入口照样提示还不能用）。
     pub fn transcriber(&self) -> Box<dyn Transcriber> {
         if let Some(config) = self.offline() {
+            if config.model.installed() {
+                qingjian_voice_offline::warmup_offline(config.clone());
+            }
             return Box::new(OfflineTranscriber::new(config));
         }
         match self.volcengine() {

@@ -21,7 +21,12 @@ pub(crate) fn fetch_index_with_proxy(
     current_version: &str,
     proxy: &str,
 ) -> Result<Index, UpdateError> {
-    let url = std::env::var("QINGJIAN_UPDATE_INDEX").unwrap_or_else(|_| INDEX_URL.to_owned());
+    #[cfg(any(debug_assertions, test))]
+    let override_url = std::env::var("QINGJIAN_UPDATE_INDEX").ok();
+    #[cfg(any(debug_assertions, test))]
+    let url = override_url.as_deref().unwrap_or(INDEX_URL);
+    #[cfg(not(any(debug_assertions, test)))]
+    let url = INDEX_URL;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -30,7 +35,7 @@ pub(crate) fn fetch_index_with_proxy(
             .timeout(TIMEOUT)
             .user_agent(format!("mengren/{current_version}"))
             .build()?;
-        let index = download(&client, &url).await?;
+        let index = download(&client, url).await?;
         let signature_bytes = download(&client, &format!("{url}.sig")).await?;
         let signature_text =
             String::from_utf8(signature_bytes).map_err(|_| UpdateError::MalformedSignature)?;

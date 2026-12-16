@@ -10,6 +10,9 @@ impl Session {
     /// 这段组句的光标前后文（应用输入框里的），发联想时由 Engine 按观察窗口裁剪；组句结束后作废。
     /// 壳在组句第一帧之后才交（第一键的请求已经发了），所以交了就按带上下文的再要一次，worker 只发最新的。
     pub fn set_surrounding(&mut self, before: String, after: String) {
+        if self.engine.is_private() {
+            return;
+        }
         self.surrounding = Some(SurroundingText { before, after });
         if !self.engine.composition().is_empty() {
             self.request_prediction();

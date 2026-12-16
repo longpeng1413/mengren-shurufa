@@ -6,10 +6,14 @@ use super::vocabulary::ExampleCollector;
 use super::{Engine, LastCommit, Transition};
 use crate::{Composition, InputHistory, Language, Punctuation};
 use std::time::Instant;
+use zeroize::Zeroize;
 
 /// 一个输入上下文的组句、标点配对和学习链；不复制词库或落盘服务。
 #[derive(Default)]
 pub struct EngineSession {
+    /// 这份输入状态所属上下文的私密标记。
+    private: bool,
+
     /// 拼音与光标位置。
     composition: Composition,
 
@@ -66,8 +70,14 @@ impl Engine {
     /// 切换保存的输入上下文。调用方还应恢复该上下文的私密状态。
     /// 异步结果与查询缓存不跨上下文复用，用户词频和词库仍是进程内唯一实例。
     pub fn swap_session(&mut self, session: &mut EngineSession) {
+        if self.private && !session.private {
+            self.discard_input();
+        }
+        std::mem::swap(&mut self.private, &mut session.private);
+        self.learner.set_private(self.private);
+        self.logger.set_muted(self.private);
         self.cancel_prediction();
-        self.set_rescoring_context(None);
+        self.erase_transient_input();
         std::mem::swap(&mut self.composition, &mut session.composition);
         std::mem::swap(&mut self.english_mode, &mut session.english_mode);
         std::mem::swap(&mut self.punctuation, &mut session.punctuation);
@@ -97,59 +107,97 @@ impl Engine {
         std::mem::swap(&mut self.chain, &mut session.chain);
         std::mem::swap(&mut self.voice_trace, &mut session.voice_trace);
         self.forget_span_cache();
-        *self.correction_cache.borrow_mut() = None;
-        *self.last_query.borrow_mut() = None;
     }
 }
 
 impl EngineSession {
     /// 丢弃本上下文的输入状态，不写日志、不学习，也不把私密文本带到下一次普通输入。
     pub fn discard_input(&mut self) {
-        self.composition.clear();
+        self.composition.erase();
         self.english_mode = false;
         self.punctuation = Punctuation::default();
+        for commit in &mut self.recent_commits {
+            commit.erase();
+        }
         self.recent_commits.clear();
+        for transition in &mut self.recording {
+            transition.erase();
+        }
         self.recording.clear();
+        self.retype_snapshot.zeroize();
         self.retype_snapshot = None;
-        self.passthrough_pending.clear();
+        self.passthrough_pending.zeroize();
         self.page_turns = 0;
         self.composition_started = None;
         self.typing.reset();
         self.committed_since_break = false;
+        for (_, word) in &mut self.displayed {
+            word.zeroize();
+        }
         self.displayed.clear();
         self.history.clear();
         self.examples.clear();
-        self.chain = CommitChain::default();
-        self.voice_trace = None;
+        self.chain.erase();
+        if let Some(mut trace) = self.voice_trace.take() {
+            trace.chars.zeroize();
+        }
     }
 }
 
 impl Engine {
-    /// 在隐私边界丢弃当前装入的输入状态。与 [`Self::set_private`] 分开，避免平台壳
-    /// 在组句第一帧后报告隐私状态时意外清掉新输入。
+    /// 在隐私边界擦除当前装入的输入状态。壳可在进入私密框前调用。
     pub fn discard_input(&mut self) {
+        self.close_symbol_panel();
         self.cancel_prediction();
-        self.composition.clear();
+        self.aux_code.zeroize();
+        self.aux_code = None;
+        self.composition.erase();
         self.english_mode = false;
         self.punctuation = Punctuation::default();
+        for commit in &mut self.recent_commits {
+            commit.erase();
+        }
         self.recent_commits.clear();
+        for transition in &mut self.recording {
+            transition.erase();
+        }
         self.recording.clear();
+        self.retype_snapshot.zeroize();
         self.retype_snapshot = None;
-        self.passthrough_pending.clear();
+        self.passthrough_pending.zeroize();
         self.page_turns = 0;
         self.composition_started = None;
         self.typing.reset();
         self.committed_since_break = false;
+        for (_, word) in &mut self.displayed {
+            word.zeroize();
+        }
         self.displayed.clear();
         self.history.clear();
         self.examples.clear();
-        self.chain = CommitChain::default();
-        self.voice_trace = None;
-        self.rescoring_before = None;
+        self.chain.erase();
+        if let Some(mut trace) = self.voice_trace.take() {
+            trace.chars.zeroize();
+        }
+        self.erase_transient_input();
         *self.neural_cache.borrow_mut() = super::rescoring::NeuralCache::default();
-        *self.correction_cache.borrow_mut() = None;
-        *self.last_query.borrow_mut() = None;
         self.forget_span_cache();
         self.traditional.forget();
+    }
+
+    fn erase_transient_input(&mut self) {
+        self.erase_held();
+        if let Some(mut before) = self.rescoring_before.take() {
+            before.zeroize();
+        }
+        if let Some((mut key, correction)) = self.correction_cache.get_mut().take() {
+            key.zeroize();
+            if let Some(mut correction) = correction {
+                correction.erase();
+            }
+        }
+        if let Some(mut query) = self.last_query.get_mut().take() {
+            query.erase();
+        }
     }
 }

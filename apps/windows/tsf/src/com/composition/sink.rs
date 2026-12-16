@@ -13,11 +13,16 @@ use crate::com::log::log;
 #[implement(ITfCompositionSink)]
 pub(super) struct CompositionSink {
     shared: Rc<Shared>,
+
+    _module_ref: crate::com::module_ref::ModuleRefGuard,
 }
 
 impl CompositionSink {
     pub(super) fn new(shared: Rc<Shared>) -> Self {
-        Self { shared }
+        Self {
+            shared,
+            _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+        }
     }
 }
 
@@ -27,8 +32,10 @@ impl ITfCompositionSink_Impl for CompositionSink_Impl {
         _ecwrite: u32,
         _composition: Ref<ITfComposition>,
     ) -> Result<()> {
-        log("组句被应用终止，清本地状态");
-        self.shared.terminated();
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| {
+            log("组句被应用终止，清本地状态");
+            self.shared.terminated();
+            Ok(())
+        })
     }
 }

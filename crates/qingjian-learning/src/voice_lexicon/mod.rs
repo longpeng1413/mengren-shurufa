@@ -131,17 +131,20 @@ pub struct VoiceCorrectionStore {
     entries: Vec<VoiceLearnedEntry>,
     path: Option<PathBuf>,
     dirty: bool,
+    pending_async: bool,
 }
 
 impl VoiceCorrectionStore {
     /// 从用户目录加载 `voice-learned.tsv`；不存在则为空表，IO 失败退回只在内存里记录。
     pub fn open(user_dir: &Path) -> Self {
+        crate::persist::flush_blocking();
         let path = voice_learned_path(user_dir);
         match read_text_lossy(&path) {
             Ok(None) => Self {
                 entries: Vec::new(),
                 path: Some(path),
                 dirty: false,
+                pending_async: false,
             },
             Ok(Some(source)) => {
                 let raw_entries = parse_learned(&source);
@@ -152,9 +155,10 @@ impl VoiceCorrectionStore {
                     entries,
                     path: Some(path),
                     dirty: cleaned,
+                    pending_async: false,
                 };
                 if cleaned {
-                    let _ = store.save();
+                    store.enqueue_save();
                 }
                 store
             }
@@ -225,11 +229,7 @@ impl VoiceCorrectionStore {
         Ok(())
     }
 
-    fn save(&mut self) -> Result<(), LearningError> {
-        let Some(path) = &self.path else {
-            self.dirty = false;
-            return Ok(());
-        };
+    fn render(&self) -> String {
         let mut content = String::from(VOICE_LEARNED_HEADER);
         content.push('\n');
         for entry in &self.entries {
@@ -238,9 +238,50 @@ impl VoiceCorrectionStore {
                 entry.wrong, entry.right, entry.count, entry.last_used_day
             ));
         }
+        content
+    }
+
+    fn save(&mut self) -> Result<(), LearningError> {
+        crate::persist::flush_blocking();
+        self.pending_async = false;
+        let Some(path) = &self.path else {
+            self.dirty = false;
+            return Ok(());
+        };
+        let content = self.render();
         write_atomic_str(path, &content)?;
         self.dirty = false;
         Ok(())
+    }
+
+    fn enqueue_save(&mut self) {
+        let Some(path) = self.path.clone() else {
+            self.dirty = false;
+            return;
+        };
+        let content = self.render();
+        self.dirty = false;
+        self.pending_async = true;
+        crate::persist::write_atomic_async(path, content);
+    }
+
+    /// 阻塞等待后台队列将语音纠错自学习表落盘。
+    pub fn flush_blocking(&mut self) {
+        if self.dirty {
+            self.enqueue_save();
+        }
+        if self.pending_async {
+            crate::persist::flush_blocking();
+            self.pending_async = false;
+        }
+    }
+}
+
+impl Drop for VoiceCorrectionStore {
+    fn drop(&mut self) {
+        if self.dirty || self.pending_async {
+            self.flush_blocking();
+        }
     }
 }
 
@@ -287,9 +328,7 @@ impl VoiceLearner for VoiceCorrectionStore {
                 .then_with(|| a.wrong.cmp(&b.wrong))
         });
         self.dirty = true;
-        if let Err(error) = self.save() {
-            tracing::warn!(%error, "语音自学习记录保存失败");
-        }
+        self.enqueue_save();
         count
     }
 
@@ -302,10 +341,8 @@ impl VoiceLearner for VoiceCorrectionStore {
     }
 
     fn flush(&mut self) {
-        if self.dirty
-            && let Err(error) = self.save()
-        {
-            tracing::warn!(%error, "语音自学习记录落盘失败");
+        if self.dirty {
+            self.enqueue_save();
         }
     }
 }

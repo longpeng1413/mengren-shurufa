@@ -32,7 +32,7 @@ pub(super) fn install() -> Option<PathBuf> {
     // 先删再写：新建的文件才继承安装包给目录放开的写权限，Server 跟着深浅色改写要用（老版本留下的文件没有）
     let _ = std::fs::remove_file(&path);
     if let Err(error) = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&path, icon)) {
-        crate::com::log::log(&format!("写图标文件失败，注册成无图标: {error}"));
+        crate::com::log::log(format_args!("写图标文件失败，注册成无图标: {error}"));
         return None;
     }
     Some(path)

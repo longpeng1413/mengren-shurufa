@@ -35,8 +35,11 @@ class CandidateStrip(density: Float, private val barHeight: Float, textScale: Fl
     /** 拼音行与候选行的分界（位图像素）。 */
     val candidatesTop: Int get() = image?.candidatesTop ?: 0
 
-    /** 位图宽（像素），比视口宽时可以横向滚动。 */
-    val contentWidth: Float get() = image?.bitmap?.width?.toFloat() ?: 0f
+    /** 全部候选的总逻辑像素宽度，比视口宽时可完整横向滚动。 */
+    val contentWidth: Float get() = image?.contentWidth?.toFloat() ?: 0f
+
+    fun needsWindowRefresh(scrollX: Int, viewWidth: Int): Boolean =
+        image?.needsWindowRefresh(scrollX, viewWidth) == true
 
     fun show(preedit: String, candidates: List<Candidate>) {
         this.preedit = preedit
@@ -62,11 +65,13 @@ class CandidateStrip(density: Float, private val barHeight: Float, textScale: Fl
         canvas.drawRect(scrollX.toFloat(), 0f, (scrollX + viewWidth).toFloat(), barHeight, fill)
         // 没有拼音行（补全）时候选行在条里上下居中，不贴着顶
         val shift = if (top == 0) ((barHeight - bitmap.height) / 2).toInt().coerceAtLeast(0) else 0
-        val right = minOf(scrollX + viewWidth, bitmap.width)
-        if (right > scrollX && top < bitmap.height) {
-            src.set(scrollX, top, right, bitmap.height)
-            dst.set(src)
-            dst.offset(0, shift)
+        val winLeft = image.windowX
+        val winRight = winLeft + bitmap.width
+        val drawLeft = maxOf(scrollX, winLeft)
+        val drawRight = minOf(scrollX + viewWidth, winRight)
+        if (drawRight > drawLeft && top < bitmap.height) {
+            src.set(drawLeft - winLeft, top, drawRight - winLeft, bitmap.height)
+            dst.set(drawLeft, top + shift, drawRight, bitmap.height + shift)
             canvas.drawBitmap(bitmap, src, dst, null)
         }
         if (top > 0) {

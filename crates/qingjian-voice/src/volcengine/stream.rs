@@ -26,19 +26,21 @@ pub fn run(
     commands: Receiver<Command>,
     events: Sender<TranscriptEvent>,
     cancelled: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
 ) {
     let mut stream = Stream {
         sample_rate,
         commands,
         events,
         cancelled,
+        finished,
         last_text: String::new(),
     };
     if let Err(error) = stream.run(&config) {
         if stream.cancelled.load(Ordering::Relaxed) {
             return;
         }
-        tracing::warn!(%error, "语音识别出错");
+        tracing::warn!("Voice recognition request failed");
         let _ = stream.events.send(TranscriptEvent::Error(error.describe()));
     }
 }
@@ -52,12 +54,26 @@ struct Stream {
 
     cancelled: Arc<AtomicBool>,
 
+    finished: Arc<AtomicBool>,
+
     /// 上一次交回去的中间结果，没变就不再交。
     last_text: String,
 }
 
+pub(super) fn validate_sample_rate(sample_rate: u32) -> Result<(), VoiceError> {
+    if !(1_000..=192_000).contains(&sample_rate) {
+        return Err(VoiceError::Protocol("sample rate out of range"));
+    }
+    Ok(())
+}
+
+pub(super) fn packet_samples(sample_rate: u32) -> usize {
+    (sample_rate as usize * PACKET_MS / 1000).max(1)
+}
+
 impl Stream {
     fn run(&mut self, config: &VolcengineConfig) -> Result<(), VoiceError> {
+        validate_sample_rate(self.sample_rate)?;
         let mut socket = connect(config)?;
         let request = request(config, self.sample_rate);
         socket.send(Message::binary(protocol::full_request(request.as_bytes())))?;
@@ -68,7 +84,8 @@ impl Stream {
             .set_read_timeout(Some(POLL))
             .map_err(|error| VoiceError::Connect(error.to_string()))?;
 
-        let packet = self.sample_rate as usize * PACKET_MS / 1000;
+        let packet = packet_samples(self.sample_rate);
+        let max_pending = (self.sample_rate as usize * 4).max(packet * 2);
         let mut pending: Vec<i16> = Vec::new();
         let mut sequence = 2;
         let mut deadline: Option<Instant> = None;
@@ -80,9 +97,17 @@ impl Stream {
             if deadline.is_none() {
                 let finished = loop {
                     match self.commands.try_recv() {
-                        Ok(Command::Audio(samples)) => pending.extend_from_slice(&samples),
+                        Ok(Command::Audio(samples)) => {
+                            pending.extend_from_slice(&samples);
+                            if pending.len() > max_pending {
+                                let drop_n = pending.len() - max_pending;
+                                pending.drain(..drop_n);
+                            }
+                        }
                         Ok(Command::Finish) => break true,
-                        Err(TryRecvError::Empty) => break false,
+                        Err(TryRecvError::Empty) => {
+                            break self.finished.load(Ordering::Acquire);
+                        }
                         // 识别方被扔掉了
                         Err(TryRecvError::Disconnected) => return Ok(()),
                     }
@@ -220,3 +245,18 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// 说完后最终结果最多等多久。
 const FINAL_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[cfg(test)]
+mod tests {
+    use super::{packet_samples, validate_sample_rate};
+
+    #[test]
+    fn packet_samples_never_zero_and_rejects_bad_rates() {
+        assert_eq!(packet_samples(0), 1);
+        assert_eq!(packet_samples(4), 1);
+        assert_eq!(packet_samples(16_000), 3_200);
+        assert!(validate_sample_rate(0).is_err());
+        assert!(validate_sample_rate(999).is_err());
+        assert!(validate_sample_rate(16_000).is_ok());
+    }
+}

@@ -32,7 +32,7 @@ impl QingjianInputController {
         };
         // 没选完一段拼音时词留在组句里（空串），随拼音一起显示
         if !text.is_empty() {
-            tracing::debug!(%text, "commit");
+            tracing::debug!(chars = text.chars().count(), "Text committed");
             client.insert_text(&text);
         }
         self.refresh(client);
@@ -58,7 +58,7 @@ impl QingjianInputController {
         if raw.is_empty() {
             return false;
         }
-        tracing::debug!(%raw, "commit raw");
+        tracing::debug!(chars = raw.chars().count(), "Raw input committed");
         client.insert_text(&raw);
         self.refresh(client);
         true

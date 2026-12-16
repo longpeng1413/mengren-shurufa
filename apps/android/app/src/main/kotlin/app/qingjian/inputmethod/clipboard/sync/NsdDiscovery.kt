@@ -5,6 +5,7 @@ import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Handler
 import android.os.Looper
+import app.qingjian.inputmethod.core.AppLog
 import app.qingjian.inputmethod.core.Native
 import java.net.Inet4Address
 
@@ -63,14 +64,18 @@ class NsdDiscovery(context: Context, private val deviceId: String) {
             setAttribute("v", PROTOCOL_VERSION)
         }
         runCatching { manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, registration) }
+            .onFailure { AppLog.warn("nsd registerService failed: ${it.javaClass.simpleName}") }
         runCatching { manager.discoverServices(SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, browsing) }
+            .onFailure { AppLog.warn("nsd discoverServices failed: ${it.javaClass.simpleName}") }
     }
 
     fun stop() {
         stopped = true
         pending.clear()
         runCatching { manager?.unregisterService(registration) }
+            .onFailure { AppLog.warn("nsd unregisterService failed: ${it.javaClass.simpleName}") }
         runCatching { manager?.stopServiceDiscovery(browsing) }
+            .onFailure { AppLog.warn("nsd stopServiceDiscovery failed: ${it.javaClass.simpleName}") }
     }
 
     @Suppress("DEPRECATION")

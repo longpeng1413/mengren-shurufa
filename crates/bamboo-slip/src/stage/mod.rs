@@ -49,6 +49,107 @@ impl Stage {
         }
     }
 
+    /// 上一帧挂了浮层时不能只平移已有节点，要整棵重建。
+    pub(crate) fn has_overlays(&self) -> bool {
+        self.last
+            .as_ref()
+            .is_some_and(|retained| retained.scene.has_overlays())
+    }
+
+    pub(crate) fn shift_scroll(
+        &mut self,
+        motion: crate::ui::response::ScrollMotion,
+    ) -> Result<Option<Vec<crate::scene::Located>>, RenderError> {
+        let Some(retained) = self
+            .last
+            .as_mut()
+            .filter(|last| last.transitions.is_empty() && last.animated.is_empty())
+        else {
+            return Ok(None);
+        };
+        for (node, offset) in std::iter::once(motion.content).chain(motion.thumb) {
+            retained.scene.translate(node, offset);
+        }
+        let keyed = retained.scene.keyed(retained.root)?;
+        for keyed in keyed {
+            retained
+                .placements
+                .insert(keyed.key.clone(), keyed.placement);
+            retained.anchors.insert(keyed.key, keyed.anchor);
+        }
+        retained.scene.paint_order(retained.root).map(Some)
+    }
+
+    pub(crate) fn repaint_micro(
+        &mut self,
+        caret: Option<bool>,
+        hover: Vec<(NodeId, crate::color::Color)>,
+        scrolled: bool,
+        now: Instant,
+    ) -> Result<Option<Painted>, RenderError> {
+        if !hover.is_empty()
+            && let Some(retained) = self.last.as_mut()
+        {
+            let mut hovered = std::collections::HashSet::new();
+            for (node, color) in hover {
+                retained.scene.repaint_color(node, color);
+                hovered.insert(node);
+            }
+            let keyed = retained.scene.keyed(retained.root)?;
+            let hovered_keys: std::collections::HashSet<String> = keyed
+                .iter()
+                .filter(|keyed| hovered.contains(&keyed.node))
+                .map(|keyed| keyed.key.clone())
+                .collect();
+            let (compat, scale) = (retained.compat, retained.scale);
+            let animations = self.transitions(&keyed, compat, scale, now);
+            if let Some(retained) = self.last.as_mut() {
+                // 只换本次变色的那几个 key：其余节点在播的开关、弹层、滚动条动画保持原进度。
+                let replaced: Vec<_> = retained
+                    .transitions
+                    .iter()
+                    .filter(|transition| hovered_keys.contains(&transition.key))
+                    .map(|transition| transition.node)
+                    .collect();
+                for node in replaced {
+                    retained.scene.set_placed(node, None);
+                }
+                retained
+                    .transitions
+                    .retain(|transition| !hovered_keys.contains(&transition.key));
+                retained.transitions.extend(
+                    animations
+                        .into_iter()
+                        .filter(|transition| hovered_keys.contains(&transition.key)),
+                );
+                for keyed in keyed {
+                    retained.placements.insert(keyed.key, keyed.placement);
+                }
+            }
+            return self.repaint_carets(caret, true, now);
+        }
+        self.repaint_carets(caret, scrolled, now)
+    }
+
+    fn repaint_carets(
+        &mut self,
+        visible: Option<bool>,
+        repaint: bool,
+        now: Instant,
+    ) -> Result<Option<Painted>, RenderError> {
+        let Some(mut retained) = self.last.take() else {
+            return Ok(None);
+        };
+        let caret = visible.is_some_and(|visible| retained.scene.show_carets(visible));
+        let result = if repaint || caret {
+            self.paint_retained(&mut retained, now).map(Some)
+        } else {
+            Ok(None)
+        };
+        self.last = Some(retained);
+        result
+    }
+
     /// 建树、布局、量字都要用它。
     pub fn text(&mut self) -> &mut TextPainter {
         &mut self.text
@@ -161,3 +262,6 @@ impl Stage {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -104,12 +104,19 @@ impl Session {
         }
     }
 
-    /// 输入框换了或键盘收起：丢掉组句、断开上文、学习数据落盘。
+    /// 输入框换了或键盘收起：丢掉组句、断开上文、把学习数据异步交由后台持久化队列落盘（不阻塞主线程，私密态零入队）。
     pub fn reset(&mut self) {
-        self.engine.clear();
-        self.engine.break_chain();
+        let was_private = self.engine.is_private();
+        if was_private {
+            self.engine.discard_input();
+        } else {
+            self.engine.clear();
+            self.engine.break_chain();
+        }
         self.engine.note_displayed(std::iter::empty());
-        self.engine.flush_learning();
+        if !was_private {
+            self.engine.flush_learning();
+        }
         self.candidates.items.clear();
         self.preedit.clear();
         self.preedit_cursor = 0;
@@ -120,6 +127,14 @@ impl Session {
         if let Some(kana) = &mut self.kana {
             kana.clear();
         }
+    }
+
+    /// 销毁会话或导出/清空前同步等待后台持久化队列刷盘。
+    pub fn flush_blocking(&mut self) {
+        if !self.engine.is_private() {
+            self.engine.flush_learning();
+        }
+        qingjian_learning::flush_blocking();
     }
 
     fn refresh(&mut self, commit: String) -> Frame {

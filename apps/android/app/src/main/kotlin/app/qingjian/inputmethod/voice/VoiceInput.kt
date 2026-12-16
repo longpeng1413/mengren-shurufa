@@ -14,6 +14,8 @@ import app.qingjian.inputmethod.panel.VoicePanel
 class VoiceInput(private val context: Context, private val engine: Engine, private val host: Host) :
     VoiceRecognizer.Listener, VoicePanel.Actions {
     interface Host {
+        val voiceBlocked: Boolean
+
         /** 盖上语音面板，点它的各块接回 [actions]；键盘没建起来时为 null。 */
         fun openVoicePanel(actions: VoicePanel.Actions): VoicePanel?
 
@@ -59,6 +61,7 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
 
     /** 开始说话；[holding] 是按着空格说。返回开没开起来：不能用、要先申请权限都是 false。 */
     fun start(holding: Boolean): Boolean {
+        if (host.voiceBlocked) return false
         if (active) return true
         val picked = pick()
         if (!picked.available) {
@@ -115,7 +118,7 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
     override fun onCancel() {
         val recognizer = recognizer ?: return
         recognizer.cancel()
-        host.composeVoice("")
+        if (!host.voiceBlocked) host.composeVoice("")
         end()
     }
 
@@ -130,7 +133,7 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
     }
 
     override fun onPartial(text: String) {
-        if (!active) return
+        if (!active || host.voiceBlocked) return
         if (ClipboardSync.voiceCastEnabled(context)) {
             panel?.castPreview = text
         } else {
@@ -139,6 +142,11 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
     }
 
     override fun onFinal(text: String) {
+        if (!active) return
+        if (host.voiceBlocked) {
+            end()
+            return
+        }
         val then = after
         val casting = ClipboardSync.voiceCastEnabled(context)
         end()
@@ -162,6 +170,11 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
     }
 
     override fun onError(message: String) {
+        if (!active) return
+        if (host.voiceBlocked) {
+            end()
+            return
+        }
         host.composeVoice("")
         end()
         host.toast(message)

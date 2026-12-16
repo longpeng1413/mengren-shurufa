@@ -113,3 +113,6 @@ delivery_unconfirmed = "Private delivery not confirmed"
 title = "Custom phrases"
 sync = "Sync now"
 empty = "Add phrases in settings or sync from paired devices"
+
+[voice]
+cast_failed = "Remote voice not delivered: no online paired device accepted the text"

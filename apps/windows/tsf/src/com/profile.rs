@@ -12,7 +12,7 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{GUID, Interface, Result, implement};
 
-use qingjian_platform::protocol::SessionId;
+use qingjian_ipc::protocol::SessionId;
 
 use super::log::log;
 use crate::client::EngineClient;
@@ -22,18 +22,16 @@ use crate::client::pipe::connect_default;
 struct ProfileSink {
     /// 通知里带的会话标识（Server 只当信号，不查会话）。
     session: SessionId,
+
+    _module_ref: crate::com::module_ref::ModuleRefGuard,
 }
 
 impl ProfileSink {
     fn new(session: SessionId) -> Self {
-        super::lock_module();
-        Self { session }
-    }
-}
-
-impl Drop for ProfileSink {
-    fn drop(&mut self) {
-        super::unlock_module();
+        Self {
+            session,
+            _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+        }
     }
 }
 
@@ -48,24 +46,26 @@ impl ITfInputProcessorProfileActivationSink_Impl for ProfileSink_Impl {
         _hkl: HKL,
         dwflags: u32,
     ) -> Result<()> {
-        // 青简自己被停用（切走、应用退出）也会来一次，不带 ACTIVE，不管它；只认「别的 profile 被激活」
-        let ours = dwprofiletype == TF_PROFILETYPE_INPUTPROCESSOR
-            && unsafe { *clsid } == super::CLSID_QINGJIAN;
-        if dwflags & TF_IPSINK_FLAG_ACTIVE != 0 && !ours {
-            let sent = connect_default()
-                .map_err(|e| e.to_string())
-                .and_then(|stream| {
-                    EngineClient::notify_ime_switched(stream, self.session)
-                        .map_err(|e| e.to_string())
-                });
-            match sent {
-                Ok(()) => log("切到别的输入法或键盘布局，已通知 Server 收状态条"),
-                Err(error) => log(&format!(
-                    "切到别的输入法或键盘布局，通知 Server 失败: {error}"
-                )),
+        crate::com::ffi::ffi_guard_result(|| {
+            // 青简自己被停用（切走、应用退出）也会来一次，不带 ACTIVE，不管它；只认「别的 profile 被激活」
+            let ours = dwprofiletype == TF_PROFILETYPE_INPUTPROCESSOR
+                && unsafe { crate::com::ffi::read_guid(clsid)? } == super::CLSID_QINGJIAN;
+            if dwflags & TF_IPSINK_FLAG_ACTIVE != 0 && !ours {
+                let sent = connect_default()
+                    .map_err(|e| e.to_string())
+                    .and_then(|stream| {
+                        EngineClient::notify_ime_switched(stream, self.session)
+                            .map_err(|e| e.to_string())
+                    });
+                match sent {
+                    Ok(()) => log("切到别的输入法或键盘布局，已通知 Server 收状态条"),
+                    Err(error) => log(format_args!(
+                        "切到别的输入法或键盘布局，通知 Server 失败: {error}"
+                    )),
+                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }
 

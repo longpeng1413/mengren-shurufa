@@ -185,12 +185,53 @@ fn explicit_discard_removes_private_history_and_saved_input_state() {
 }
 
 #[test]
-fn reporting_privacy_after_first_frame_does_not_discard_that_frame() {
+fn leaving_private_discards_the_frame_even_when_entry_kept_it() {
     let mut engine = engine();
     engine.set_input("k");
     engine.query().unwrap();
     engine.set_private(true);
     assert_eq!(engine.composition().text(), "k");
     engine.set_private(false);
-    assert_eq!(engine.composition().text(), "k");
+    assert!(engine.composition().is_empty());
+}
+
+#[test]
+fn private_commits_do_not_retain_user_input() {
+    let meter = Arc::new(Mutex::new(Vec::new()));
+    let mut engine = engine().with_usage_meter(Box::new(super::MemoryMeter(meter.clone())));
+    engine.set_private(true);
+    engine.set_full_width_punctuation(true);
+    pick(&mut engine, "kaifa", "开发");
+    engine.note_passthrough('S');
+    assert_eq!(engine.punctuate(','), Some("，"));
+    assert!(engine.history().is_empty());
+    assert!(engine.passthrough_pending.is_empty());
+    assert!(meter.lock().expect("usage meter").is_empty());
+    assert!(engine.recent_commits.is_empty());
+    assert!(engine.chain.previous().is_none());
+    assert!(engine.chain.buffer_key().is_empty());
+
+    engine.set_private(false);
+    pick(&mut engine, "kaifa", "开发");
+    assert!(!engine.history().is_empty());
+    assert_eq!(meter.lock().expect("usage meter").len(), 1);
+    assert!(!engine.recent_commits.is_empty());
+}
+
+#[test]
+fn restoring_a_public_session_keeps_its_input_and_drops_private_input() {
+    let mut engine = engine();
+    let mut public = EngineSession::default();
+    engine.set_input("kaifa");
+    engine.swap_session(&mut public);
+
+    engine.set_private(true);
+    engine.set_input("secret");
+    engine.swap_session(&mut public);
+    engine.set_private(false);
+    assert_eq!(engine.composition().text(), "kaifa");
+
+    engine.swap_session(&mut public);
+    assert!(engine.is_private());
+    assert!(engine.composition().is_empty());
 }

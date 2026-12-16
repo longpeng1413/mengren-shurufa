@@ -65,7 +65,7 @@ pub(super) const LAN_CONNECT_TIMEOUT: Duration = Duration::from_millis(450);
 pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 常驻加密长连接读超时：配合 15 秒心跳保活检测半开断线。
-pub(super) const PERSISTENT_IO_TIMEOUT: Duration = Duration::from_secs(45);
+pub(super) const PERSISTENT_IO_TIMEOUT: Duration = Duration::from_secs(25);
 
 pub struct SyncService {
     shared: Arc<Shared>,
@@ -168,6 +168,13 @@ impl SyncService {
         let _ = self.commands.send(Command::SyncAll);
     }
 
+    /// 本机自定义短语变了：只唤醒短语通道，不顺手把剪贴板也标脏。
+    pub fn notify_phrases_changed(&self) {
+        self.shared
+            .sessions
+            .broadcast(&self.shared, || session::PeerCmd::PushPhrases);
+    }
+
     /// 切回前台或弹出键盘时主动唤醒双向同步。
     pub fn poke(&self) {
         self.shared
@@ -252,7 +259,7 @@ impl SyncService {
     pub fn reconnect_all(&self) {
         self.shared
             .sessions
-            .broadcast(&self.shared, || session::PeerCmd::AddressUpdated);
+            .broadcast(&self.shared, || session::PeerCmd::Reconnect);
         scan::start(self.shared.clone(), self.commands.clone());
     }
 
@@ -351,6 +358,7 @@ pub(super) fn broadcast_voice_text(shared: &Arc<Shared>, text: String) -> usize 
     if text.trim().is_empty() {
         return 0;
     }
+    shared.sessions.sync_peers(shared);
     let peers = lock(&shared.book).peers().to_vec();
     if peers.is_empty() {
         return 0;
@@ -365,7 +373,7 @@ pub(super) fn broadcast_voice_text(shared: &Arc<Shared>, text: String) -> usize 
                     shared
                         .sessions
                         .try_send_voice_text(shared, id, body)
-                        .and_then(|rx| rx.recv_timeout(Duration::from_secs(2)).ok())
+                        .and_then(|rx| rx.recv_timeout(Duration::from_secs(3)).ok())
                         .unwrap_or(false)
                 })
             })

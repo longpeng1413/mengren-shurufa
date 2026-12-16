@@ -10,6 +10,8 @@ internal object Native {
     external fun clipboardSyncPrivateSend(text: String): Boolean
     external fun clipboardSyncPrivateState(enabled: Boolean, available: Boolean)
     external fun clipboardSyncPrivateTake(): String?
+    external fun clipboardSyncPrivatePeek(): String?
+    external fun clipboardSyncPrivateConsume(id: Long): Boolean
     external fun clipboardSyncPrivateClear()
     external fun clipboardSyncPrivatePending(): Boolean
     external fun clipboardAddImageFile(userDir: String, path: String, extension: String, limit: Int): Boolean
@@ -98,8 +100,8 @@ internal object Native {
 
     external fun reset(handle: Long)
 
-    /** 画最新一帧的候选条，返回尺寸与可点区域的 JSON；[highlighted] 为负不高亮，[visibleWidth] 以内的候选记成看到过（生词本次数）。画不出来返回 null。 */
-    external fun renderStrip(handle: Long, highlighted: Int, scale: Float, dark: Boolean, visibleWidth: Int, padding: Float): String?
+    /** 画最新一帧候选条的视口切片，返回尺寸、总宽、窗口偏移与可点区域的 JSON；[highlighted] 为负不高亮，[visibleWidth] 与 [scrollX] 共同界定当前可见与预渲染窗口。画不出来返回 null。 */
+    external fun renderStrip(handle: Long, highlighted: Int, scale: Float, dark: Boolean, visibleWidth: Int, scrollX: Int, padding: Float): String?
 
     /** 候选条换主题（内置主题 id）与字号档（[textScale] 是候选字与译文一起的倍数）。 */
     external fun setAppearance(handle: Long, theme: String, textScale: Float)
@@ -140,8 +142,14 @@ internal object Native {
     /** 本机剪贴板内容变了，推给在线的设备。 */
     external fun clipboardSyncChanged()
 
+    /** 本机自定义短语变了，只推短语。 */
+    external fun clipboardSyncPhrasesChanged()
+
     /** 切回前台或弹出键盘时主动唤醒双向同步。 */
     external fun clipboardSyncPoke()
+
+    /** 网络切换后主动探活并重建常驻连接。 */
+    external fun clipboardSyncReconnect()
 
     /** 将本机语音文字直输到当前在线的已配对设备，返回送达台数。 */
     external fun clipboardSyncVoiceSend(text: String): Int
@@ -265,6 +273,9 @@ internal object Native {
 
     /** Rust 侧的识别方（云端、离线模型）能不能用。 */
     external fun voiceAvailable(handle: Long): Boolean
+
+    /** 后台轻量触发离线模型静默预热（已加载或未配置时零开销返回）。 */
+    external fun voiceWarmup()
 
     /** Rust 侧识别开始一段；之后交的录音是 [sampleRate] 的单声道 16 位 PCM。 */
     external fun voiceStart(handle: Long, sampleRate: Int)

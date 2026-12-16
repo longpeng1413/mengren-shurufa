@@ -9,13 +9,17 @@ use super::{Composed, marked_parts};
 use crate::dispatch::Router;
 
 impl Router {
-    /// 按当前状态生成一帧：翻译评审优先；没在组句给空帧；否则给高亮所在的那一页。
+    /// 直接由已生成的未降级自绘帧派生发往 DLL 的协议帧，避免同一拍重复执行 `raw_frame()` 与 `annotate()`。
     /// 焦点会话的 DLL 比 Server 老时按老协议降级（见 [`Self::downgrade_for_old_dll`]）。
-    pub(in crate::dispatch) fn current_frame(&self) -> Frame {
-        let mut frame = self.raw_frame();
+    pub(in crate::dispatch) fn dll_frame_from(&self, mut frame: Frame) -> Frame {
         self.show_typed_keys(&mut frame);
         self.downgrade_for_old_dll(&mut frame);
         frame
+    }
+
+    #[cfg(test)]
+    pub(in crate::dispatch) fn current_frame(&self) -> Frame {
+        self.dll_frame_from(self.self_drawn_frame())
     }
 
     /// 给 DLL 的帧只管应用输入框：双拼「输入框显示原始按键」开着时换成敲的键，拼音行由 Server 自绘照旧全拼。

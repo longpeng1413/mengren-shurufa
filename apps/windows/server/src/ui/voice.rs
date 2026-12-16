@@ -56,6 +56,7 @@ pub(super) struct VoiceView {
 /// 语音面板窗口。
 pub(super) struct VoiceWindow {
     hwnd: HWND,
+    surface: layered::Surface,
     view: RefCell<VoiceView>,
     visible: std::cell::Cell<bool>,
 }
@@ -86,6 +87,7 @@ impl VoiceWindow {
         };
         Ok(Self {
             hwnd,
+            surface: layered::Surface::default(),
             view: RefCell::new(VoiceView::default()),
             visible: std::cell::Cell::new(false),
         })
@@ -145,7 +147,7 @@ impl VoiceWindow {
             corner_radius: (RADIUS as f32 * scale) as i32,
             paint: &paint,
         };
-        if let Err(error) = layered::composite(self.hwnd, &layered) {
+        if let Err(error) = layered::composite(&self.surface, self.hwnd, &layered) {
             tracing::warn!(%error, "语音面板重画失败");
         }
     }
@@ -302,12 +304,14 @@ fn utf16(text: &str) -> Vec<u16> {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    // 不抢焦点：鼠标命中一律交给应用。
-    if msg == WM_MOUSEACTIVATE {
-        return LRESULT(windows::Win32::UI::WindowsAndMessaging::MA_NOACTIVATE as isize);
-    }
-    // SAFETY: 窗口过程参数由系统传入，原样转发给默认处理。
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    qingjian_platform::ffi::guard(LRESULT(0), || {
+        // 不抢焦点：鼠标命中一律交给应用。
+        if msg == WM_MOUSEACTIVATE {
+            return LRESULT(windows::Win32::UI::WindowsAndMessaging::MA_NOACTIVATE as isize);
+        }
+        // SAFETY: 窗口过程参数由系统传入，原样转发给默认处理。
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    })
 }
 
 #[cfg(test)]

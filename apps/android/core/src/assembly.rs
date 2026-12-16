@@ -104,11 +104,15 @@ pub(crate) fn load_translator(
     }
     match Glossary::from_path(language, &path) {
         Ok(bundled) => {
+            qingjian_learning::flush_blocking();
             let personal = PersonalGlossary::open(
                 language,
                 user_dir.join(format!("user-glossary-{}.tsv", language.code())),
             );
-            Some(Box::new(LayeredTranslator::new(bundled, personal)))
+            Some(Box::new(
+                LayeredTranslator::new(bundled, personal)
+                    .with_async_persistence(qingjian_learning::write_atomic_async),
+            ))
         }
         Err(error) => {
             tracing::warn!(%error, language = language.code(), "释义表加载失败");

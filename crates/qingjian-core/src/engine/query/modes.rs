@@ -18,7 +18,9 @@ impl Engine {
         let mut items = if shortcut::is_generated_keyword(body) {
             self.generated_candidates(body)
         } else {
-            shortcut::candidates(scope, self.modes().expression, &jiff::Zoned::now())
+            shortcut::candidates_lazy(scope, self.modes().expression, || {
+                self.with_query_now(Clone::clone)
+            })
         };
         if let Some(candidate) = self.english_word_candidate(scope) {
             items.push(candidate);
@@ -235,7 +237,9 @@ impl Engine {
     fn generated_candidates(&self, keyword: &str) -> Vec<Candidate> {
         let mut cache = self.generated_forms.borrow_mut();
         if cache.as_ref().is_none_or(|(cached, _)| cached != keyword) {
-            let forms = shortcut::generated_forms(keyword, &jiff::Zoned::now()).unwrap_or_default();
+            let forms =
+                shortcut::generated_forms_lazy(keyword, || self.with_query_now(Clone::clone))
+                    .unwrap_or_default();
             *cache = Some((keyword.to_owned(), forms));
         }
         let forms = cache

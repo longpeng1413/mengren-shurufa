@@ -4385,7 +4385,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "qingjian-android"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "bamboo-slip-i18n",
  "jiff",
@@ -4449,7 +4449,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-clipboard-app"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "arboard",
  "bamboo-slip",
@@ -4465,6 +4465,7 @@ dependencies = [
  "qingjian-clipboard",
  "qingjian-clipboard-sync",
  "qingjian-code",
+ "qingjian-ipc",
  "qingjian-learning",
  "qingjian-platform",
  "resvg",
@@ -4482,6 +4483,7 @@ version = "0.1.1"
 dependencies = [
  "if-addrs",
  "mdns-sd",
+ "polling",
  "qingjian-learning",
  "rustls",
  "serde",
@@ -4516,12 +4518,14 @@ dependencies = [
  "jiff",
  "qingjian-code",
  "qingjian-dictionary",
+ "qingjian-ipc",
  "serde",
  "thiserror 2.0.21",
  "toml",
  "tracing",
  "uuid",
  "vi",
+ "zeroize",
 ]
 
 [[package]]
@@ -4581,6 +4585,19 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "qingjian-ipc"
+version = "0.1.1"
+dependencies = [
+ "bamboo-slip-i18n",
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+ "windows",
 ]
 
 [[package]]
@@ -4703,10 +4720,10 @@ name = "qingjian-platform"
 version = "0.1.1"
 dependencies = [
  "bamboo-slip-i18n",
- "libc",
  "qingjian-core",
  "qingjian-dictionary",
  "qingjian-format",
+ "qingjian-ipc",
  "qingjian-predict",
  "serde",
  "serde_json",
@@ -4725,6 +4742,7 @@ dependencies = [
  "base64 0.23.1",
  "jiff",
  "jsonwebtoken",
+ "percent-encoding",
  "qingjian-core",
  "reqwest",
  "rustls",
@@ -4768,7 +4786,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-settings"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "bamboo-slip",
  "bamboo-slip-i18n",
@@ -4873,7 +4891,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-server"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "bamboo-slip-i18n",
  "dotenvy",
@@ -4904,7 +4922,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-translator"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "bamboo-slip-i18n",
  "dotenvy",
@@ -4923,10 +4941,10 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-tsf"
-version = "0.6.5"
+version = "0.6.6"
 dependencies = [
  "qingjian-core",
- "qingjian-platform",
+ "qingjian-ipc",
  "qingjian-windows-server",
  "thiserror 2.0.21",
  "windows",

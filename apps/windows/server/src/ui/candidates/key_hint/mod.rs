@@ -27,6 +27,7 @@ static CLASS: WindowClass = WindowClass::new();
 
 pub(super) struct KeyHintWindow {
     hwnd: HWND,
+    surface: layered::Surface,
 
     /// 键盘用自己的渲染器：与候选窗共用会打断候选窗的过渡动画。第一次显示时才建（加载字体库要几十毫秒，
     /// 不开键位提示的人不花这个钱）；建不成为 `Some(None)`，不再试。
@@ -70,6 +71,7 @@ impl KeyHintWindow {
         };
         Ok(Self {
             hwnd,
+            surface: layered::Surface::default(),
             renderer: RefCell::new(None),
             roots: RefCell::new(None),
             side: Cell::new(None),
@@ -129,7 +131,9 @@ impl KeyHintWindow {
         self.side.set(Some(side));
         let position = (x - rendered.content_x as i32, y - rendered.content_y as i32);
         let alpha = (view.opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
-        if layered::present_with_alpha(self.hwnd, &rendered.pixmap, position, alpha).is_ok() {
+        if layered::present_with_alpha(&self.surface, self.hwnd, &rendered.pixmap, position, alpha)
+            .is_ok()
+        {
             let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNA) };
         } else {
             self.hide();
@@ -171,5 +175,7 @@ fn new_renderer(theme: &Theme) -> Option<Renderer> {
 
 /// 分层窗口无需 `WM_PAINT`，鼠标也穿透，全交默认处理。
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    qingjian_platform::ffi::guard(LRESULT(0), || unsafe {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    })
 }

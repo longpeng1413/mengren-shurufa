@@ -41,7 +41,7 @@ impl Q8Matrix {
 
     /// `weight` 是行优先的 `rows × cols`；`cols` 不是 [`BLOCK`] 的倍数时返回 `None`。
     pub fn quantize(weight: &[f32], rows: usize, cols: usize) -> Option<Self> {
-        if !cols.is_multiple_of(BLOCK) || weight.len() != rows * cols {
+        if !cols.is_multiple_of(BLOCK) || rows.checked_mul(cols)? != weight.len() {
             return None;
         }
         let mut weights = Vec::with_capacity(weight.len());
@@ -72,11 +72,23 @@ impl Q8Matrix {
     /// `x`（行优先 `m × cols`）乘权重的转置，返回行优先的 `m × rows`。
     /// 每行权重先还原成 f32 放进一行的缓冲，`m` 行输入共用它；再按输出列分块并行，算成 `rows × m` 后转回来。
     pub fn matmul(&self, x: &[f32], m: usize) -> Vec<f32> {
+        if m == 0 || self.rows == 0 {
+            return Vec::new();
+        }
+        assert_eq!(
+            m.checked_mul(self.cols),
+            Some(x.len()),
+            "invalid Q8 input shape"
+        );
+        let output_len = m
+            .checked_mul(self.rows)
+            .expect("Q8 output dimensions overflow");
+        let chunk_len = self.rows.min(ROWS_PER_TASK) * m;
         let blocks = self.cols / BLOCK;
         let (dequantize, dot) = kernels();
-        let mut transposed = vec![0f32; self.rows * m];
+        let mut transposed = vec![0f32; output_len];
         transposed
-            .par_chunks_mut(ROWS_PER_TASK * m)
+            .par_chunks_mut(chunk_len)
             .enumerate()
             .for_each(|(task, out)| {
                 let mut row_values = vec![0f32; self.cols];
@@ -92,7 +104,7 @@ impl Q8Matrix {
                     }
                 }
             });
-        let mut result = vec![0f32; m * self.rows];
+        let mut result = vec![0f32; output_len];
         for (row, column) in transposed.chunks_exact(m).enumerate() {
             for (i, &v) in column.iter().enumerate() {
                 result[i * self.rows + row] = v;
@@ -145,12 +157,16 @@ mod avx2 {
 
     /// 只经 `kernels` 在查过 AVX2 与 FMA 之后取用。
     pub(super) fn dequantize_checked(w: &[i8], scales: &[f32], out: &mut [f32]) {
+        assert_eq!(w.len(), out.len());
+        assert_eq!(scales.len().checked_mul(BLOCK), Some(w.len()));
         // SAFETY：kernels 查过本机支持 AVX2 与 FMA；长度由 matmul 按同一个 cols 切出
         unsafe { dequantize(w, scales, out) }
     }
 
     /// 只经 `kernels` 在查过 AVX2 与 FMA 之后取用。
     pub(super) fn dot_checked(x: &[f32], w: &[f32]) -> f32 {
+        assert_eq!(x.len(), w.len());
+        assert!(x.len().is_multiple_of(BLOCK));
         // SAFETY：同上
         unsafe { dot(x, w) }
     }
@@ -206,6 +222,14 @@ mod avx2 {
 #[cfg(test)]
 mod tests {
     use super::{Q8Matrix, scalar_dequantize, scalar_dot};
+
+    #[test]
+    fn zero_rows_or_empty_batch_return_empty() {
+        let matrix = Q8Matrix::quantize(&[0.0; 32], 1, 32).expect("valid matrix");
+        assert!(matrix.matmul(&[], 0).is_empty());
+        let empty = Q8Matrix::quantize(&[], 0, 32).expect("zero-row matrix");
+        assert!(empty.matmul(&[0.0; 32], 1).is_empty());
+    }
 
     /// 量化后的乘积与 f32 相差在量化误差内；快速路径与标量路径一致。
     #[test]

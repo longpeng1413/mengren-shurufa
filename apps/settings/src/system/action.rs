@@ -232,9 +232,11 @@ fn export_logs(config: &Path) -> Result<PathBuf, String> {
     let staging = std::env::temp_dir().join("qingjian-export");
     std::fs::create_dir_all(&staging)
         .map_err(|error| tr_args("action.cant_copy_config", &[("error", &error)]))?;
-    if let Ok(text) = std::fs::read_to_string(config) {
+    if let Ok(text) = std::fs::read_to_string(config)
+        && let Some(redacted) = redact_secrets(&text)
+    {
         let copy = staging.join("config.toml");
-        std::fs::write(&copy, redact_secrets(&text))
+        std::fs::write(&copy, redacted)
             .map_err(|error| tr_args("action.cant_copy_config", &[("error", &error)]))?;
         files.push(copy);
     }
@@ -271,19 +273,90 @@ fn export_logs(config: &Path) -> Result<PathBuf, String> {
     Ok(zip)
 }
 
-/// `api_key = "…"` 这样的行抹掉值；`api_key_env` 写的是变量名，不抹。
-fn redact_secrets(text: &str) -> String {
-    text.lines()
-        .map(|line| {
-            let trimmed = line.trim_start();
-            if trimmed.starts_with("api_key") && !trimmed.starts_with("api_key_env") {
-                "api_key = \"<已抹掉>\"".to_owned()
-            } else {
-                line.to_owned()
+/// 重建文档以丢弃注释与原始格式中的内容；无法解析时不附配置。
+fn redact_secrets(text: &str) -> Option<String> {
+    let source = text.parse::<toml_edit::DocumentMut>().ok()?;
+    let mut document = toml_edit::DocumentMut::new();
+    for (key, item) in clean_table(source.as_table()).into_iter() {
+        document.insert(&key, item);
+    }
+    Some(document.to_string())
+}
+
+fn clean_table(table: &dyn toml_edit::TableLike) -> toml_edit::Table {
+    use toml_edit::{ArrayOfTables, Item, Table, Value};
+
+    let mut clean = Table::new();
+    for (key, item) in table.iter() {
+        let name = key.to_ascii_lowercase();
+        if name == "custom_phrases"
+            || ["key", "secret", "token", "password"]
+                .iter()
+                .any(|part| name.contains(part))
+        {
+            continue;
+        }
+        let sanitized = match item {
+            Item::None => continue,
+            Item::Value(Value::String(proxy)) if name == "proxy" => {
+                if proxy.value().is_empty() {
+                    Item::Value(Value::from(""))
+                } else {
+                    let Some(url) = clean_proxy(proxy.value()) else {
+                        continue;
+                    };
+                    Item::Value(Value::from(url))
+                }
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            Item::Value(_) if name == "proxy" => continue,
+            Item::Value(value) => Item::Value(clean_value(value)),
+            Item::Table(table) => Item::Table(clean_table(table)),
+            Item::ArrayOfTables(tables) => {
+                let mut result = ArrayOfTables::new();
+                for table in tables.iter() {
+                    result.push(clean_table(table));
+                }
+                Item::ArrayOfTables(result)
+            }
+        };
+        clean.insert(key, sanitized);
+    }
+    clean
+}
+
+fn clean_value(value: &toml_edit::Value) -> toml_edit::Value {
+    use toml_edit::{Array, InlineTable, Value};
+
+    match value {
+        Value::String(value) => Value::from(value.value().as_str()),
+        Value::Integer(value) => Value::from(*value.value()),
+        Value::Float(value) => Value::from(*value.value()),
+        Value::Boolean(value) => Value::from(*value.value()),
+        Value::Datetime(value) => Value::from(*value.value()),
+        Value::Array(values) => {
+            let mut clean = Array::new();
+            for value in values.iter() {
+                clean.push(clean_value(value));
+            }
+            Value::Array(clean)
+        }
+        Value::InlineTable(table) => {
+            let mut clean = InlineTable::new();
+            for (key, item) in clean_table(table).into_iter() {
+                if let Ok(value) = item.into_value() {
+                    clean.insert(&key, value);
+                }
+            }
+            Value::InlineTable(clean)
+        }
+    }
+}
+
+fn clean_proxy(source: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse(source).ok()?;
+    url.set_password(None).ok()?;
+    url.set_username("").ok()?;
+    Some(url.into())
 }
 
 fn desktop() -> Option<PathBuf> {
@@ -333,4 +406,31 @@ fn clear_input_log() -> Result<(), String> {
     std::fs::File::create(&path)
         .map(drop)
         .map_err(|error| tr_args("action.clear_failed", &[("error", &error)]))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn diagnostic_config_removes_nested_credentials_and_phrases() {
+        let source = r#"
+# private comment
+proxy = "https://user:pass@example.com:8443"
+records = [{ password = "fixture-password", enabled = true }]
+[voice]
+api_key = "fixture-voice"
+[predict.youdao]
+secret = "fixture-youdao"
+[[custom_phrases]]
+text = "fixture-phrase"
+[[custom_phrases]]
+text = "fixture-other-phrase"
+"#;
+        let clean = super::redact_secrets(source).expect("valid diagnostic config");
+        for excluded in ["fixture-", "custom_phrases", "user:pass", "private comment"] {
+            assert!(!clean.contains(excluded), "{clean}");
+        }
+        assert!(clean.contains("https://example.com:8443"));
+        assert!(clean.contains("enabled = true"));
+        assert!(super::redact_secrets("broken = [").is_none());
+    }
 }

@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use crate::peers::hex;
 
 pub use kind::RecordKind;
-pub use stamp::Stamp;
+pub use stamp::{MAX_FUTURE_SKEW_MS, Stamp, clamp_future_time};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Record {

@@ -36,7 +36,7 @@ impl Grid {
     pub fn column_ems(layout: &CandidateLayout) -> Vec<f32> {
         let columns = layout.page_size();
         let mut widths = vec![0.0_f32; columns];
-        for (i, cell) in layout.cells().iter().enumerate() {
+        for (i, cell) in layout.cells().into_iter().enumerate() {
             let Some(candidate) = cell.candidate() else {
                 continue;
             };
@@ -289,5 +289,42 @@ mod tests {
         assert!(grid.scroll(&layout, 17, 100).is_some());
         assert_eq!(grid.top(), 20 - GRID_ROWS);
         assert_eq!(grid.scroll(&layout, 97, 1), None);
+    }
+    #[test]
+    fn widths_follow_the_same_cells_as_cloud_pages() {
+        let mut layout = layout(30, 6);
+        layout.local_mut()[3].kind = CandidateKind::Custom(4);
+        let suggestion = Candidate {
+            text: "ABC".into(),
+            ..layout.local()[0].clone()
+        };
+        for first in [false, true] {
+            if first {
+                layout.set_cloud_first(vec![suggestion.clone()]);
+            } else {
+                layout.set_cloud(vec![suggestion.clone()]);
+            }
+            let cells = layout.cells();
+            let mut expected = vec![0.0_f32; layout.page_size()];
+            for (i, cell) in cells.iter().enumerate() {
+                if let Some(item) = cell.candidate() {
+                    let size = item
+                        .text
+                        .chars()
+                        .map(|c| if c.is_ascii() { super::NARROW_EMS } else { 1.0 })
+                        .sum::<f32>()
+                        + if matches!(cell, crate::candidate::layout::Cell::Cloud(_)) {
+                            super::CLOUD_EMS
+                        } else {
+                            0.0
+                        };
+                    expected[i % 6] = expected[i % 6].max(size.min(MAX_CELL_EMS));
+                }
+            }
+            assert_eq!(Grid::column_ems(&layout), expected);
+            for (page, row) in cells.chunks(6).enumerate() {
+                assert_eq!(layout.page(page), row);
+            }
+        }
     }
 }

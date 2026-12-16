@@ -87,6 +87,7 @@ Windows 用户配置与短语仍在 `%APPDATA%\Qingjian`；独立剪贴板数据
 | `phrases.json` | Android 本机自定义短语；可带输入码和分组 |
 | `phrase-sync.json` | 两端自定义短语同步收件箱，持久保存，包含文本 |
 | `phrase-sync-hidden.json` | 本机隐藏标记，防止已删短语从旧快照重新出现 |
+| `phrase-sync-v2.json` | 新版短语同步状态，含修改时刻与删除墓碑；旧隐藏记录在首次读取时无损迁移进来 |
 | Windows 的 `config.toml` 中自定义短语 | 本机编辑保存的带码短语，与同步收件箱合并使用 |
 | Android 的 `clipboard.jsonl` 与图片目录 | 普通历史与图片；高级页学习数据导出不包含普通剪贴板历史 |
 | `clipboard-import/` | Android 普通图片导入暂存，任务结束与下次启动清理受管残留 |

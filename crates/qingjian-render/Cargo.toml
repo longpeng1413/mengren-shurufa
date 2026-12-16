@@ -6,6 +6,10 @@ edition.workspace = true
 license = "GPL-3.0-or-later OR LicenseRef-Qingjian-Commercial"
 repository.workspace = true
 
+[features]
+default = ["embedded-theme-images"]
+embedded-theme-images = []
+
 [dependencies]
 bamboo-slip.workspace = true
 thiserror.workspace = true

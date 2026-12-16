@@ -10,30 +10,34 @@ use super::{GUID_DISPLAY_ATTRIBUTE_INPUT, input_attribute};
 
 /// 青简唯一的显示属性描述；用户不可改样式。
 #[implement(ITfDisplayAttributeInfo)]
-pub(super) struct AttributeInfo;
+pub(super) struct AttributeInfo {
+    pub(super) _module_ref: crate::com::module_ref::ModuleRefGuard,
+}
 
 impl ITfDisplayAttributeInfo_Impl for AttributeInfo_Impl {
     fn GetGUID(&self) -> Result<GUID> {
-        Ok(GUID_DISPLAY_ATTRIBUTE_INPUT)
+        crate::com::ffi::ffi_guard_result(|| Ok(GUID_DISPLAY_ATTRIBUTE_INPUT))
     }
 
     fn GetDescription(&self) -> Result<BSTR> {
-        Ok(BSTR::from("青简拼音"))
+        crate::com::ffi::ffi_guard_result(|| Ok(BSTR::from("青简拼音")))
     }
 
     fn GetAttributeInfo(&self, pda: *mut TF_DISPLAYATTRIBUTE) -> Result<()> {
-        if pda.is_null() || !pda.is_aligned() {
-            return Err(E_POINTER.into());
-        }
-        unsafe { pda.write(input_attribute()) };
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| {
+            if pda.is_null() || !pda.is_aligned() {
+                return Err(E_POINTER.into());
+            }
+            unsafe { pda.write(input_attribute()) };
+            Ok(())
+        })
     }
 
     fn SetAttributeInfo(&self, _pda: *const TF_DISPLAYATTRIBUTE) -> Result<()> {
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| Ok(()))
     }
 
     fn Reset(&self) -> Result<()> {
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| Ok(()))
     }
 }

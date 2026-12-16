@@ -138,7 +138,11 @@ impl GlossWorker {
                 if self.suspension.record(&error, Instant::now(), "释义兜底") {
                     self.forget(language, &words);
                 } else {
-                    tracing::warn!(language = language.code(), asked = words.len(), %error, "释义兜底失败");
+                    tracing::warn!(
+                        language = language.code(),
+                        asked = words.len(),
+                        "Gloss lookup failed"
+                    );
                 }
             }
         }

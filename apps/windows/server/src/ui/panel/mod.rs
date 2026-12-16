@@ -63,6 +63,7 @@ thread_local! {
 
 pub(super) struct PanelWindow {
     hwnd: HWND,
+    surface: layered::Surface,
 
     /// 面板用自己的渲染器：与候选窗共用会打断候选窗的过渡动画；系统绘制时也要有。第一次显示时才建，
     /// 建不成为 `Some(None)`，不再试。
@@ -74,6 +75,9 @@ pub(super) struct PanelWindow {
     shared: Rc<Shared>,
 
     visible: Cell<bool>,
+
+    /// 最近一次要显示的内容；主题变化时按它重画，位置留在原处。
+    last: RefCell<Option<PanelFrame>>,
 }
 
 impl PanelWindow {
@@ -113,15 +117,18 @@ impl PanelWindow {
         SHARED.with(|slot| *slot.borrow_mut() = Some(shared.clone()));
         Ok(Self {
             hwnd,
+            surface: layered::Surface::default(),
             renderer: RefCell::new(None),
             painter,
             shared,
             visible: Cell::new(false),
+            last: RefCell::new(None),
         })
     }
 
     /// 画一帧并显示。`anchor` 是光标矩形；没有时第一次摆在鼠标旁，之后留在原处。
     pub(super) fn show(&self, frame: PanelFrame, anchor: Option<RECT>) {
+        *self.last.borrow_mut() = Some(frame.clone());
         let anchor = match anchor {
             Some(rect) => Some(rect),
             None if self.visible.get() => None,
@@ -171,7 +178,7 @@ impl PanelWindow {
             origin.0 - rendered.content_x as i32,
             origin.1 - rendered.content_y as i32,
         );
-        if let Err(error) = layered::present(self.hwnd, &rendered.pixmap, position) {
+        if let Err(error) = layered::present(&self.surface, self.hwnd, &rendered.pixmap, position) {
             tracing::warn!(%error, "symbol panel present failed");
             self.hide();
             return;
@@ -192,11 +199,17 @@ impl PanelWindow {
         end_drag(&self.shared);
     }
 
-    /// 主题换了：新主题的字体要装进面板自己的渲染器。
+    /// 主题换了：新主题的字体装进面板自己的渲染器；开着就按原位置重画一张。
     pub(super) fn theme_changed(&self) {
         let theme = self.theme();
         if let Some(Some(renderer)) = self.renderer.borrow_mut().as_mut() {
             renderer.load_theme_fonts(&theme, system_fonts::family_files);
+        }
+        let frame = self.last.borrow().clone();
+        if self.visible.get()
+            && let Some(frame) = frame
+        {
+            self.show(frame, None);
         }
     }
 
@@ -372,7 +385,7 @@ fn wheel(wparam: WPARAM) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
+    qingjian_platform::ffi::guard(LRESULT(0), || match msg {
         WM_NCHITTEST => hit_test(lparam),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONDOWN => {
@@ -404,5 +417,5 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-    }
+    })
 }

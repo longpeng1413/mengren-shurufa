@@ -2,17 +2,19 @@
 //!
 //! 这不是百度公开的接口，随时可能失效；实测只给中、英、日、韩出声，法德西俄越回 403（2026-11-20）。
 //! 文字按句切成小段，后台线程逐段下载，下好一段就投递给窗口；播放走 MCI（`mpegvideo`），
-//! 可直接设倍速，与系统朗读共用一个档位。音频只落一个临时文件，播完、停止、退出与下次启动时都删掉。
+//! 可直接设倍速，与系统朗读共用一个档位。音频在两个临时文件间轮换，播完、停止、退出与下次启动时都删掉。
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Media::Multimedia::mciSendStringW;
+use windows::Win32::Media::Multimedia::{
+    MCI_NOTIFY_ABORTED, MCI_NOTIFY_FAILURE, MCI_NOTIFY_SUCCESSFUL,
+};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-use windows::core::HSTRING;
+
+use super::mci::{DeviceState, Playback, remove_stale_files};
 
 /// 后台线程下好一段（或失败、结束）时投递给窗口的消息，见窗口的 `VOICE_IN`。
 pub const VOICE_IN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
@@ -20,17 +22,22 @@ pub const VOICE_IN: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 3;
 /// MCI 播完一段后发给窗口的通知。
 pub const MM_MCINOTIFY: u32 = 0x3B9;
 
-/// `MM_MCINOTIFY` 的 wParam：正常播完。
-const MCI_NOTIFY_SUCCESSFUL: usize = 1;
-
-/// MCI 设备别名。
-const ALIAS: &str = "mengren_translator_voice";
-
 /// 每段最多多少字（按句切，太长的句子硬切）。
 const CHUNK_CHARS: usize = 150;
 
 /// 每段下载失败时的重试次数。
 const RETRIES: usize = 2;
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 覆盖当前段的全部请求尝试，加上后台线程调度余量。
+const FETCH_STALL: Duration = Duration::from_secs(35);
+
+/// 驱动长时间不播放且没有结束通知，即放弃当前播放。
+const DEVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// 小段音频的最后一道保险，防止有问题的驱动永远报告播放中。
+const DEVICE_MAX_DURATION: Duration = Duration::from_secs(5 * 60);
 
 /// 后台线程交回的一段结果。
 enum Piece {
@@ -44,7 +51,7 @@ type Inbox = Arc<Mutex<VecDeque<(u64, Piece)>>>;
 
 /// 联网朗读的结果，窗口据此改状态行。
 pub enum Outcome {
-    /// 一段都没取到。
+    /// 本轮在播放任何音频之前失败。
     Failed,
 }
 
@@ -60,8 +67,8 @@ pub struct Online {
     /// 已下好、等着播的段。
     queue: VecDeque<Vec<u8>>,
 
-    /// 正在播一段。
-    playing: bool,
+    /// 接受当前播放命令的 MCI 设备，通知按设备编号核对。
+    device: Option<u32>,
 
     /// 后台线程已下完（或失败）。
     fetched: bool,
@@ -74,6 +81,18 @@ pub struct Online {
 
     /// MCI 倍速，1000 为原速。
     speed: u32,
+
+    next_slot: usize,
+
+    playback: Playback,
+
+    pending_outcome: Option<Outcome>,
+
+    last_fetch_progress: Instant,
+
+    device_idle_since: Option<Instant>,
+
+    segment_started: Instant,
 }
 
 /// 百度能读的语言及其语言参数。
@@ -89,17 +108,27 @@ pub fn code(lang: &str) -> Option<&'static str> {
 
 impl Online {
     pub fn new(hwnd: HWND) -> Self {
-        remove_file();
+        remove_stale_files();
+        Self::with_playback(hwnd, Playback::native(), Instant::now())
+    }
+
+    fn with_playback(hwnd: HWND, playback: Playback, now: Instant) -> Self {
         Self {
             hwnd: hwnd.0 as isize,
             generation: Arc::new(AtomicU64::new(0)),
             inbox: Arc::default(),
             queue: VecDeque::new(),
-            playing: false,
+            device: None,
             fetched: false,
             played_any: false,
             active: false,
             speed: 1000,
+            next_slot: 0,
+            playback,
+            pending_outcome: None,
+            last_fetch_progress: now,
+            device_idle_since: None,
+            segment_started: now,
         }
     }
 
@@ -107,11 +136,15 @@ impl Online {
         self.active
     }
 
+    pub fn started_playback(&self) -> bool {
+        self.played_any
+    }
+
     /// 换倍速；正在播的这一段也跟着变。
     pub fn set_speed(&mut self, speed: u32) {
         self.speed = speed;
-        if self.playing {
-            mci(&format!("set {ALIAS} speed {speed}"));
+        if self.device.is_some() {
+            (self.playback.speed)(speed);
         }
     }
 
@@ -126,6 +159,7 @@ impl Online {
             return;
         }
         self.active = true;
+        self.last_fetch_progress = Instant::now();
         let generation = self.generation.load(Ordering::SeqCst);
         let current = self.generation.clone();
         let inbox = self.inbox.clone();
@@ -135,130 +169,144 @@ impl Online {
             .spawn(move || fetch(&chunks, lan, generation, &current, &inbox, hwnd));
         if let Err(error) = spawned {
             tracing::warn!(%error, "online voice thread could not start");
-            self.active = false;
+            self.fail();
         }
     }
 
     /// 窗口收到 `VOICE_IN`：取走本次的结果，没在播就开播。
     pub fn ready(&mut self) -> Option<Outcome> {
+        self.drain_inbox(Instant::now());
+        self.pending_outcome.take()
+    }
+
+    fn drain_inbox(&mut self, now: Instant) {
         let generation = self.generation.load(Ordering::SeqCst);
-        let pieces: Vec<Piece> = {
+        let pieces = {
             let mut inbox = self.inbox.lock().unwrap_or_else(|e| e.into_inner());
-            inbox
-                .drain(..)
-                .filter(|(g, _)| *g == generation)
-                .map(|(_, piece)| piece)
-                .collect()
+            std::mem::take(&mut *inbox)
         };
-        let mut outcome = None;
-        for piece in pieces {
+        for (_, piece) in pieces.into_iter().filter(|(at, _)| *at == generation) {
+            self.last_fetch_progress = now;
             match piece {
                 Piece::Audio(bytes) => self.queue.push_back(bytes),
                 Piece::Failed => {
                     self.fetched = true;
-                    if !self.played_any && self.queue.is_empty() {
-                        outcome = Some(Outcome::Failed);
+                    if !self.played_any && self.queue.is_empty() && self.device.is_none() {
+                        self.pending_outcome = Some(Outcome::Failed);
                     }
                 }
                 Piece::End => self.fetched = true,
             }
         }
-        if self.active && !self.playing {
-            self.play_next();
+        if self.active && self.device.is_none() && (self.fetched || !self.queue.is_empty()) {
+            self.play_next(now);
         }
-        outcome
     }
 
-    /// 窗口收到 `MM_MCINOTIFY`：正常播完一段就接着播下一段。
-    pub fn notify(&mut self, flag: usize) {
-        if !self.active || flag != MCI_NOTIFY_SUCCESSFUL {
-            return;
+    /// 窗口收到当前设备的通知，成功时无需等待驱动更新 mode。
+    pub fn notify(&mut self, flag: u32, device: u32) -> Option<Outcome> {
+        if self.device != Some(device) {
+            return None;
         }
-        self.playing = false;
-        self.play_next();
+        match flag {
+            MCI_NOTIFY_SUCCESSFUL => {
+                self.played_any = true;
+                self.device = None;
+                (self.playback.close)();
+                self.play_next(Instant::now());
+            }
+            MCI_NOTIFY_ABORTED | MCI_NOTIFY_FAILURE => self.fail(),
+            unexpected => {
+                tracing::debug!(
+                    flag = unexpected,
+                    "Unexpected online voice device notification"
+                );
+                self.fail();
+            }
+        }
+        self.pending_outcome.take()
+    }
+
+    /// 即使通知丢失或没开循环，也能从下载停滞及设备退出中恢复。
+    pub fn poll_health(&mut self, now: Instant) -> Option<Outcome> {
+        if self.active {
+            self.drain_inbox(now);
+        }
+        if let Some(device) = self.device {
+            let state = (self.playback.probe)(device);
+            let interrupted = match state {
+                DeviceState::Playing => {
+                    self.played_any = true;
+                    self.device_idle_since = None;
+                    false
+                }
+                DeviceState::Idle => {
+                    let since = *self.device_idle_since.get_or_insert(now);
+                    now.saturating_duration_since(since) >= DEVICE_IDLE_TIMEOUT
+                }
+                DeviceState::Lost => true,
+            };
+            if interrupted
+                || now.saturating_duration_since(self.segment_started) >= DEVICE_MAX_DURATION
+            {
+                self.fail();
+            }
+        } else if self.active
+            && now.saturating_duration_since(self.last_fetch_progress) >= FETCH_STALL
+        {
+            self.fail();
+        }
+        self.pending_outcome.take()
     }
 
     pub fn stop(&mut self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if self.playing || self.active {
-            mci(&format!("close {ALIAS}"));
-        }
-        self.queue.clear();
-        self.playing = false;
-        self.fetched = false;
+        self.finish();
         self.played_any = false;
-        self.active = false;
-        remove_file();
+        self.pending_outcome = None;
     }
 
-    fn play_next(&mut self) {
+    fn fail(&mut self) {
+        if !self.played_any {
+            self.pending_outcome = Some(Outcome::Failed);
+        }
+        self.finish();
+    }
+
+    fn finish(&mut self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if self.device.take().is_some() || self.active {
+            (self.playback.close)();
+        }
+        self.queue.clear();
+        self.inbox.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.fetched = false;
+        self.active = false;
+        (self.playback.cleanup)();
+    }
+
+    fn play_next(&mut self, now: Instant) {
         let Some(bytes) = self.queue.pop_front() else {
             if self.fetched {
-                // 都播完了
-                self.stop();
+                self.finish();
             }
             return;
         };
-        let Some(path) = file_path() else {
-            self.stop();
-            return;
-        };
-        mci(&format!("close {ALIAS}"));
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+        let slot = self.next_slot;
+        self.next_slot ^= 1;
+        let opened = (self.playback.play)(HWND(self.hwnd as _), slot, self.speed, &bytes);
+        if let Some(device) = opened {
+            self.device = Some(device);
+            self.device_idle_since = None;
+            self.segment_started = now;
+        } else {
+            self.fail();
         }
-        if let Err(error) = std::fs::write(&path, bytes) {
-            tracing::warn!(%error, "online voice audio could not be written");
-            self.stop();
-            return;
-        }
-        let opened = mci(&format!(
-            "open \"{}\" type mpegvideo alias {ALIAS}",
-            path.display()
-        ));
-        if !opened {
-            self.stop();
-            return;
-        }
-        mci(&format!("set {ALIAS} speed {}", self.speed));
-        let command = HSTRING::from(format!("play {ALIAS} notify"));
-        let error = unsafe { mciSendStringW(&command, None, Some(HWND(self.hwnd as _))) };
-        if error != 0 {
-            tracing::warn!(error, "online voice playback failed");
-            self.stop();
-            return;
-        }
-        self.playing = true;
-        self.played_any = true;
     }
 }
 
 impl Drop for Online {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-/// 发一条 MCI 命令，成功回 `true`。
-fn mci(command: &str) -> bool {
-    unsafe { mciSendStringW(&HSTRING::from(command), None, None) == 0 }
-}
-
-/// 临时音频 `%LOCALAPPDATA%\Qingjian\cache\translator-voice.mp3`。
-fn file_path() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|base| {
-        PathBuf::from(base)
-            .join("Qingjian")
-            .join("cache")
-            .join("translator-voice.mp3")
-    })
-}
-
-fn remove_file() {
-    if let Some(path) = file_path()
-        && path.exists()
-    {
-        let _ = std::fs::remove_file(path);
     }
 }
 
@@ -272,14 +320,16 @@ fn fetch(
     hwnd: isize,
 ) {
     let deliver = |piece: Piece| {
-        inbox
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_back((generation, piece));
+        let mut queue = inbox.lock().unwrap_or_else(|e| e.into_inner());
+        if current.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        queue.push_back((generation, piece));
+        drop(queue);
         let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), VOICE_IN, WPARAM(0), LPARAM(0)) };
     };
     let client = match reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
+        .timeout(REQUEST_TIMEOUT)
         .user_agent("Mozilla/5.0")
         .build()
     {
@@ -298,7 +348,9 @@ fn fetch(
             "https://fanyi.baidu.com/gettts?lan={lan}&text={}&spd=5&source=web",
             encode(chunk)
         );
-        let audio = (0..=RETRIES).find_map(|_| download(&client, &url));
+        let audio = (0..=RETRIES)
+            .take_while(|_| current.load(Ordering::SeqCst) == generation)
+            .find_map(|_| download(&client, &url));
         match audio {
             Some(bytes) => deliver(Piece::Audio(bytes)),
             None => {
@@ -360,7 +412,132 @@ fn chunks(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CHUNK_CHARS, chunks, code, encode};
+    use super::{
+        CHUNK_CHARS, DEVICE_IDLE_TIMEOUT, FETCH_STALL, Online, Outcome, Piece, chunks, code, encode,
+    };
+    use crate::window::speech::mci::{DeviceState, Playback};
+    use std::time::{Duration, Instant};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Media::Multimedia::{MCI_NOTIFY_ABORTED, MCI_NOTIFY_SUCCESSFUL};
+
+    fn active(now: Instant, probe: fn(u32) -> DeviceState) -> Online {
+        let playback = Playback {
+            play: |_, _, _, sound| sound.first().copied().filter(|&id| id != 0).map(u32::from),
+            probe,
+            speed: |_| {},
+            close: || {},
+            cleanup: || {},
+        };
+        let mut online = Online::with_playback(HWND::default(), playback, now);
+        online.active = true;
+        online
+    }
+
+    fn deliver(online: &Online, piece: Piece) {
+        online
+            .inbox
+            .lock()
+            .expect("test inbox")
+            .push_back((0, piece));
+    }
+
+    #[test]
+    fn a_matching_success_completes_even_if_mode_still_indicates_playing() {
+        let mut online = active(Instant::now(), |_| DeviceState::Playing);
+        deliver(&online, Piece::Audio(vec![7]));
+        deliver(&online, Piece::Audio(vec![8]));
+        deliver(&online, Piece::End);
+        assert!(online.ready().is_none());
+        assert!(online.notify(MCI_NOTIFY_SUCCESSFUL, 99).is_none());
+        assert_eq!(online.device, Some(7));
+        assert!(online.notify(MCI_NOTIFY_SUCCESSFUL, 7).is_none());
+        assert_eq!(online.device, Some(8));
+        assert!(online.notify(MCI_NOTIFY_SUCCESSFUL, 8).is_none());
+        assert!(online.started_playback());
+        assert!(!online.active());
+    }
+
+    #[test]
+    fn aborted_and_unknown_notifications_discard_the_current_device() {
+        for flag in [MCI_NOTIFY_ABORTED, 999] {
+            let mut online = active(Instant::now(), |_| DeviceState::Idle);
+            deliver(&online, Piece::Audio(vec![7]));
+            assert!(online.ready().is_none());
+            assert!(matches!(online.notify(flag, 7), Some(Outcome::Failed)));
+            assert!(online.device.is_none());
+            assert!(!online.active());
+        }
+    }
+
+    #[test]
+    fn playback_errors_surface_once_and_failures_after_a_segment_started_do_not_false_alarm() {
+        let now = Instant::now();
+        let mut failing = active(now, |_| DeviceState::Idle);
+        deliver(&failing, Piece::Audio(vec![0]));
+        assert!(matches!(failing.ready(), Some(Outcome::Failed)));
+        assert!(failing.poll_health(now).is_none());
+        assert!(!failing.active());
+
+        let mut playing = active(now, |_| DeviceState::Playing);
+        deliver(&playing, Piece::Audio(vec![7]));
+        assert!(playing.ready().is_none());
+        deliver(&playing, Piece::Failed);
+        assert!(playing.ready().is_none());
+        assert!(!playing.started_playback());
+        assert!(playing.notify(MCI_NOTIFY_SUCCESSFUL, 7).is_none());
+        assert!(!playing.active());
+    }
+
+    #[test]
+    fn health_recovers_idle_or_lost_devices_with_or_without_earlier_audio() {
+        let now = Instant::now();
+        for heard in [false, true] {
+            let mut stuck = active(now, |_| DeviceState::Idle);
+            deliver(&stuck, Piece::Audio(vec![7]));
+            stuck.drain_inbox(now);
+            stuck.played_any = heard;
+            assert!(stuck.poll_health(now).is_none());
+            assert_eq!(
+                stuck.poll_health(now + DEVICE_IDLE_TIMEOUT).is_some(),
+                !heard
+            );
+            assert!(stuck.device.is_none());
+            assert!(!stuck.active());
+        }
+        let mut lost = active(now, |_| DeviceState::Lost);
+        deliver(&lost, Piece::Audio(vec![7]));
+        assert!(matches!(lost.poll_health(now), Some(Outcome::Failed)));
+        assert!(!lost.active());
+    }
+
+    #[test]
+    fn slow_first_download_survives_six_seconds_but_stalled_download_times_out() {
+        let now = Instant::now();
+        let mut online = active(now, |_| DeviceState::Playing);
+        assert!(online.poll_health(now + Duration::from_secs(8)).is_none());
+        assert!(online.active());
+        assert!(!online.started_playback());
+        deliver(&online, Piece::Audio(vec![7]));
+        assert!(online.poll_health(now + Duration::from_secs(9)).is_none());
+        assert!(online.started_playback());
+        assert!(online.notify(MCI_NOTIFY_SUCCESSFUL, 7).is_none());
+
+        assert!(
+            online
+                .poll_health(now + Duration::from_secs(9) + FETCH_STALL)
+                .is_none()
+        );
+        assert!(
+            !online.active(),
+            "stalled later download releases the speaking state"
+        );
+        let mut no_audio = active(now, |_| DeviceState::Idle);
+        assert!(matches!(
+            no_audio.poll_health(now + FETCH_STALL),
+            Some(Outcome::Failed)
+        ));
+        assert!(!no_audio.active());
+    }
 
     #[test]
     fn splits_sentences_and_long_runs() {

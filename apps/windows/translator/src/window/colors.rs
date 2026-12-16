@@ -72,7 +72,7 @@ fn foreground(background: COLORREF) -> COLORREF {
     }
 }
 
-fn set(choice: COLORREF) {
+fn set(choice: COLORREF) -> Option<Palette> {
     // 亮色用作主题底色。大面积编辑区调淡，保留用户选定的色相。
     let light = foreground(choice).0 == 0;
     let background = if light {
@@ -93,7 +93,9 @@ fn set(choice: COLORREF) {
         card_brush: unsafe { CreateSolidBrush(card) },
     };
     if !palette.brush.is_invalid() && !palette.card_brush.is_invalid() {
-        PALETTE.with_borrow_mut(|slot| *slot = Some(palette));
+        PALETTE.with_borrow_mut(|slot| slot.replace(palette))
+    } else {
+        None
     }
 }
 
@@ -126,10 +128,10 @@ pub fn init() {
     let configured = settings_file()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| from_hex(&text));
-    set(configured.unwrap_or(COLORREF(0)));
+    drop(set(configured.unwrap_or(COLORREF(0))));
 }
 
-pub fn choose(hwnd: HWND) {
+pub fn choose(hwnd: HWND, card: HWND) {
     let selected =
         PALETTE.with_borrow(|palette| palette.as_ref().map_or(COLORREF(0), |p| p.choice));
     let mut custom = [COLORREF(0); 16];
@@ -142,26 +144,33 @@ pub fn choose(hwnd: HWND) {
         ..Default::default()
     };
     if unsafe { ChooseColorW(&mut picker) }.as_bool() {
-        apply(hwnd, picker.rgbResult);
+        apply(hwnd, card, picker.rgbResult);
     }
 }
 
-pub fn apply(hwnd: HWND, color: COLORREF) {
-    set(color);
+pub fn apply(hwnd: HWND, card: HWND, color: COLORREF) {
+    let previous = set(color);
     caption(hwnd);
     if let Some(path) = settings_file()
         && let Err(error) = std::fs::write(path, to_hex(color))
     {
         tracing::warn!(%error,"translator background could not be saved");
     }
-    let _ = unsafe {
-        RedrawWindow(
-            Some(hwnd),
-            None,
-            None,
-            RDW_ALLCHILDREN | RDW_ERASE | RDW_INVALIDATE,
-        )
-    };
+    for target in [hwnd, card] {
+        if !unsafe {
+            RedrawWindow(
+                Some(target),
+                None,
+                None,
+                RDW_ALLCHILDREN | RDW_ERASE | RDW_INVALIDATE | gdi::RDW_UPDATENOW,
+            )
+        }
+        .as_bool()
+        {
+            tracing::debug!("Could not redraw translator palette");
+        }
+    }
+    drop(previous);
 }
 
 pub fn brush(dc: HDC, card: bool) -> Option<HBRUSH> {
@@ -237,20 +246,22 @@ pub fn draw_menu_item(
             let gutter = 32 * dpi / 96;
             let flags = gdi::DT_VCENTER | gdi::DT_SINGLELINE | gdi::DT_NOPREFIX;
             if checked {
-                let mut mark: Vec<u16> = "✓".encode_utf16().collect();
+                let mut mark = super::fit::draw_text_buffer("✓");
+                let len = mark.len() - 1;
                 let mut bounds = RECT {
                     right: rect.left + gutter,
                     ..rect
                 };
-                let _ = gdi::DrawTextW(dc, &mut mark, &mut bounds, flags | gdi::DT_CENTER);
+                let _ = gdi::DrawTextW(dc, &mut mark[..len], &mut bounds, flags | gdi::DT_CENTER);
             }
-            let mut text: Vec<u16> = label.encode_utf16().collect();
+            let mut text = super::fit::draw_text_buffer(label);
+            let len = text.len() - 1;
             let mut bounds = RECT {
                 left: rect.left + gutter,
                 right: rect.right - 12 * dpi / 96,
                 ..rect
             };
-            let _ = gdi::DrawTextW(dc, &mut text, &mut bounds, flags | gdi::DT_LEFT);
+            let _ = gdi::DrawTextW(dc, &mut text[..len], &mut bounds, flags | gdi::DT_LEFT);
             gdi::SelectObject(dc, old);
         }
     });
@@ -306,8 +317,16 @@ pub fn draw_button(item: &DRAWITEMSTRUCT) {
             FillRect(item.hDC, &item.rcItem, p.brush);
             let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(item.hwndItem).max(96) as i32;
             rounded(item.hDC, item.rcItem, fill, edge, 12 * dpi / 96);
-            let mut text = vec![0; GetWindowTextLengthW(item.hwndItem) as usize + 1];
+            let mut text = vec![0; GetWindowTextLengthW(item.hwndItem).max(0) as usize + 1];
             let len = GetWindowTextW(item.hwndItem, &mut text);
+            if len <= 0 {
+                return;
+            }
+            let len = (len.max(0) as usize).min(text.len() - 1);
+            if len == 0 {
+                return;
+            }
+            text[len] = 0;
             let dc = item.hDC;
             gdi::SetBkMode(dc, gdi::TRANSPARENT);
             SetTextColor(
@@ -317,7 +336,7 @@ pub fn draw_button(item: &DRAWITEMSTRUCT) {
             let mut bounds = item.rcItem;
             let _ = gdi::DrawTextW(
                 dc,
-                &mut text[..len as usize],
+                &mut text[..len],
                 &mut bounds,
                 gdi::DT_CENTER
                     | gdi::DT_VCENTER
@@ -384,11 +403,12 @@ pub fn erase_panels(hwnd: HWND, dc: HDC, panels: &[usize]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DRAWITEMSTRUCT, RECT, draw_button, foreground, from_hex, gdi, mix, set, to_hex};
+    use windows::Win32::Foundation::COLORREF;
 
     #[test]
     fn native_button_paint_follows_dark_and_custom_palettes() {
-        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
         use windows::core::w;
         unsafe {
             let window = CreateWindowExW(

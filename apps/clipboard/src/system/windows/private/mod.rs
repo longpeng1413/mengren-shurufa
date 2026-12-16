@@ -97,6 +97,25 @@ pub(crate) fn resume() {
     refresh(None, Some(false));
 }
 
+#[cfg(test)]
+pub(crate) static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn is_locked() -> bool {
+    LOCKED.load(Ordering::SeqCst)
+}
+
+fn heal_stale_lock_with(check_unlocked: impl FnOnce() -> bool) -> bool {
+    if !LOCKED.load(Ordering::SeqCst) {
+        return true;
+    }
+    if !SUSPENDED.load(Ordering::SeqCst) && check_unlocked() {
+        unlock();
+        return true;
+    }
+    false
+}
+
 pub(crate) fn session_unlocked() -> bool {
     use windows::Win32::System::RemoteDesktop::{
         WTS_CURRENT_SESSION, WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW,
@@ -274,21 +293,65 @@ pub(crate) fn input_current() {
 
 /// 把远端语音直输过来的文字通过 Unicode SendInput 打进当前焦点输入框（不碰剪贴板）。
 pub(crate) fn inject_voice_text(text: &str) -> bool {
-    if LOCKED.load(Ordering::SeqCst) || SUSPENDED.load(Ordering::SeqCst) || text.is_empty() {
+    let chars = text.chars().count();
+    if text.is_empty() {
+        tracing::warn!(
+            reason = "empty_text",
+            chars = 0,
+            "remote voice injection rejected"
+        );
         return false;
     }
-    let until = Instant::now() + Duration::from_millis(250);
+    if SUSPENDED.load(Ordering::SeqCst) {
+        tracing::warn!(
+            reason = "suspended",
+            chars,
+            "remote voice injection rejected"
+        );
+        return false;
+    }
+    if LOCKED.load(Ordering::SeqCst) {
+        if heal_stale_lock_with(session_unlocked) {
+            tracing::info!(
+                chars,
+                "remote voice injection healed stale lock flag after confirming unlocked session"
+            );
+        } else {
+            tracing::warn!(reason = "locked", chars, "remote voice injection rejected");
+            return false;
+        }
+    }
+    let until = Instant::now() + Duration::from_millis(350);
     while [0x10u32, 0x11, 0x12, 0x5B, 0x5C]
         .iter()
         .any(|key| super::key_down(*key))
     {
         if Instant::now() >= until {
-            break;
+            tracing::warn!(
+                reason = "modifier_held",
+                chars,
+                "remote voice injection rejected"
+            );
+            return false;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
     let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0.is_null() || focus::is_desktop_or_shell_window(hwnd) {
+    if hwnd.0.is_null() {
+        tracing::warn!(
+            reason = "no_foreground_window",
+            chars,
+            "remote voice injection rejected"
+        );
+        return false;
+    }
+    if focus::is_desktop_or_shell_window(hwnd) {
+        tracing::warn!(
+            reason = "shell_window",
+            window_class = %focus::window_class_name(hwnd),
+            chars,
+            "remote voice injection rejected"
+        );
         return false;
     }
     let units: Vec<u16> = text.encode_utf16().collect();
@@ -310,6 +373,14 @@ pub(crate) fn inject_voice_text(text: &str) -> bool {
     for chunk in keys.chunks(64) {
         let sent = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) } as usize;
         if sent != chunk.len() {
+            tracing::warn!(
+                reason = "send_input_failed",
+                sent,
+                expected = chunk.len(),
+                window_class = %focus::window_class_name(hwnd),
+                chars,
+                "remote voice injection failed"
+            );
             return false;
         }
         if keys.len() > 64 {
@@ -382,4 +453,30 @@ fn type_into(secret: &qingjian_clipboard_sync::private::Secret, replace: bool) -
     .zeroize();
 
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{heal_stale_lock_with, is_locked, lock, resume, suspend};
+
+    #[test]
+    fn stale_lock_heals_only_when_not_suspended_and_session_unlocked() {
+        let _guard = super::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        resume();
+        lock();
+        assert!(is_locked());
+        assert!(!heal_stale_lock_with(|| false));
+        assert!(is_locked());
+
+        suspend();
+        assert!(!heal_stale_lock_with(|| true));
+        assert!(is_locked());
+
+        resume();
+        assert!(heal_stale_lock_with(|| true));
+        assert!(!is_locked());
+        lock();
+    }
 }

@@ -46,7 +46,7 @@ use self::panel::PanelGrid;
 pub use self::panel::{PanelCell, PanelFrame, PanelMouse};
 use self::reload::ConfigReload;
 pub use self::reload::{DataDirs, attach_cloud};
-pub use self::rescore::{ModelDirs, find_model};
+pub use self::rescore::{ModelDirs, RescoreClock, VISUAL_FREEZE_WINDOW, find_model};
 use self::rescore::{ModelLoader, RescoreState};
 pub use self::schemes::find_bundled_schemes;
 use self::session::SessionInfo;
@@ -333,7 +333,24 @@ impl Router {
     }
 
     pub fn flush_learning(&mut self) {
-        self.engine.flush_learning();
+        if !self.is_private() {
+            self.engine.flush_learning();
+        }
         self.last_flush = Instant::now();
+    }
+
+    /// 进程退出或销毁前同步等待后台持久化队列彻底刷盘，确保零数据丢失。
+    pub fn flush_learning_blocking(&mut self) {
+        if !self.is_private() {
+            self.engine.flush_learning();
+        }
+        qingjian_learning::flush_blocking();
+        self.last_flush = Instant::now();
+    }
+}
+
+impl Drop for Router {
+    fn drop(&mut self) {
+        self.flush_learning_blocking();
     }
 }

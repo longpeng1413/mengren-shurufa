@@ -7,6 +7,10 @@ pub(super) struct DeviceHello {
     pub version: u8,
 
     pub name: String,
+
+    /// 位 0：支持短语 V2 的 LWW 条目与墓碑。旧端忽略未知字段，旧端来信缺省为 0。
+    #[serde(default)]
+    pub capabilities: u32,
 }
 
 impl DeviceHello {

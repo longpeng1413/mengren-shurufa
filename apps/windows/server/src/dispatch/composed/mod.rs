@@ -43,6 +43,7 @@ impl Router {
                     let surrounding = self.surrounding_for_prediction();
                     self.engine.request_prediction(surrounding, layout.local());
                 }
+                self.rescore.note_composition_shown();
                 Composed::Candidates {
                     preedit,
                     cursor,
@@ -54,6 +55,7 @@ impl Router {
             }
             None => {
                 self.cancel_prediction();
+                self.rescore.clear_composition_shown();
                 let composition = self.engine.composition();
                 let text = composition.text().to_owned();
                 let cursor = text[..composition.cursor()].chars().count();

@@ -20,6 +20,24 @@ pub struct Correction {
 }
 
 impl Correction {
+    pub(crate) fn erase(&mut self) {
+        use zeroize::Zeroize;
+        self.original.zeroize();
+        self.corrected.zeroize();
+        for syllable in &mut self.segmentation.syllables {
+            syllable.text.zeroize();
+        }
+        match &mut self.edit {
+            Edit::Substitute { from, .. } => from.zeroize(),
+            Edit::Delete { removed, .. } => removed.zeroize(),
+            Edit::Transpose { first, second, .. } => {
+                first.zeroize();
+                second.zeroize();
+            }
+            Edit::Insert { .. } => {}
+        }
+    }
+
     /// 这处编辑落在纠正后哪个音节里：返回 (敲的那段字母, 纠正后的音节)，给个人敲错表记（敲的那段多半不是合法音节）；
     /// 多敲的字母算在它前面那个音节上（与 [`Edit::to_original`] 一致）。编辑处不在任何音节里时返回 `None`。
     /// `consumed` 是上屏消耗掉的纠正后字母数：没吃到编辑处的上屏不算接受了纠正。

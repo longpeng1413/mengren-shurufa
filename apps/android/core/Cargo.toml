@@ -1,7 +1,7 @@
 [package]
 name = "qingjian-android"
 description = "Android 输入法的 Rust 侧：Engine 装配 + JNI 接口，编成 libqingjian_android.so"
-version = "0.6.5"
+version = "0.6.6"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -20,7 +20,7 @@ qingjian-learning.workspace = true
 qingjian-lm.workspace = true
 # 安卓没有可链的系统 TLS，走 rustls；工作区那份默认开着 native-tls，这里直接引路径才关得掉
 qingjian-predict = { path = "../../../crates/qingjian-predict", default-features = false, features = ["rustls"] }
-qingjian-render.workspace = true
+qingjian-render = { workspace = true, default-features = false }
 qingjian-translate.workspace = true
 qingjian-update = { version = "0.1.1", path = "../../../crates/qingjian-update", default-features = false, features = ["rustls"] }
 qingjian-voice.workspace = true

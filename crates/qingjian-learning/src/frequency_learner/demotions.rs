@@ -1,6 +1,11 @@
 //! 降权表：用户在候选菜单里对某个输入串下的某个词点「降权」，之后这个输入串下它往后挪几格。
 
-use super::*;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use foldhash::HashMap;
+
+use super::{FrequencyLearner, MAX_DEMOTION, USER_DEMOTED_FILE, data_lines, parse_counted_pair};
 
 impl FrequencyLearner {
     /// 降权表与词频文件同目录。
@@ -26,22 +31,18 @@ impl FrequencyLearner {
         skipped
     }
 
-    pub(super) fn save_demoted_to(&mut self, path: &Path) -> Result<(), LearningError> {
+    pub(super) fn render_demoted(&self) -> String {
         let mut rows: Vec<(&String, &String, &u32)> = self
             .demoted
             .iter()
             .flat_map(|(input, texts)| texts.iter().map(move |(text, count)| (input, text, count)))
             .collect();
         rows.sort();
-        write_atomic(path, |file| {
-            writeln!(file, "# 青简候选降权：输入串\t词\t降了几次")?;
-            for (input, text, count) in rows {
-                writeln!(file, "{input}\t{text}\t{count}")?;
-            }
-            Ok(())
-        })?;
-        self.demoted_dirty = false;
-        Ok(())
+        let mut out = String::from("# 青简候选降权：输入串\t词\t降了几次\n");
+        for (input, text, count) in rows {
+            let _ = writeln!(out, "{input}\t{text}\t{count}");
+        }
+        out
     }
 
     /// 降权表里有几条 (输入串, 词)。

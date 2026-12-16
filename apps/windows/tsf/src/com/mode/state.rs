@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use windows::Win32::UI::TextServices::{ITfLangBarItemSink, TF_LBI_ICON, TF_LBI_STATUS};
 
-use qingjian_platform::{SwitchKey, SwitchKeys, ThirdInputMethod};
+use qingjian_ipc::{SwitchKey, SwitchKeys, ThirdInputMethod};
 
 /// 当前中英模式 + 语言栏更新回调，文本服务与语言栏按钮共享（STA 单线程）。
 pub(crate) struct ModeState {
@@ -143,9 +143,15 @@ impl ModeState {
     }
 }
 
+impl Drop for ModeState {
+    fn drop(&mut self) {
+        crate::com::external::forget_on_exit(self.sink.get_mut());
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use qingjian_platform::{SwitchKey, SwitchKeys, ThirdInputMethod};
+    use qingjian_ipc::{SwitchKey, SwitchKeys, ThirdInputMethod};
 
     use super::ModeState;
 

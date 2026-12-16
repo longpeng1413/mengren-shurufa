@@ -9,8 +9,8 @@ use std::time::Instant;
 use windows::Win32::UI::TextServices::{ITfKeystrokeMgr, ITfLangBarItemMgr};
 use windows::core::Interface;
 
-use qingjian_platform::SwitchKeys;
-use qingjian_platform::protocol::InputSettings;
+use qingjian_ipc::SwitchKeys;
+use qingjian_ipc::protocol::InputSettings;
 
 use super::TextService_Impl;
 use crate::com::key::preserved;
@@ -32,7 +32,7 @@ impl TextService_Impl {
         let third = self
             .input_settings
             .get()
-            .map_or(qingjian_platform::ThirdInputMethod::Off, |input| {
+            .map_or(qingjian_ipc::ThirdInputMethod::Off, |input| {
                 input.double_shift_input
             });
         self.mode_state
@@ -58,7 +58,9 @@ impl TextService_Impl {
 
     /// `Activate` 是否已经走完（[`super::ACTIVE`] 在它末尾才设）。
     fn is_active(&self) -> bool {
-        super::ACTIVE.with(|active| active.borrow().is_some())
+        super::ACTIVE
+            .try_with(|active| active.try_borrow().is_ok_and(|value| value.is_some()))
+            .unwrap_or(false)
     }
 
     /// 应用 Server 下发的按键行为设置：`OpenSession` 的回包给一次，之后每一拍 `SyncMode` 也都带着。
@@ -84,16 +86,16 @@ impl TextService_Impl {
                 ) {
                     Ok(()) => {
                         self.predict_combo.set(Some(combo));
-                        log(&format!("AI 联想快捷键已登记为保留键: {combo}"));
+                        log(format_args!("AI 联想快捷键已登记为保留键: {combo}"));
                     }
-                    Err(error) => log(&format!("登记 AI 联想快捷键失败: {error}")),
+                    Err(error) => log(format_args!("登记 AI 联想快捷键失败: {error}")),
                 }
             }
         }
         if self.input_settings.replace(Some(input)) == Some(input) {
             return;
         }
-        log(&format!(
+        log(format_args!(
             "按键行为设置：中英切换键 {}，内置英文模式 {}，Shift 字母进组句 {}，英文候选 {}",
             input.switch_mode.describe(),
             input.english_mode,
@@ -104,7 +106,7 @@ impl TextService_Impl {
     }
 
     /// 简繁组合由 Server 下发，热加载后撤旧键、登记新键。
-    fn sync_traditional_key(&self, combo: Option<qingjian_platform::KeyCombo>) {
+    fn sync_traditional_key(&self, combo: Option<qingjian_ipc::KeyCombo>) {
         if self.traditional_combo.get() == combo {
             return;
         }
@@ -121,9 +123,9 @@ impl TextService_Impl {
             match preserved::register_traditional(&keystroke, self.client_id.get(), combo) {
                 Ok(()) => {
                     self.traditional_combo.set(Some(combo));
-                    log(&format!("简繁切换快捷键已登记为保留键: {combo}"));
+                    log(format_args!("简繁切换快捷键已登记为保留键: {combo}"));
                 }
-                Err(error) => log(&format!("登记简繁切换键失败: {error}")),
+                Err(error) => log(format_args!("登记简繁切换键失败: {error}")),
             }
         }
     }
@@ -145,7 +147,7 @@ impl TextService_Impl {
                     self.switch_preserved.set(true);
                     log("中英切换键 Ctrl + Alt + Space 已登记为保留键");
                 }
-                Err(error) => log(&format!("登记 Ctrl + Alt + Space 切换键失败: {error}")),
+                Err(error) => log(format_args!("登记 Ctrl + Alt + Space 切换键失败: {error}")),
             }
         } else {
             preserved::unregister_switch_mode(&keystroke);
@@ -197,7 +199,7 @@ impl TextService_Impl {
                 }
             }
             Some(Err(error)) => {
-                log(&format!("同步中英模式失败，断开，下一键重连: {error}"));
+                log(format_args!("同步中英模式失败，断开，下一键重连: {error}"));
                 self.disconnect();
             }
             None => {}
@@ -255,8 +257,78 @@ impl TextService_Impl {
     pub(super) fn set_focus(&self, foreground: bool) {
         if !foreground {
             self.commit_pending();
+            crate::com::composition::report_privacy(&self.engine, false);
+            self.shared.set_context_reported(false);
+            self.shared.clear_privacy();
         }
         self.set_thread_focus(foreground);
+        if foreground {
+            self.sync_focused_document_privacy();
+        }
+        self.refresh_poll_timer();
+    }
+
+    /// 同线程内文档上下文焦点发生变化：立即同步新上下文的阶段 1 隐私熔断状态，并按最新聚焦状态启停 `WM_TIMER`。
+    pub(super) fn handle_document_focus_changed(&self) {
+        if crate::com::poll::in_foreground(self.shared.foreground()) {
+            self.sync_focused_document_privacy();
+        }
+        self.refresh_poll_timer();
+    }
+
+    fn sync_focused_document_privacy(&self) {
+        let document = self
+            .thread_mgr
+            .borrow()
+            .as_ref()
+            .and_then(|m| unsafe { m.GetFocus().ok()?.GetTop().ok() });
+        match document {
+            Some(document) if !crate::com::context::empty_context(&document) => {
+                if crate::com::context::keyboard_disabled_only(&document) {
+                    self.shared.note_privacy(&document, true);
+                    self.shared.end_restricted_composition();
+                } else {
+                    crate::com::edit::refresh_privacy(
+                        &document,
+                        self.client_id.get(),
+                        self.shared.clone(),
+                    );
+                }
+            }
+            _ => {
+                self.shared.clear_privacy();
+                crate::com::composition::report_privacy(&self.engine, false);
+                self.shared.end_restricted_composition();
+            }
+        }
+    }
+
+    /// 根据当前激活、焦点上下文、组句/翻译与待定按键状态动态启停 `WM_TIMER`。
+    pub(super) fn refresh_poll_timer(&self) {
+        self.refresh_poll_timer_with_active(self.is_active());
+    }
+
+    pub(super) fn refresh_poll_timer_with_active(&self, active: bool) {
+        if self.poll_timer.borrow().is_none() {
+            return;
+        }
+        let has_focused_context = crate::com::poll::in_foreground(self.shared.foreground())
+            && self
+                .thread_mgr
+                .borrow()
+                .as_ref()
+                .and_then(|m| unsafe { m.GetFocus().ok()?.GetTop().ok() })
+                .is_some_and(|doc| !crate::com::context::empty_context(&doc));
+        let demand = crate::com::poll::PollDemand {
+            active: active && !crate::com::process_exiting(),
+            composing_or_translating: self.shared.composing() || self.shared.translating(),
+            pending_shift_or_indicator: self.key_tap.has_pending_shift()
+                || self.indicator_stale.get(),
+            has_focused_context,
+        };
+        if let Some(timer) = self.poll_timer.borrow().as_ref() {
+            timer.reconcile(demand);
+        }
     }
 
     /// 本线程得到 / 失去键盘焦点。得到：补连接，跟上全局模式（别的应用里可能刚切过）。
@@ -279,7 +351,7 @@ impl TextService_Impl {
         if let Some(client) = self.engine.borrow_mut().as_mut()
             && let Err(error) = client.mode_changed(english, vietnamese)
         {
-            log(&format!("上报中英模式失败: {error}"));
+            log(format_args!("上报中英模式失败: {error}"));
         }
     }
 
@@ -313,7 +385,7 @@ impl TextService_Impl {
         };
         let english = mode::is_english(&compartment);
         if english != self.mode_state.english() {
-            log(&format!(
+            log(format_args!(
                 "转换模式变了（任务栏 / 系统快捷键），english={english}"
             ));
             self.follow_system_change(english);
@@ -332,7 +404,7 @@ impl TextService_Impl {
         };
         let english = !mode::is_keyboard_open(&compartment);
         if english != self.mode_state.english() {
-            log(&format!(
+            log(format_args!(
                 "输入法开关变了（系统 Ctrl + Space），english={english}"
             ));
             self.follow_system_change(english);
@@ -346,6 +418,7 @@ impl TextService_Impl {
         if english && !self.mode_state.english() {
             log("系统改成英文，只认用户自己切换：保持中文");
             self.indicator_stale.set(true);
+            self.refresh_poll_timer();
             return;
         }
         self.follow_system_mode(english);
@@ -364,10 +437,10 @@ impl TextService_Impl {
             match thread_mgr.cast::<ITfLangBarItemMgr>() {
                 Ok(mgr) => {
                     if let Err(error) = unsafe { mgr.AddItem(&button) } {
-                        log(&format!("登记中英指示器失败: {error}"));
+                        log(format_args!("登记中英指示器失败: {error}"));
                     }
                 }
-                Err(error) => log(&format!("取语言栏管理器失败: {error}")),
+                Err(error) => log(format_args!("取语言栏管理器失败: {error}")),
             }
         }
         *self.mode_button.borrow_mut() = Some(button);

@@ -3,15 +3,21 @@
 mod device;
 mod expansion;
 mod files;
+mod keepalive;
 mod large;
 mod memory;
 mod metadata;
 mod multidirectional;
 mod phrases;
 mod private;
-use crate::{Record, SyncEvent};
+mod resilience;
+use crate::relay::{RelayConfig, server::RelayServer, socket};
+use crate::{Identity, Record, SyncEvent};
 use device::Device;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
+use tungstenite::{Message, WebSocket};
 
 const TOKEN: &str = "synthetic-relay-test-token-123456789";
 
@@ -22,6 +28,88 @@ fn until(condition: impl Fn() -> bool) {
         assert!(Instant::now() < end, "condition in time");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+pub(super) struct BridgedSockets {
+    pub _reg_a: WebSocket<socket::Socket>,
+
+    pub _reg_b: WebSocket<socket::Socket>,
+
+    pub caller: WebSocket<socket::Socket>,
+
+    pub callee: WebSocket<socket::Socket>,
+}
+
+pub(super) fn open_bridged_pair(server: &RelayServer) -> BridgedSockets {
+    let config = RelayConfig {
+        enabled: true,
+        url: format!("ws://{}/v1/clipboard", server.address()),
+        token: TOKEN.into(),
+    };
+    let id_a = Identity::generate().unwrap().device_id();
+    let id_b = Identity::generate().unwrap().device_id();
+    let mut reg_a = socket::open(&config, &format!("register/{id_a}")).unwrap();
+    let mut reg_b = socket::open(&config, &format!("register/{id_b}")).unwrap();
+    let _ = reg_a.read().unwrap();
+    let _ = reg_b.read().unwrap();
+    until(|| server.recorder.online_count() == 2);
+
+    let cfg_connect = config.clone();
+    let route_connect = format!("connect/{id_a}/{id_b}");
+    let caller_handle =
+        std::thread::spawn(move || socket::open(&cfg_connect, &route_connect).unwrap());
+
+    reg_b
+        .get_ref()
+        .tcp()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let session = loop {
+        if let Message::Text(text) = reg_b.read().unwrap() {
+            let val: serde_json::Value = serde_json::from_str(&text).unwrap();
+            if let Some(s) = val["incoming"].as_str() {
+                break s.to_owned();
+            }
+        }
+    };
+
+    let mut callee = socket::open(&config, &format!("accept/{id_b}/{session}")).unwrap();
+    let mut caller = caller_handle.join().unwrap();
+    assert_eq!(caller.read().unwrap(), Message::Text("ready".into()));
+    assert_eq!(callee.read().unwrap(), Message::Text("ready".into()));
+
+    BridgedSockets {
+        _reg_a: reg_a,
+        _reg_b: reg_b,
+        caller,
+        callee,
+    }
+}
+
+pub(super) fn query_healthz(address: SocketAddr) -> String {
+    let mut tcp = TcpStream::connect(address).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    tcp.write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") {
+        assert!(header.len() < 1024);
+        let mut byte = [0u8; 1];
+        tcp.read_exact(&mut byte).unwrap();
+        header.push(byte[0]);
+    }
+    let header_str = String::from_utf8(header).unwrap();
+    let length: usize = header_str
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap())
+        })
+        .unwrap();
+    let mut body = vec![0u8; length];
+    tcp.read_exact(&mut body).unwrap();
+    String::from_utf8(body).unwrap()
 }
 
 #[test]

@@ -13,13 +13,15 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_panelCatalog<'l
     env: JNIEnv<'local>,
     _this: JObject<'local>,
 ) -> jstring {
-    let Ok(json) = catch_unwind(crate::store::catalog::catalog_json) else {
-        tracing::error!("取面板目录时 panic");
-        return std::ptr::null_mut();
-    };
-    env.new_string(json)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        let Ok(json) = catch_unwind(crate::store::catalog::catalog_json) else {
+            tracing::error!("取面板目录时 panic");
+            return std::ptr::null_mut();
+        };
+        env.new_string(json)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// 一个 emoji 的五档肤色（JSON 数组，浅到深）；不能接肤色的是空数组。壳长按表情时取。
@@ -29,16 +31,18 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_skinTones<'loca
     _this: JObject<'local>,
     text: JString<'local>,
 ) -> jstring {
-    let Ok(text) = env.get_string(&text).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    let Ok(tones) = catch_unwind(|| qingjian_core::skin_tone_variants(&text)) else {
-        return std::ptr::null_mut();
-    };
-    let json = serde_json::to_string(&tones).expect("字符串列表总能序列化");
-    env.new_string(json)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        let Ok(text) = env.get_string(&text).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(tones) = catch_unwind(|| qingjian_core::skin_tone_variants(&text)) else {
+            return std::ptr::null_mut();
+        };
+        let json = serde_json::to_string(&tones).expect("字符串列表总能序列化");
+        env.new_string(json)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// 「常用」该显示的条目（JSON 数组），用过的在前；`group` 是「符号」或「表情」。壳每次打开面板时取。
@@ -49,21 +53,24 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_panelCommon<'lo
     user_dir: JString<'local>,
     group: JString<'local>,
 ) -> jstring {
-    let (Ok(user_dir), Ok(group)) = (
-        env.get_string(&user_dir).map(String::from),
-        env.get_string(&group).map(String::from),
-    ) else {
-        return std::ptr::null_mut();
-    };
-    let Ok(items) = catch_unwind(|| crate::store::catalog::common(Path::new(&user_dir), &group))
-    else {
-        tracing::error!("排常用时 panic");
-        return std::ptr::null_mut();
-    };
-    let json = serde_json::to_string(&items).expect("字符串列表总能序列化");
-    env.new_string(json)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        let (Ok(user_dir), Ok(group)) = (
+            env.get_string(&user_dir).map(String::from),
+            env.get_string(&group).map(String::from),
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(items) =
+            catch_unwind(|| crate::store::catalog::common(Path::new(&user_dir), &group))
+        else {
+            tracing::error!("排常用时 panic");
+            return std::ptr::null_mut();
+        };
+        let json = serde_json::to_string(&items).expect("字符串列表总能序列化");
+        env.new_string(json)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// 面板里点了一格，记一次使用。
@@ -74,13 +81,16 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_recordPanelUse<
     user_dir: JString<'local>,
     item: JString<'local>,
 ) {
-    let (Ok(user_dir), Ok(item)) = (
-        env.get_string(&user_dir).map(String::from),
-        env.get_string(&item).map(String::from),
-    ) else {
-        return;
-    };
-    if catch_unwind(|| crate::store::catalog::record_use(Path::new(&user_dir), &item)).is_err() {
-        tracing::error!("记面板使用时 panic");
-    }
+    crate::jni::jni_guard(|| {
+        let (Ok(user_dir), Ok(item)) = (
+            env.get_string(&user_dir).map(String::from),
+            env.get_string(&item).map(String::from),
+        ) else {
+            return;
+        };
+        if catch_unwind(|| crate::store::catalog::record_use(Path::new(&user_dir), &item)).is_err()
+        {
+            tracing::error!("记面板使用时 panic");
+        }
+    })
 }

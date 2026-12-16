@@ -46,8 +46,11 @@ pub(super) struct Handler<A: App> {
     /// 面板正在滑入。
     slide: Option<Slide>,
 
-    /// 面板上一次画好的位图，滑入时重贴，见 [`Self::present_again`]。
+    /// 上一次画好的位图，滑入与表面失效时重贴，见 [`Self::present_again`]。
     last_frame: Option<Painted>,
+
+    /// 表面失效了（改尺寸、换倍数、重新显示）：下一帧没有新内容也要重贴上一帧。
+    surface_dirty: bool,
 
     /// 中途出的错，事件循环退出后交给调用方。
     pub(super) error: Option<HostError>,
@@ -98,8 +101,19 @@ impl<A: App> Handler<A> {
             ime_on: false,
             slide: None,
             last_frame: None,
+            surface_dirty: false,
             error: None,
         }
+    }
+
+    /// 表面失效了（改尺寸、换倍数、重新显示），下一帧要把内容重新贴满。
+    fn mark_surface_dirty(&mut self) {
+        self.surface_dirty = true;
+    }
+
+    /// 没有新帧时，表面失效才要重贴最后一帧；取走标志，避免每帧重复贴。
+    fn replay_pending(&mut self) -> bool {
+        std::mem::take(&mut self.surface_dirty)
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop) -> Result<(), HostError> {
@@ -178,6 +192,9 @@ impl<A: App> Handler<A> {
             .runner
             .frame(scale, (width.get(), height.get()), start)?
         else {
+            if self.replay_pending() {
+                self.present_again()?;
+            }
             return Ok(false);
         };
         let painted_at = Instant::now();
@@ -199,9 +216,8 @@ impl<A: App> Handler<A> {
             "重画"
         );
         let more = painted.next_frame.is_some();
-        if self.options.panel {
-            self.last_frame = Some(painted);
-        }
+        self.last_frame = Some(painted);
+        self.surface_dirty = false;
         Ok(more)
     }
 
@@ -217,6 +233,10 @@ impl<A: App> Handler<A> {
         else {
             return Ok(());
         };
+        if painted.content_width != width.get() || painted.content_height != height.get() {
+            host.window.request_redraw();
+            return Ok(());
+        }
         host.surface.resize(width, height)?;
         let mut buffer = host.surface.buffer_mut()?;
         blit(
@@ -267,13 +287,15 @@ impl<A: App> Handler<A> {
                     let (start_x, start_y) = from.unwrap_or((x, y));
                     window.set_outer_position(PhysicalPosition::new(start_x, start_y));
                     let _ = window.request_inner_size(PhysicalSize::new(width, height));
-                    // 显示前先画好，否则会闪一下上次藏起来时的内容
-                    self.runner.invalidate();
+                    // 显示前先画好，否则会闪一下上次藏起来时的内容；同尺寸也要把表面重贴一遍
+                    self.mark_surface_dirty();
                     if let Err(error) = self.redraw() {
                         tracing::warn!(%error, "panel paint failed");
                     }
                     window.set_visible(true);
                     window.focus_window();
+                    // 显示前那次绘制发生在隐藏态；可见后的重绘仍要能重贴表面，不能把 surface_dirty 提前清掉。
+                    self.mark_surface_dirty();
                     window.request_redraw();
                     self.slide = from.map(|from| Slide {
                         from,
@@ -370,7 +392,7 @@ impl<A: App> ApplicationHandler for Handler<A> {
                 return;
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
-                self.runner.invalidate();
+                self.mark_surface_dirty();
                 window.request_redraw();
                 return;
             }
@@ -457,5 +479,73 @@ impl<A: App> ApplicationHandler for Handler<A> {
             _ => return,
         };
         self.dispatch(event_loop, &window, &input);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use taffy::{Dimension, NodeId, Size, Style};
+
+    use super::{Handler, WindowOptions};
+    use crate::app::{App, Runner};
+    use crate::error::RenderError;
+    use crate::fonts::FontLibrary;
+    use crate::scene::Visual;
+    use crate::ui::Ui;
+
+    struct Empty;
+
+    impl App for Empty {
+        type Message = ();
+
+        fn view(
+            &self,
+            ui: &mut Ui<()>,
+            _scale: f32,
+            _size: (u32, u32),
+        ) -> Result<NodeId, RenderError> {
+            ui.scene().node(
+                Style {
+                    size: Size {
+                        width: Dimension::length(100.0),
+                        height: Dimension::length(80.0),
+                    },
+                    ..Style::default()
+                },
+                Visual::solid(crate::Color::rgb(255, 255, 255), 0.0),
+                &[],
+            )
+        }
+
+        fn update(&mut self, (): ()) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn same_size_restore_replays_the_last_frame_instead_of_a_blank_window() {
+        let library = FontLibrary::system("en-US").unwrap();
+        let mut runner = Runner::new(Empty, library);
+        runner.stage().set_animations(false);
+        let mut handler = Handler::new(runner, WindowOptions::new("test", (100.0, 80.0)));
+        let now = Instant::now();
+        let first = handler
+            .runner
+            .frame(1.0, (100, 80), now)
+            .unwrap()
+            .expect("first frame");
+        handler.last_frame = Some(first);
+        // 同尺寸还原或 Show：表面失效，但这一帧没有新内容可画。
+        handler.mark_surface_dirty();
+        let again = handler.runner.frame(1.0, (100, 80), now).unwrap();
+        assert!(again.is_none());
+        assert!(
+            handler.replay_pending(),
+            "a dirty surface must replay the retained frame"
+        );
+        assert!(!handler.replay_pending());
+        assert!(handler.last_frame.is_some());
     }
 }

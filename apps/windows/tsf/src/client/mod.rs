@@ -8,6 +8,6 @@ mod response;
 #[cfg(windows)]
 pub mod pipe;
 
-pub use engine::EngineClient;
+pub use engine::{EngineClient, TimedStream};
 pub use reply::KeyReply;
 pub use response::{KeyResponse, ModeSyncReply};

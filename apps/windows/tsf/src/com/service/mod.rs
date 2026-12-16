@@ -20,13 +20,13 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::TextServices::{
-    ITfDisplayAttributeProvider, ITfKeyEventSink, ITfLangBarItemButton, ITfSource,
-    ITfTextInputProcessor, ITfThreadMgr,
+    ITfDisplayAttributeProvider, ITfKeyEventSink, ITfLangBarItemButton, ITfTextInputProcessor,
+    ITfThreadMgr,
 };
 use windows::core::{ComObject, implement};
 
-use qingjian_platform::KeyCombo;
-use qingjian_platform::protocol::{IndicatorState, InputSettings};
+use qingjian_ipc::KeyCombo;
+use qingjian_ipc::protocol::{IndicatorState, InputSettings};
 
 use super::composition::Shared;
 use super::key::KeyTap;
@@ -76,8 +76,8 @@ pub struct TextService {
     /// 「转换模式」与「输入法开 / 关」两条 compartment 的事件回调；停用时撤掉。
     mode_sinks: RefCell<Advice>,
 
-    /// 线程焦点通知（source + cookie），见 [`super::focus`]；停用时撤掉。
-    focus_sink: RefCell<Option<(ITfSource, u32)>>,
+    /// 线程与文档上下文焦点通知句柄，见 [`super::focus`]；停用时撤掉。
+    focus_sink: RefCell<Option<super::focus::FocusAdvice>>,
 
     /// 单击中英切换键切中英的判定。
     key_tap: KeyTap,
@@ -127,6 +127,8 @@ pub struct TextService {
     /// `OnTestKeyDown` 已问过 Server 的数字键结果；`OnKeyDown` 取走应用，避免再送一次。
     /// 仅注音等会 Consumed 的数字会进这里；Passthrough 的数字在 Test 里直接放行、不缓存。
     pending_digit: RefCell<Option<next::Next>>,
+
+    _module_ref: crate::com::module_ref::ModuleRefGuard,
 }
 
 thread_local! {
@@ -135,7 +137,10 @@ thread_local! {
 }
 
 fn with_active(f: impl FnOnce(&TextService_Impl)) {
-    let service = ACTIVE.with(|active| active.borrow().clone());
+    let service = ACTIVE
+        .try_with(|active| active.try_borrow().ok()?.clone())
+        .ok()
+        .flatten();
     if let Some(service) = service {
         f(&service);
     }
@@ -164,6 +169,30 @@ pub(super) fn on_keyboard_open_changed() {
 /// 本线程得到 / 失去了键盘焦点（见 [`super::focus`]）。失去时落定组句（[`TextService_Impl::set_focus`]）。
 pub(super) fn on_thread_focus(foreground: bool) {
     with_active(|service| service.set_focus(foreground));
+}
+
+/// 同线程内聚焦文档或上下文栈发生变化（见 [`super::focus`]）：当场同步隐私并按需启停轮询定时器。
+pub(super) fn on_document_focus_changed() {
+    with_active(|service| service.handle_document_focus_changed());
+}
+
+/// 管道读写或超时失败（见 [`super::poll`]）：断开连接并进入退避窗口，防止高频重试阻塞宿主 UI 线程。
+pub(super) fn on_transport_error() {
+    with_active(|service| service.disconnect());
+}
+
+pub(super) fn is_service_active() -> bool {
+    ACTIVE
+        .try_with(|active| active.try_borrow().is_ok_and(|value| value.is_some()))
+        .unwrap_or(false)
+}
+
+pub(super) fn has_pending_timer_work() -> bool {
+    let mut pending = false;
+    with_active(|service| {
+        pending = service.key_tap.has_pending_shift() || service.indicator_stale.get();
+    });
+    pending
 }
 
 /// 轮询发现前台会话没连着 Server（见 [`super::poll`]）：补连一次。
@@ -212,9 +241,9 @@ pub(super) fn on_indicator_state(state: IndicatorState) {
 impl TextService {
     #[allow(clippy::new_without_default)] // 有 lock_module 副作用
     pub fn new() -> Self {
-        crate::com::lock_module();
         let engine: SharedClient = Rc::new(RefCell::new(None));
         Self {
+            _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
             thread_mgr: RefCell::new(None),
             client_id: Cell::new(0),
             shared: Shared::new(engine.clone()),
@@ -246,6 +275,14 @@ impl TextService {
 
 impl Drop for TextService {
     fn drop(&mut self) {
-        crate::com::unlock_module();
+        crate::com::external::forget_on_exit(self.thread_mgr.get_mut());
+        crate::com::external::forget_on_exit(self.mode_button.get_mut());
+        crate::com::external::forget_on_exit(self.focus_sink.get_mut());
+        crate::com::external::forget_on_exit(self.mode_sinks.get_mut());
     }
+}
+
+/// 异步编辑会话改变了评审状态，重新计算轮询需要。
+pub(crate) fn on_timer_demand_changed() {
+    with_active(TextService_Impl::refresh_poll_timer);
 }

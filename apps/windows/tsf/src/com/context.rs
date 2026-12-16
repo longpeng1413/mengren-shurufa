@@ -8,13 +8,20 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{GUID, Interface};
 
-/// 这个上下文禁了键盘输入（密码框、空上下文）：所有键放行。读不到按没禁。
-pub(crate) fn keyboard_disabled(context: &ITfContext) -> bool {
-    let Ok(manager) = context.cast::<ITfCompartmentMgr>() else {
-        return false;
-    };
-    flag(&manager, &GUID_COMPARTMENT_KEYBOARD_DISABLED)
-        || flag(&manager, &GUID_COMPARTMENT_EMPTYCONTEXT)
+/// 真正禁止键盘输入的上下文，例如密码框。
+pub(crate) fn keyboard_disabled_only(context: &ITfContext) -> bool {
+    context_flag(context, &GUID_COMPARTMENT_KEYBOARD_DISABLED)
+}
+
+/// 网页正文等空上下文没有组句目标，仍可由 Server 读选区。
+pub(crate) fn empty_context(context: &ITfContext) -> bool {
+    context_flag(context, &GUID_COMPARTMENT_EMPTYCONTEXT)
+}
+
+fn context_flag(context: &ITfContext, guid: &GUID) -> bool {
+    context
+        .cast::<ITfCompartmentMgr>()
+        .is_ok_and(|manager| flag(&manager, guid))
 }
 
 /// 上下文 compartment 里的 `DWORD` 非零。没设过 / 类型不对按 0。

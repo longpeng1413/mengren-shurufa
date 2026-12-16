@@ -109,3 +109,12 @@ if ($Windows) {
     Prune 'qingjian-*-setup.exe' $setup.FullName (Join-Path $ProductRoot 'target\installer') '^qingjian-\d[^-]*(-dev-[0-9a-f+]+)?-windows-x86_64-setup\.exe$'
     Write-Host "Windows：$dest" -ForegroundColor Green
 }
+
+$CacheCleanup = 'D:\mengren-dev\cleanup-cache.ps1'
+if (Test-Path -LiteralPath $CacheCleanup) {
+    try {
+        & $CacheCleanup
+    } catch {
+        Write-Warning "自动检查编译缓存失败（不影响本次安装包）：$_"
+    }
+}

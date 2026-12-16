@@ -105,6 +105,13 @@ impl SpeechModel {
         }
         let dir = self.dir();
         std::fs::create_dir_all(&dir)?;
+        let _dir_lock = acquire_dir_lock(&dir)?;
+        if self.installed() {
+            progress
+                .received
+                .store(self.total_bytes(), Ordering::Relaxed);
+            return Ok(());
+        }
         let marker = dir.join(Self::VERIFIED);
         if marker.exists() {
             std::fs::remove_file(&marker)?;
@@ -173,6 +180,21 @@ impl SpeechModel {
         std::fs::write(&marker, b"ok")?;
         tracing::info!(bytes = done, "speech model downloaded and verified");
         Ok(())
+    }
+}
+
+pub(super) fn acquire_dir_lock(dir: &Path) -> Result<std::fs::File, OfflineError> {
+    let lock_path = dir.join(".download.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(OfflineError::Busy),
+        Err(std::fs::TryLockError::Error(error)) => Err(OfflineError::Io(error)),
     }
 }
 
@@ -308,8 +330,8 @@ fn extract_tar_bz2(archive: &Path, dest: &Path) -> Result<(), OfflineError> {
         .entries()
         .map_err(|error| OfflineError::Decode(format!("cannot read tar entries: {error}")))?;
     for entry in entries {
-        let mut entry = entry
-            .map_err(|error| OfflineError::Decode(format!("invalid tar entry: {error}")))?;
+        let mut entry =
+            entry.map_err(|error| OfflineError::Decode(format!("invalid tar entry: {error}")))?;
         let rel = {
             let path = entry
                 .path()
@@ -517,8 +539,12 @@ const MIN_MIRROR_SPEED_BPS: u64 = 250 * 1024;
 mod tests {
     use std::path::Path;
 
-    use super::{candidate_routes, parse_windows_proxy_server, strip_first_component, verify};
-    use crate::model::ModelFile;
+    use super::{
+        DownloadProgress, acquire_dir_lock, candidate_routes, parse_windows_proxy_server,
+        strip_first_component, verify,
+    };
+    use crate::OfflineError;
+    use crate::model::{ModelFile, SpeechModel};
 
     #[test]
     fn strip_first_component_blocks_traversal() {
@@ -569,5 +595,45 @@ mod tests {
         std::fs::write(&path, b"abcd").unwrap();
         assert!(verify(&path, &file).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn dir_lock_blocks_concurrent_process_download_and_preserves_verified_marker() {
+        let root = std::env::temp_dir().join(format!("mengren-voice-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let model = SpeechModel::with_source(
+            &root,
+            "https://example.invalid/",
+            vec![ModelFile {
+                name: "model.int8.onnx",
+                size: 3,
+                sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            }],
+        );
+        std::fs::create_dir_all(model.dir()).unwrap();
+        let marker = model.dir().join(SpeechModel::VERIFIED);
+        std::fs::write(&marker, b"ok").unwrap();
+        assert!(marker.is_file());
+
+        let lock_file = acquire_dir_lock(&model.dir()).unwrap();
+        assert!(matches!(
+            acquire_dir_lock(&model.dir()),
+            Err(OfflineError::Busy)
+        ));
+
+        let progress = DownloadProgress::new();
+        assert!(matches!(
+            model.download("", &progress),
+            Err(OfflineError::Busy)
+        ));
+        assert!(
+            marker.is_file(),
+            ".verified marker must be preserved when concurrent lock blocks download"
+        );
+        assert_eq!(std::fs::read(&marker).unwrap(), b"ok");
+
+        drop(lock_file);
+        assert!(acquire_dir_lock(&model.dir()).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -12,13 +12,15 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_shuangpinChoice
     env: JNIEnv<'local>,
     _this: JObject<'local>,
 ) -> jstring {
-    let Ok(choices) = catch_unwind(crate::shuangpin_choices) else {
-        return std::ptr::null_mut();
-    };
-    let json = serde_json::to_string(&choices).expect("方案列表总能序列化");
-    env.new_string(json)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        let Ok(choices) = catch_unwind(crate::shuangpin_choices) else {
+            return std::ptr::null_mut();
+        };
+        let json = serde_json::to_string(&choices).expect("方案列表总能序列化");
+        env.new_string(json)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// `scheme` 的 [`crate::ShuangpinKeycap`] 列表 JSON；认不出的方案是空数组。
@@ -28,14 +30,16 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_shuangpinKeycap
     _this: JObject<'local>,
     scheme: JString<'local>,
 ) -> jstring {
-    let Ok(scheme) = env.get_string(&scheme).map(String::from) else {
-        return std::ptr::null_mut();
-    };
-    let Ok(keycaps) = catch_unwind(|| crate::shuangpin_keycaps(&scheme)) else {
-        return std::ptr::null_mut();
-    };
-    let json = serde_json::to_string(&keycaps).expect("键帽总能序列化");
-    env.new_string(json)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        let Ok(scheme) = env.get_string(&scheme).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        let Ok(keycaps) = catch_unwind(|| crate::shuangpin_keycaps(&scheme)) else {
+            return std::ptr::null_mut();
+        };
+        let json = serde_json::to_string(&keycaps).expect("键帽总能序列化");
+        env.new_string(json)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }

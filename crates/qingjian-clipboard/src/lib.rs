@@ -1,5 +1,11 @@
 //! 青简剪贴板的平台无关部分。这里不放窗口与界面。
 
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
+
 mod capture;
 mod edge;
 mod error;

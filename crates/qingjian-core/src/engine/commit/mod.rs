@@ -125,7 +125,7 @@ impl Engine {
         // 一段拼音里的第一个词：记下整段的学习键，整段分几次选完时合起来看（见 [`Self::finish_buffer`]）；
         // `split` 表示这次上屏接在同一段拼音里前一次上屏之后
         let split = self.chain.same_buffer();
-        if !split {
+        if !self.private && !split {
             let (_, key) = self.whole_scope();
             self.chain.begin_buffer(key);
         }
@@ -189,10 +189,11 @@ impl Engine {
                 self.whole_scope()
             }
         };
-        self.apply_retraction(&input, &candidate.text);
+        if !self.private {
+            self.apply_retraction(&input, &candidate.text);
+        }
         self.recording.clear();
         for (typed, intended) in &typos {
-            tracing::debug!(typed, intended, "记录敲错");
             self.learner.record_typo(typed, intended);
         }
         let mut keys =
@@ -242,55 +243,57 @@ impl Engine {
         // 上屏即收尾：码段清空、回初始态（数字键与「标点先上屏」都走这里）
         self.aux_code = None;
         let buffer_left = !self.composition.is_empty();
-        match candidate.kind {
-            CandidateKind::Chinese | CandidateKind::Cloud | CandidateKind::Code => {
-                // 形码没有音节，`record_word` 里按音节数做的整段造词自然不会触发
-                self.record_word(
-                    &candidate.text,
-                    &candidate.syllables,
-                    EXPLICIT_TRANSITION_WEIGHT,
-                    true,
-                    buffer_left,
-                );
-            }
-            CandidateKind::Sentence => match sentence_words {
-                Some(words) => {
-                    // 句末的英文词（我想学好rust 的 rust）记进个人英文词表，和英文候选上屏一样
-                    if let Some(word) = words.last().filter(|w| is_english_word(w)) {
-                        self.learner.learn_english(&word.text);
-                    }
-                    // 紧接着同一段拼音里自选的词（`jidiaole` 选了 挤，剩下的 掉了 走整句）：接缝是用户自己定的，
-                    // 第一个词的转移按自选记双份。不参与两词造词：我 + 的… 这种接缝太常见、转移计数早就够了，
-                    // 会把 我的 一类造成用户词；整段合成词由 [`Self::finish_buffer`] 管
-                    let junction = self.chain.same_buffer() && self.chain.previous().is_some();
-                    let last = words.len() - 1;
-                    for (index, word) in words.iter().enumerate() {
-                        let times = if index == 0 && junction {
-                            EXPLICIT_TRANSITION_WEIGHT
-                        } else {
-                            1
-                        };
-                        self.record_word(
-                            &word.text,
-                            &word.syllables,
-                            times,
-                            false,
-                            buffer_left || index < last,
-                        );
-                    }
+        if !self.private {
+            match candidate.kind {
+                CandidateKind::Chinese | CandidateKind::Cloud | CandidateKind::Code => {
+                    // 形码没有音节，`record_word` 里按音节数做的整段造词自然不会触发
+                    self.record_word(
+                        &candidate.text,
+                        &candidate.syllables,
+                        EXPLICIT_TRANSITION_WEIGHT,
+                        true,
+                        buffer_left,
+                    );
                 }
-                None => self.chain.reset(),
-            },
-            CandidateKind::English
-            | CandidateKind::Shortcut
-            | CandidateKind::Custom(_)
-            | CandidateKind::Emoji
-            | CandidateKind::Kaomoji
-            | CandidateKind::Symbol
-            | CandidateKind::Generated => self.chain.reset(),
+                CandidateKind::Sentence => match sentence_words {
+                    Some(words) => {
+                        // 句末的英文词（我想学好rust 的 rust）记进个人英文词表，和英文候选上屏一样
+                        if let Some(word) = words.last().filter(|w| is_english_word(w)) {
+                            self.learner.learn_english(&word.text);
+                        }
+                        // 紧接着同一段拼音里自选的词（`jidiaole` 选了 挤，剩下的 掉了 走整句）：接缝是用户自己定的，
+                        // 第一个词的转移按自选记双份。不参与两词造词：我 + 的… 这种接缝太常见、转移计数早就够了，
+                        // 会把 我的 一类造成用户词；整段合成词由 [`Self::finish_buffer`] 管
+                        let junction = self.chain.same_buffer() && self.chain.previous().is_some();
+                        let last = words.len() - 1;
+                        for (index, word) in words.iter().enumerate() {
+                            let times = if index == 0 && junction {
+                                EXPLICIT_TRANSITION_WEIGHT
+                            } else {
+                                1
+                            };
+                            self.record_word(
+                                &word.text,
+                                &word.syllables,
+                                times,
+                                false,
+                                buffer_left || index < last,
+                            );
+                        }
+                    }
+                    None => self.chain.reset(),
+                },
+                CandidateKind::English
+                | CandidateKind::Shortcut
+                | CandidateKind::Custom(_)
+                | CandidateKind::Emoji
+                | CandidateKind::Kaomoji
+                | CandidateKind::Symbol
+                | CandidateKind::Generated => self.chain.reset(),
+            }
         }
         // 一次整句上屏里的几个词不算分段选，只有这段拼音经过至少两次上屏才合起来看
-        let phrase = if split && !buffer_left {
+        let phrase = if !self.private && split && !buffer_left {
             self.finish_buffer()
         } else {
             None
@@ -390,7 +393,6 @@ impl Engine {
         if !self.knows_word(&candidate)
             && self.learner.choice_weight(&key, &candidate.text) >= AUTO_WORD_THRESHOLD_SAME_BUFFER
         {
-            tracing::debug!(text = %candidate.text, "整段拼音分次选完，自动造词");
             self.learner
                 .learn_word(&candidate.text, &candidate.syllables);
         }
@@ -432,7 +434,6 @@ impl Engine {
         if last.text == text {
             return;
         }
-        tracing::debug!(retracted = %last.text, chosen = %text, "上次选错了，撤销它的学习");
         self.logger.record(InputLogEntry::Retract {
             of: last.log_id,
             text: last.text.clone(),
@@ -649,7 +650,6 @@ impl Engine {
         if self.knows_word(&candidate) {
             return;
         }
-        tracing::debug!(text = %candidate.text, "自动造词");
         self.learner
             .learn_word(&candidate.text, &candidate.syllables);
     }

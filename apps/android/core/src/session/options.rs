@@ -58,6 +58,11 @@ impl Session {
     /// 私密输入（应用声明不要学习的输入框，如浏览器的无痕标签页）：不学习、不记生词与统计、不发云端，同 PC。
     /// 壳每次换输入框时按输入框交一次。
     pub fn set_private(&mut self, private: bool) {
+        if self.engine.is_private() != private {
+            self.engine.discard_input();
+            self.voice_cancel();
+            self.reset();
+        }
         self.engine.set_private(private);
     }
 

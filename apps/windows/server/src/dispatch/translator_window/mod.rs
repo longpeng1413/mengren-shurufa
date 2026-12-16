@@ -27,9 +27,10 @@ impl Router {
             return;
         }
         let foreground = self.foreground_session();
-        if foreground
-            .and_then(|session| self.sessions.get(&session))
-            .is_some_and(|info| info.private)
+        if self.is_private()
+            || foreground
+                .and_then(|session| self.sessions.get(&session))
+                .is_some_and(|info| info.private)
         {
             self.status.open_translator(TranslatorOpen::Plain);
             return;
@@ -107,6 +108,9 @@ impl Router {
             return false;
         }
         self.translator_window.pending = None;
+        if self.is_private() || self.sessions.get(&session).is_some_and(|info| info.private) {
+            return true;
+        }
         let text = text.trim();
         tracing::info!(
             ?session,
@@ -124,14 +128,29 @@ impl Router {
 
     /// tick 里看一眼：到点没收到选区就开空窗口。
     pub(super) fn advance_translator_window(&mut self) {
-        if self
-            .translator_window
-            .pending
-            .is_some_and(|pending| Instant::now() >= pending.deadline)
+        if let Some(pending) = self.translator_window.pending
+            && Instant::now() >= pending.deadline
         {
             self.translator_window.pending = None;
             tracing::info!("translator window: no selection reply in time");
-            self.status.open_translator(TranslatorOpen::Probe);
+            if !self.is_private()
+                && !self
+                    .sessions
+                    .get(&pending.session)
+                    .is_some_and(|info| info.private)
+            {
+                self.status.open_translator(TranslatorOpen::Probe);
+            }
+        }
+    }
+
+    pub(super) fn cancel_translator_selection(&mut self, session: SessionId) {
+        if self
+            .translator_window
+            .pending
+            .is_some_and(|pending| pending.session == session)
+        {
+            self.translator_window.pending = None;
         }
     }
 

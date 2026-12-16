@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use qingjian_core::storage::{read_text_lossy, write_atomic_str};
 use qingjian_core::{Language, Sense, Translation};
@@ -90,12 +90,21 @@ impl PersonalGlossary {
         if !self.dirty {
             return Ok(());
         }
-        self.save_to(&path)?;
+        write_atomic_str(&path, &self.render())?;
         self.dirty = false;
         Ok(())
     }
 
-    fn save_to(&self, path: &Path) -> Result<(), GlossaryError> {
+    pub(crate) fn enqueue_save(&mut self, enqueue: fn(PathBuf, String)) {
+        if self.dirty
+            && let Some(path) = self.path.clone()
+        {
+            enqueue(path, self.render());
+            self.dirty = false;
+        }
+    }
+
+    fn render(&self) -> String {
         let mut text = format!(
             "# 青简个人释义表（{}）：释义兜底从云端写来的，格式同随包释义表，可手改。词\\t[词性. ]译词[|读音]\n",
             self.language.code()
@@ -110,8 +119,7 @@ impl PersonalGlossary {
             }
             text.push('\n');
         }
-        write_atomic_str(path, &text)?;
-        Ok(())
+        text
     }
 }
 

@@ -48,7 +48,7 @@ impl Scene {
 
     /// 节点连同子树画出来的范围（画布像素），父节点左上角在 `(x, y)`；含投影、描边伸出的部分。
     pub fn subtree_extent(&self, node: NodeId, x: f32, y: f32) -> Result<Extent, RenderError> {
-        let layout = self.tree.layout(node)?;
+        let layout = self.box_layout(node)?;
         let (nx, ny) = (x + layout.location.x, y + layout.location.y);
         let mut extent = Extent {
             left: nx,
@@ -62,7 +62,7 @@ impl Scene {
 
     /// 节点盒子的中心（画布像素），父节点左上角在 `(x, y)`：姿态绕它旋转缩放。
     pub fn center(&self, node: NodeId, x: f32, y: f32) -> Result<(f32, f32), RenderError> {
-        let layout = self.tree.layout(node)?;
+        let layout = self.box_layout(node)?;
         Ok((
             x + layout.location.x + layout.size.width / 2.0,
             y + layout.location.y + layout.size.height / 2.0,
@@ -77,7 +77,7 @@ impl Scene {
             if parent == root {
                 break;
             }
-            let location = self.tree.layout(parent)?.location;
+            let location = self.box_layout(parent)?.location;
             origin.0 += location.x;
             origin.1 += location.y;
             current = self.tree.parent(parent);

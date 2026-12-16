@@ -117,31 +117,34 @@ impl VoiceLexicon {
     /// 导出供支持原生热词的离线模型（如 Qwen3-ASR）注入的热词列表，自动过滤虚词片段并限制条数。
     pub fn prompt_hotwords(&self, limit: usize) -> Vec<String> {
         let mut out = Vec::new();
-        let mut push_unique = |word: &str| {
-            let trimmed = word.trim();
-            if trimmed.chars().count() < 2
-                || is_noisy_hotword_fragment(trimmed)
-                || out.len() >= limit
-            {
-                return;
-            }
-            if !out
-                .iter()
-                .any(|existing: &String| existing.eq_ignore_ascii_case(trimmed))
-            {
-                out.push(trimmed.to_owned());
-            }
-        };
         for (_, right) in &self.replacements {
-            push_unique(right);
+            push_prompt_hotword(&mut out, right, limit);
         }
         for word in &self.hotwords {
-            push_unique(word);
+            push_prompt_hotword(&mut out, word, limit);
         }
         for word in &self.ascii_hotwords {
-            push_unique(word);
+            push_prompt_hotword(&mut out, word, limit);
         }
         out
+    }
+}
+
+pub(crate) fn push_prompt_hotword(out: &mut Vec<String>, word: &str, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let cleaned = word.replace([',', '\0', '\r', '\n'], "");
+    let trimmed = cleaned.trim();
+    let count = trimmed.chars().count();
+    if !(MIN_HOTWORD_CHARS..=16).contains(&count) || is_noisy_hotword_fragment(trimmed) {
+        return;
+    }
+    if !out
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        out.push(trimmed.to_owned());
     }
 }
 

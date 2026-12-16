@@ -8,12 +8,12 @@ mod round_rect;
 use qingjian_render::Pixmap;
 use windows::Win32::Foundation::{COLORREF, E_INVALIDARG, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC, SetViewportOrgEx,
+    AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, HDC, RestoreDC, SaveDC, SetViewportOrgEx,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::{Error, Result};
 
-use self::canvas::Canvas;
+pub(super) use self::canvas::Surface;
 use self::round_rect::RoundRect;
 
 /// 内容四周留给阴影的宽度（逻辑像素）。
@@ -28,6 +28,33 @@ const AMBIENT_MAX: f64 = 18.0;
 /// 阴影留白的物理像素宽度（`dpi` 96 为 100%）。
 pub(super) fn shadow_margin(dpi: u32) -> i32 {
     ((SHADOW_MARGIN * dpi as i32) / 96).max(1)
+}
+
+/// 保存一份 DC 状态并在离开作用域时还原，内容闭包提前返回或 unwind 也不污染持久化 memdc。
+struct DcGuard {
+    hdc: HDC,
+    saved: i32,
+}
+
+impl DcGuard {
+    fn new(hdc: HDC) -> Self {
+        // SAFETY: 保存的是本次合成持有的内存 DC，还原由 Drop 配对完成。
+        let saved = unsafe { SaveDC(hdc) };
+        Self { hdc, saved }
+    }
+}
+
+impl Drop for DcGuard {
+    fn drop(&mut self) {
+        // SAFETY: 与 new 里的 SaveDC 配对；保存失败时把视口原点改回默认。
+        unsafe {
+            if self.saved != 0 {
+                let _ = RestoreDC(self.hdc, self.saved);
+            } else {
+                let _ = SetViewportOrgEx(self.hdc, 0, 0, None);
+            }
+        }
+    }
 }
 
 /// 一次合成的输入。
@@ -55,15 +82,17 @@ pub(super) struct Layered<'a> {
 }
 
 /// 合成一帧并贴到分层窗口上。
-pub(super) fn composite(hwnd: HWND, layered: &Layered) -> Result<()> {
+pub(super) fn composite(surface: &Surface, hwnd: HWND, layered: &Layered) -> Result<()> {
     let (w, h) = layered.win_size;
     if w <= 0 || h <= 0 {
         return Err(Error::from(E_INVALIDARG));
     }
-    let mut canvas = Canvas::new(w, h)?;
+    let mut canvas = surface.canvas(w, h)?;
+    let stride = canvas.size.0 as usize;
     let round = RoundRect::content(layered.content, layered.margin, layered.corner_radius);
     fill_shadow_and_background(
         canvas.pixels(),
+        stride,
         w,
         h,
         &round,
@@ -73,6 +102,8 @@ pub(super) fn composite(hwnd: HWND, layered: &Layered) -> Result<()> {
 
     // 视口原点挪到内容左上，内容闭包按自己的坐标画。
     let hdc = canvas.dc();
+    // 内容闭包会选字体、画笔：先存一份 DC 状态，画完整个还原，别让谁把持久化 memdc 的默认字体留在别人手里。
+    let _guard = DcGuard::new(hdc);
     unsafe {
         let _ = SetViewportOrgEx(hdc, layered.margin, layered.margin, None);
     }
@@ -83,21 +114,24 @@ pub(super) fn composite(hwnd: HWND, layered: &Layered) -> Result<()> {
         bottom: layered.content.1,
     };
     (layered.paint)(hdc, client);
-    unsafe {
-        let _ = SetViewportOrgEx(hdc, 0, 0, None);
-    }
     // GDI 只写 RGB、把碰到的像素 alpha 留成 0（分层窗口里会全透明），画完把内容区补回 255。
-    restore_content_alpha(canvas.pixels(), w, h, &round);
+    restore_content_alpha(canvas.pixels(), stride, w, h, &round);
     update(hwnd, canvas.dc(), layered.win_pos, (w, h), 255)
 }
 
 /// 把渲染器出的预乘 RGBA 位图（已含阴影边）贴到分层窗口上，`win_pos` 是位图左上角的屏幕坐标。
-pub(super) fn present(hwnd: HWND, pixmap: &Pixmap, win_pos: (i32, i32)) -> Result<()> {
-    present_with_alpha(hwnd, pixmap, win_pos, 255)
+pub(super) fn present(
+    surface: &Surface,
+    hwnd: HWND,
+    pixmap: &Pixmap,
+    win_pos: (i32, i32),
+) -> Result<()> {
+    present_with_alpha(surface, hwnd, pixmap, win_pos, 255)
 }
 
 /// 同 [`present`]，整个窗口再乘一个不透明度（255 为不透明）。
 pub(super) fn present_with_alpha(
+    surface: &Surface,
     hwnd: HWND,
     pixmap: &Pixmap,
     win_pos: (i32, i32),
@@ -107,13 +141,18 @@ pub(super) fn present_with_alpha(
     if w <= 0 || h <= 0 {
         return Err(Error::from(E_INVALIDARG));
     }
-    let mut canvas = Canvas::new(w, h)?;
+    let mut canvas = surface.canvas(w, h)?;
+    let stride = canvas.size.0 as usize;
     // tiny-skia 是 RGBA，DIB 是 BGRA；都是预乘，只换通道顺序。
-    for (dst, src) in canvas.pixels().chunks_exact_mut(4).zip(pixmap.pixels()) {
-        dst[0] = src.blue();
-        dst[1] = src.green();
-        dst[2] = src.red();
-        dst[3] = src.alpha();
+    let width = w as usize;
+    for (dst, src) in canvas
+        .pixels()
+        .chunks_exact_mut(stride * 4)
+        .zip(pixmap.pixels().chunks_exact(width))
+    {
+        for (dst, src) in dst.chunks_exact_mut(4).zip(src) {
+            dst.copy_from_slice(&[src.blue(), src.green(), src.red(), src.alpha()]);
+        }
     }
     update(hwnd, canvas.dc(), win_pos, (w, h), alpha)
 }
@@ -158,6 +197,7 @@ fn update(
 /// 阴影从内容边缘就开始淡出，不偏移、不填实心色带（否则底边多一道生硬暗带）。
 fn fill_shadow_and_background(
     pixels: &mut [u8],
+    stride: usize,
     w: i32,
     h: i32,
     round: &RoundRect,
@@ -172,7 +212,7 @@ fn fill_shadow_and_background(
     let margin = (margin as f64).max(1.0);
     for y in 0..h {
         for x in 0..w {
-            let idx = ((y * w + x) * 4) as usize;
+            let idx = (y as usize * stride + x as usize) * 4;
             let d = round.distance(x, y);
             if d <= 0.0 {
                 pixels[idx] = bg_b;
@@ -194,11 +234,11 @@ fn fill_shadow_and_background(
 }
 
 /// 把内容区所有像素 alpha 补成 255。
-fn restore_content_alpha(pixels: &mut [u8], w: i32, h: i32, round: &RoundRect) {
+fn restore_content_alpha(pixels: &mut [u8], stride: usize, w: i32, h: i32, round: &RoundRect) {
     for y in 0..h {
         for x in 0..w {
             if round.distance(x, y) <= 0.0 {
-                let idx = ((y * w + x) * 4) as usize;
+                let idx = (y as usize * stride + x as usize) * 4;
                 pixels[idx + 3] = 255;
             }
         }

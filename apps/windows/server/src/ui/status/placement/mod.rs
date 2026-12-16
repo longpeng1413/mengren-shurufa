@@ -32,6 +32,9 @@ pub(super) struct Placement {
     /// 前台全屏、暂时收起了（见 [`super::fullscreen`]）。
     pub(super) fullscreen_hidden: Cell<bool>,
 
+    /// 用户正拖着状态条（WM_ENTERSIZEMOVE 到 WM_EXITSIZEMOVE）：这期间系统给的 DPI 建议矩形会跟着拖动过时。
+    pub(super) moving: Cell<bool>,
+
     /// 点格 / 拖动结束回给 Router。
     events: StatusEvents,
 }
@@ -45,6 +48,7 @@ impl Placement {
             pos: Cell::new(None),
             cells: RefCell::new(Vec::new()),
             fullscreen_hidden: Cell::new(false),
+            moving: Cell::new(false),
             events,
         }
     }

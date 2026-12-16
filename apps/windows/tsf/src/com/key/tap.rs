@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_LCONTROL, VK_LSHIFT, VK_RCONTROL, VK_RSHIFT, VK_SHIFT,
 };
 
-use qingjian_platform::{SwitchKey, SwitchKeys};
+use qingjian_ipc::{SwitchKey, SwitchKeys};
 
 #[derive(Default)]
 pub(crate) struct KeyTap {
@@ -96,6 +96,11 @@ impl KeyTap {
     /// 用户在等待窗口内开始敲别的键：立即把待定 Shift 当单击落实。
     pub(crate) fn take_pending_shift(&self) -> bool {
         self.pending_shift.take().is_some()
+    }
+
+    /// 当前是否有等待双击超时判定的单击 Shift。
+    pub(crate) fn has_pending_shift(&self) -> bool {
+        self.pending_shift.get().is_some()
     }
 }
 

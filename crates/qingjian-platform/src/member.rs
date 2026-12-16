@@ -1,7 +1,11 @@
 //! Windows 会员凭据：使用当前 Windows 用户的 DPAPI 加密，不进入配置导出和日志。
 
+#[cfg(feature = "predict")]
 use qingjian_predict::subscription::Account;
-use std::path::Path;
+use std::{
+    io::{self, Write},
+    path::Path,
+};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
@@ -15,8 +19,10 @@ pub fn path() -> Option<std::path::PathBuf> {
     })
 }
 
+#[cfg(feature = "predict")]
 pub struct Store;
 
+#[cfg(feature = "predict")]
 impl qingjian_predict::subscription::CredentialStore for Store {
     fn lock(&self) -> Result<Box<dyn Send>, String> {
         let path = path()
@@ -45,6 +51,7 @@ impl qingjian_predict::subscription::CredentialStore for Store {
     }
 }
 
+#[cfg(feature = "predict")]
 pub fn install() {
     qingjian_predict::subscription::install_store(std::sync::Arc::new(Store));
     qingjian_predict::youdao::install_secret_loader(load_youdao_secret);
@@ -54,16 +61,26 @@ pub fn save_youdao_secret(secret: &str) -> Result<(), Box<dyn std::error::Error 
     let path = path()
         .ok_or("No local data directory")?
         .with_file_name("youdao.dpapi");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(path, crypt(secret.as_bytes(), true)?)?;
+    save_encrypted(&path, secret.as_bytes())?;
+    crate::logs::secrets::register(secret);
     Ok(())
 }
 
+#[cfg(feature = "predict")]
 fn load_youdao_secret() -> Option<String> {
     let path = path()?.with_file_name("youdao.dpapi");
-    String::from_utf8(crypt(&std::fs::read(path).ok()?, false).ok()?).ok()
+    load_encrypted(&path)
+        .ok()
+        .and_then(|plain| match String::from_utf8(plain) {
+            Ok(secret) => {
+                crate::logs::secrets::register(&secret);
+                Some(secret)
+            }
+            Err(_) => {
+                tracing::warn!("Invalid credential encoding");
+                None
+            }
+        })
 }
 
 /// 中转令牌独立于会员和有道，不写入普通配置或导出文件。
@@ -74,18 +91,25 @@ pub fn save_relay_secret(secret: &str) -> Result<(), Box<dyn std::error::Error +
     let path = path()
         .ok_or("No local data directory")?
         .with_file_name("clipboard-relay.dpapi");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, crypt(secret.as_bytes(), true)?)?;
-    std::fs::rename(temporary, path)?;
+    save_encrypted(&path, secret.as_bytes())?;
+    crate::logs::secrets::register(secret);
     Ok(())
 }
 
 pub fn load_relay_secret() -> Option<String> {
     let path = path()?.with_file_name("clipboard-relay.dpapi");
-    String::from_utf8(crypt(&std::fs::read(path).ok()?, false).ok()?).ok()
+    load_encrypted(&path)
+        .ok()
+        .and_then(|plain| match String::from_utf8(plain) {
+            Ok(secret) => {
+                crate::logs::secrets::register(&secret);
+                Some(secret)
+            }
+            Err(_) => {
+                tracing::warn!("Invalid credential encoding");
+                None
+            }
+        })
 }
 
 pub fn clear_relay_secret() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -100,26 +124,67 @@ pub fn clear_relay_secret() -> Result<(), Box<dyn std::error::Error + Send + Syn
 }
 
 /// 将整套凭据加密后替换磁盘记录；不会创建明文临时文件。
+#[cfg(feature = "predict")]
 pub fn save(
     path: &Path,
     account: &Account,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let plain = serde_json::to_vec(account)?;
-    let encrypted = crypt(&plain, true)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temp = path.with_extension("tmp");
-    std::fs::write(&temp, encrypted)?;
-    std::fs::rename(&temp, path)?;
+    let plain = serde_json::to_vec(account).inspect_err(|_| {
+        tracing::warn!("Could not encode membership credentials");
+    })?;
+    save_encrypted(path, &plain)?;
+    register_account(account);
     Ok(())
 }
 
+fn save_encrypted(
+    path: &Path,
+    plain: &[u8],
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let encrypted = crypt(plain, true).inspect_err(|error| {
+        tracing::warn!(code = error.code().0, "Could not encrypt credential file");
+    })?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).inspect_err(|error| {
+            tracing::warn!(kind = ?error.kind(), "Could not create credential directory");
+        })?;
+    }
+    qingjian_core::storage::write_atomic_private(path, |file| file.write_all(&encrypted))
+        .inspect_err(
+            |error| tracing::warn!(kind = ?error.kind(), "Could not write credential file"),
+        )?;
+    Ok(())
+}
+
+#[cfg(feature = "predict")]
 pub fn load(path: &Path) -> Result<Account, Box<dyn std::error::Error + Send + Sync>> {
-    Ok(serde_json::from_slice(&crypt(
-        &std::fs::read(path)?,
-        false,
-    )?)?)
+    let account: Account = serde_json::from_slice(&load_encrypted(path)?).inspect_err(|_| {
+        tracing::warn!("Invalid membership credential data");
+    })?;
+    register_account(&account);
+    Ok(account)
+}
+
+#[cfg(feature = "predict")]
+fn register_account(account: &Account) {
+    for token in [
+        &account.access_token,
+        &account.refresh_token,
+        &account.id_token,
+    ] {
+        crate::logs::secrets::register(token);
+    }
+}
+
+fn load_encrypted(path: &Path) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    let encrypted = std::fs::read(path).inspect_err(|error| {
+        if error.kind() != io::ErrorKind::NotFound {
+            tracing::warn!(kind = ?error.kind(), "Could not read credential file");
+        }
+    })?;
+    Ok(crypt(&encrypted, false).inspect_err(|error| {
+        tracing::warn!(code = error.code().0, "Could not decrypt credential file");
+    })?)
 }
 
 fn crypt(input: &[u8], encrypt: bool) -> Result<Vec<u8>, windows::core::Error> {
@@ -153,8 +218,15 @@ fn crypt(input: &[u8], encrypt: bool) -> Result<Vec<u8>, windows::core::Error> {
                 &mut output,
             )?;
         }
-        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+        let result = if output.cbData == 0 || output.pbData.is_null() {
+            b"".as_slice()
+        } else {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize)
+        }
+        .to_vec();
+        if !output.pbData.is_null() {
+            let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+        }
         Ok(result)
     }
 }

@@ -11,17 +11,21 @@ use crate::com::log::log;
 use crate::com::service;
 
 #[implement(ITfCompartmentEventSink)]
-struct SystemModeSink;
+struct SystemModeSink {
+    _module_ref: crate::com::module_ref::ModuleRefGuard,
+}
 
 impl ITfCompartmentEventSink_Impl for SystemModeSink_Impl {
     fn OnChange(&self, rguid: *const GUID) -> Result<()> {
-        let guid = unsafe { *rguid };
-        if guid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION {
-            service::on_conversion_mode_changed();
-        } else if guid == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
-            service::on_keyboard_open_changed();
-        }
-        Ok(())
+        crate::com::ffi::ffi_guard_result(|| {
+            let guid = unsafe { crate::com::ffi::read_guid(rguid)? };
+            if guid == GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION {
+                service::on_conversion_mode_changed();
+            } else if guid == GUID_COMPARTMENT_KEYBOARD_OPENCLOSE {
+                service::on_keyboard_open_changed();
+            }
+            Ok(())
+        })
     }
 }
 
@@ -30,7 +34,10 @@ pub(crate) type Advice = Vec<(ITfSource, u32)>;
 
 /// 两条 compartment 各挂一个回调；一条挂不上只记日志，另一条照常。
 pub(crate) fn advise(thread_mgr: &ITfThreadMgr) -> Advice {
-    let sink: ITfCompartmentEventSink = SystemModeSink.into();
+    let sink: ITfCompartmentEventSink = SystemModeSink {
+        _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+    }
+    .into();
     let targets = [
         ("转换模式", super::conversion_compartment(thread_mgr)),
         ("输入法开 / 关", super::openclose_compartment(thread_mgr)),
@@ -40,7 +47,7 @@ pub(crate) fn advise(thread_mgr: &ITfThreadMgr) -> Advice {
         .filter_map(|(what, compartment)| {
             compartment
                 .and_then(|compartment| advise_one(&compartment, &sink))
-                .map_err(|error| log(&format!("监听{what}失败: {error}")))
+                .map_err(|error| log(format_args!("监听{what}失败: {error}")))
                 .ok()
         })
         .collect()

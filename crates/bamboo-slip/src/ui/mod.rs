@@ -14,7 +14,7 @@ mod event;
 mod interact;
 mod interaction;
 mod key;
-mod response;
+pub(crate) mod response;
 mod scroll;
 mod searchable;
 mod state;

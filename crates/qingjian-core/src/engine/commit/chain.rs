@@ -75,6 +75,21 @@ impl CommitChain {
         &self.buffer_key
     }
 
+    pub(in crate::engine) fn erase(&mut self) {
+        use zeroize::Zeroize;
+        if let Some((word, syllables)) = &mut self.previous {
+            word.zeroize();
+            syllables.zeroize();
+        }
+        self.earlier.zeroize();
+        for (word, syllables) in &mut self.buffer_words {
+            word.zeroize();
+            syllables.zeroize();
+        }
+        self.buffer_key.zeroize();
+        self.reset();
+    }
+
     /// 打断链。
     pub fn reset(&mut self) {
         self.previous = None;

@@ -6,6 +6,7 @@ mod tests;
 
 mod secure;
 
+pub(crate) use secure::MAX_MESSAGE;
 pub use secure::SecureChannel;
 
 use std::io::{Read, Write};
@@ -30,7 +31,7 @@ const PAIR_CONFIRM: &[u8] = b"paired";
 /// 同步的消息都是 JSON 或以记录头开头，不会是这几个字节。
 pub(crate) const NOT_PAIRED: &[u8] = b"\0not-paired";
 
-pub(super) const NOT_PAIRED_ACK: &[u8] = b"\0not-paired-received";
+pub(crate) const NOT_PAIRED_ACK: &[u8] = b"\0not-paired-received";
 
 /// SPAKE2 消息的长度上限，正常是 33 字节。
 const MAX_SPAKE_MESSAGE: usize = 256;
@@ -49,18 +50,18 @@ pub enum Opening {
     Persistent,
 }
 
-pub(crate) fn noise_params(with_psk: bool) -> NoiseParams {
+pub(crate) fn noise_params(with_psk: bool) -> Result<NoiseParams, SyncError> {
     let pattern = if with_psk {
         "Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s"
     } else {
         "Noise_XX_25519_ChaChaPoly_BLAKE2s"
     };
-    pattern.parse().expect("the pattern is a valid constant")
+    Ok(pattern.parse()?)
 }
 
 /// 生成 6 位配对码，用一次就作废由调用方保证。
 pub fn generate_pair_code() -> Result<String, SyncError> {
-    let random = snow::Builder::new(noise_params(false)).generate_keypair()?;
+    let random = snow::Builder::new(noise_params(false)?).generate_keypair()?;
     let value = random
         .private
         .iter()

@@ -108,6 +108,9 @@ pub fn measure(item: &mut MEASUREITEMSTRUCT) {
         let mut size = SIZE::default();
         unsafe {
             let dc = GetDC(Some(open.owner));
+            if dc.is_invalid() {
+                return;
+            }
             let old = SelectObject(dc, open.font.into());
             let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
             SelectObject(dc, old);

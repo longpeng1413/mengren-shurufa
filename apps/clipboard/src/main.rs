@@ -86,11 +86,13 @@ fn show_neon(success: bool) {
 
 #[cfg(windows)]
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+    use qingjian_ipc::logs::secrets::MaskingWriter;
     use tracing_subscriber::fmt::writer::MakeWriterExt;
+    let masked_stderr = || MaskingWriter::new(std::io::stderr());
 
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let dir = qingjian_platform::dirs::log_dir().and_then(|dir| {
+    let dir = qingjian_ipc::dirs::log_dir().and_then(|dir| {
         std::fs::create_dir_all(&dir).ok()?;
         Some(dir)
     });
@@ -102,17 +104,20 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
             .max_log_files(7)
             .build(&dir)
     {
-        let (writer, guard) = tracing_appender::non_blocking(
-            qingjian_platform::logs::secrets::MaskingWriter::new(appender),
-        );
+        let (writer, guard) =
+            tracing_appender::non_blocking(MaskingWriter::new(appender));
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)
-            .with_writer(writer.and(std::io::stderr))
+            .with_writer(writer.and(masked_stderr))
             .try_init();
         return Some(guard);
     }
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(masked_stderr)
+        .try_init()
+        .ok();
     None
 }
 

@@ -3,7 +3,33 @@
 
 mod settings;
 
+use std::sync::Mutex;
+
+use qingjian_voice_offline::OfflineConfig;
+
 pub use settings::VoiceSettings;
+
+static ACTIVE_OFFLINE: Mutex<Option<OfflineConfig>> = Mutex::new(None);
+
+pub(crate) fn set_active_offline(config: Option<OfflineConfig>) {
+    let mut slot = ACTIVE_OFFLINE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    *slot = config;
+}
+
+/// 若当前配置为离线模型且模型已安装，则在后台静默预热（已加载时内部快速跳过）。
+pub fn warmup_active_offline() {
+    let config = ACTIVE_OFFLINE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    if let Some(config) = config
+        && config.model.installed()
+    {
+        qingjian_voice_offline::warmup_offline(config);
+    }
+}
 
 /// 设置页「测试连接 / 测试识别」：阻塞到有结果，Kotlin 在后台线程调。成功回 `Ok(提示)`，失败回 `Err(给用户看的原因)`。
 pub fn test_voice(settings: &VoiceSettings) -> Result<String, String> {

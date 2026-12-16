@@ -16,18 +16,20 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardVerifi
     label: JString<'local>,
     classified: jboolean,
 ) -> jstring {
-    let (Ok(text), Ok(label)) = (
-        env.get_string(&text).map(String::from),
-        env.get_string(&label).map(String::from),
-    ) else {
-        return std::ptr::null_mut();
-    };
-    let Some(code) =
-        qingjian_core::verification_code::extract(&text, &label, classified == JNI_TRUE)
-    else {
-        return std::ptr::null_mut();
-    };
-    env.new_string(code)
-        .map(JString::into_raw)
-        .unwrap_or(std::ptr::null_mut())
+    crate::jni::jni_guard(|| {
+        let (Ok(text), Ok(label)) = (
+            env.get_string(&text).map(String::from),
+            env.get_string(&label).map(String::from),
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let Some(code) =
+            qingjian_core::verification_code::extract(&text, &label, classified == JNI_TRUE)
+        else {
+            return std::ptr::null_mut();
+        };
+        env.new_string(code)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
 }

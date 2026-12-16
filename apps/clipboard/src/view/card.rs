@@ -24,23 +24,34 @@ const CARD_WIDTH: f32 = 260.0;
 const CARD_HEIGHT: f32 = 200.0;
 
 /// 竖排时按可见文字估计高度；长文与图片预览有上限，原内容仍完整保留。
-fn compact_height(text: &str, image: bool, width: f32, font: f32) -> f32 {
-    if image {
+fn compact_height(kind: ClipKind, text: &str, width: f32, font: f32) -> f32 {
+    if kind == ClipKind::Image {
         return 230.0;
     }
+    let line_height = font + 4.0;
+    // 文件名一条一行，长路径也会被截断，不会折行。
+    if kind == ClipKind::Files {
+        let lines = text.lines().take(6).count().clamp(1, 6);
+        return 100.0 + lines as f32 * line_height;
+    }
     let columns = ((width - 24.0) / font.max(1.0)).max(1.0) as usize;
+    // 正文里的制表符显示成四个空格，折行估算也要按四列算。
+    let limit = columns.saturating_mul(6);
     let lines: usize = text
         .lines()
         .take(6)
         .map(|line| {
-            line.chars()
-                .take(columns * 6)
-                .count()
-                .max(1)
-                .div_ceil(columns)
+            let mut used = 0;
+            for ch in line.chars() {
+                if used >= limit {
+                    break;
+                }
+                used = (used + if ch == '\t' { 4 } else { 1 }).min(limit);
+            }
+            used.max(1).div_ceil(columns)
         })
         .sum();
-    100.0 + lines.clamp(1, 6) as f32 * (font + 4.0)
+    100.0 + lines.clamp(1, 6) as f32 * line_height
 }
 
 /// 色条与底栏大约占的高度（点），图片按剩下的地方缩放。
@@ -60,6 +71,31 @@ pub(super) enum Extent {
     Tall(f32),
 
     Wide(f32),
+}
+
+impl Extent {
+    pub(super) fn dimensions(
+        self,
+        theme: &bamboo_slip::WidgetTheme,
+        item: &ClipItem,
+    ) -> (f32, f32) {
+        match self {
+            Self::Tall(height) => (theme.px(CARD_WIDTH), height),
+            Self::Wide(width) => {
+                let height = if cfg!(windows) {
+                    compact_height(
+                        item.kind,
+                        &item.text,
+                        width / theme.px(1.0),
+                        theme.font.size,
+                    )
+                } else {
+                    CARD_HEIGHT
+                };
+                (width, theme.px(height))
+            }
+        }
+    }
 }
 
 /// 这一条的 key：选中项滚进视野时按它找。
@@ -174,7 +210,7 @@ fn header(ui: &mut Ui<Message>, context: &Context, item: &ClipItem) -> Result<No
     )?;
     let left = column(ui, AlignItems::START, &[kind, time])?;
     let mut right = Vec::new();
-    if let Some(Some(icon)) = context.app.icons.get(&item.source) {
+    if let Some(Some(icon)) = context.app.icons.borrow().get(&item.source) {
         right.push(source_icon(ui, context, icon)?);
     }
     let name = app_name(item);
@@ -364,36 +400,18 @@ pub(super) fn card(
     item: &ClipItem,
     index: usize,
     extent: Extent,
+    along: f32,
 ) -> Result<NodeId, RenderError> {
     let theme = &context.theme;
     let key = ui.key(row_key(item));
-    let (size, room) = match extent {
-        Extent::Tall(height) => (
-            Size {
-                width: Dimension::length(theme.px(CARD_WIDTH)),
-                height: Dimension::length(height),
-            },
-            (theme.px(CARD_WIDTH), height),
-        ),
-        Extent::Wide(width) => {
-            let height = if cfg!(windows) {
-                compact_height(
-                    &item.text,
-                    item.kind == ClipKind::Image,
-                    width / theme.px(1.0),
-                    theme.font.size,
-                )
-            } else {
-                CARD_HEIGHT
-            };
-            (
-                Size {
-                    width: Dimension::percent(1.0),
-                    height: Dimension::length(theme.px(height)),
-                },
-                (width, theme.px(height)),
-            )
-        }
+    let room = extent.dimensions(theme, item);
+    let size = Size {
+        width: if matches!(extent, Extent::Wide(_)) {
+            Dimension::percent(1.0)
+        } else {
+            Dimension::length(room.0)
+        },
+        height: Dimension::length(room.1),
     };
     let image_room = (
         room.0 - theme.px(20.0),
@@ -417,6 +435,25 @@ pub(super) fn card(
         Style {
             flex_direction: FlexDirection::Column,
             flex_shrink: 0.0,
+            position: bamboo_slip::taffy::Position::Absolute,
+            inset: bamboo_slip::taffy::Rect {
+                left: bamboo_slip::taffy::LengthPercentageAuto::length(
+                    if matches!(extent, Extent::Tall(_)) {
+                        along
+                    } else {
+                        0.0
+                    },
+                ),
+                top: bamboo_slip::taffy::LengthPercentageAuto::length(
+                    if matches!(extent, Extent::Wide(_)) {
+                        along
+                    } else {
+                        0.0
+                    },
+                ),
+                right: bamboo_slip::taffy::LengthPercentageAuto::auto(),
+                bottom: bamboo_slip::taffy::LengthPercentageAuto::auto(),
+            },
             size,
             ..Style::default()
         },
@@ -441,11 +478,31 @@ pub(super) fn card(
 
 #[cfg(test)]
 mod tests {
+    use qingjian_clipboard::ClipKind;
+
     #[test]
     fn short_previews_are_compact_and_long_previews_are_bounded() {
-        assert!(super::compact_height("你好", false, 400.0, 14.0) < 130.0);
-        assert!(super::compact_height(&"长文".repeat(5000), false, 400.0, 14.0) <= 208.0);
-        assert_eq!(super::compact_height("", true, 400.0, 14.0), 230.0);
+        assert!(super::compact_height(ClipKind::Text, "你好", 400.0, 14.0) < 130.0);
+        assert!(
+            super::compact_height(ClipKind::Text, &"长文".repeat(5000), 400.0, 14.0) <= 208.0
+        );
+        assert_eq!(super::compact_height(ClipKind::Image, "", 400.0, 14.0), 230.0);
+    }
+
+    #[test]
+    fn file_previews_are_one_line_per_file_and_tabs_take_four_columns() {
+        let files = "C:\\a\\very\\long\\file name.txt\nC:\\b.txt";
+        assert_eq!(
+            super::compact_height(ClipKind::Files, files, 400.0, 14.0),
+            100.0 + 2.0 * 18.0
+        );
+        // 一个制表符占四列：两行内容都按四列估算，不会和单字符一样窄。
+        let tabs = "\t\t\t\t\t\t\t\t\t\t";
+        let spaces = "    ".repeat(10);
+        assert_eq!(
+            super::compact_height(ClipKind::Text, tabs, 400.0, 14.0),
+            super::compact_height(ClipKind::Text, &spaces, 400.0, 14.0)
+        );
     }
     use jiff::Timestamp;
     use jiff::tz::TimeZone;

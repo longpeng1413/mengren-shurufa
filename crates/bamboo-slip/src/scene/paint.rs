@@ -119,7 +119,7 @@ impl Scene {
 
     fn layer_key(&self, node: NodeId, place: LayerPlace) -> Result<CacheKey, RenderError> {
         let (parent, size) = (place.parent, place.size);
-        let layout = self.tree.layout(node)?;
+        let layout = self.box_layout(node)?;
         let rect = (
             parent.0 + layout.location.x,
             parent.1 + layout.location.y,
@@ -224,7 +224,7 @@ impl Scene {
         x: f32,
         y: f32,
     ) -> Result<(), RenderError> {
-        let layout = self.tree.layout(root)?;
+        let layout = self.box_layout(root)?;
         let placed = self
             .tree
             .get_node_context(root)
@@ -240,6 +240,23 @@ impl Scene {
             ),
         };
         let (x, y) = (rect.0, rect.1);
+        // 只有自身带剪裁的子树才能凭盒子跳过；未剪裁的绝对定位后代可能伸出父盒。
+        if self.split.borrow().is_none()
+            && self
+                .tree
+                .get_node_context(root)
+                .is_some_and(|node| node.clip.is_some())
+        {
+            let reach = self.reach(root).unwrap_or(0.0);
+            if !canvas.visible(
+                x - reach,
+                y - reach,
+                rect.2 + 2.0 * reach,
+                rect.3 + 2.0 * reach,
+            ) {
+                return Ok(());
+            }
+        }
         let own = self.take_order();
         if let Some(SceneNode {
             visual, effects, ..
@@ -270,7 +287,11 @@ impl Scene {
                         continue;
                     }
                     let key = CacheKey::new(root, Slot::Effect(index), rect, canvas);
-                    let cached = self.effect_cache.borrow().get(&key).cloned();
+                    let bounds = (canvas.width(), canvas.height());
+                    let shared = super::shadow_cache::ShadowKey::new(visual, effect, rect, bounds);
+                    let cached = shared
+                        .and_then(|key| text.shadows.get(&key))
+                        .or_else(|| self.effect_cache.borrow().get(&key).cloned());
                     let mask = match cached {
                         Some(mask) => mask,
                         None => {
@@ -293,8 +314,11 @@ impl Scene {
                                 }
                                 Ok(())
                             };
-                            let bounds = (canvas.width(), canvas.height());
-                            let mask = effect_mask(bounds, rect, effect, &mut shape)?;
+                            let mask = effect_mask(bounds, rect, effect, &mut shape)?
+                                .map(std::sync::Arc::new);
+                            if let Some(shared) = shared {
+                                text.shadows.insert(shared, mask.clone());
+                            }
                             self.effect_cache.borrow_mut().insert(key, mask.clone());
                             mask
                         }

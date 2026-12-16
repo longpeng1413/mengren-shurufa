@@ -26,7 +26,7 @@ const NATIVE: i32 = TF_CONVERSIONMODE_NATIVE as i32;
 /// 失败只记日志：指示器不动不影响打字。
 pub(crate) fn set_indicator(thread_mgr: &ITfThreadMgr, tid: u32, english: bool) {
     if let Err(error) = write_conversion_mode(thread_mgr, tid, english) {
-        log(&format!("设置中英指示器失败: {error}"));
+        log(format_args!("设置中英指示器失败: {error}"));
     }
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn set_keyboard_open(thread_mgr: &ITfThreadMgr, tid: u32, open: bool)
         return;
     }
     if let Err(error) = unsafe { compartment.SetValue(tid, &VARIANT::from(i32::from(open))) } {
-        log(&format!("写输入法开关失败: {error}"));
+        log(format_args!("写输入法开关失败: {error}"));
     }
 }
 

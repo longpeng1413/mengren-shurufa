@@ -1,12 +1,42 @@
 use std::io::{Read, Write};
 
-use qingjian_platform::protocol::{
+use qingjian_ipc::protocol::{
     ClientMessage, Frame, IndicatorCommand, InputSettings, KeyEvent, PROTOCOL_VERSION, ScreenRect,
     ServerMessage, SessionId, read_message, write_message,
 };
 
 use super::{KeyReply, KeyResponse, ModeSyncReply};
 use crate::error::ClientError;
+
+/// 支持按单次协议交互设置超时截止时间的双工字节流。
+/// Windows 命名管道在 `begin_exchange` 时启动 80ms 总截止时间，测试用内存/套接字流保持空操作。
+pub trait TimedStream: Read + Write {
+    fn begin_exchange(&mut self) {}
+
+    fn finish_exchange(&mut self) {}
+}
+
+impl TimedStream for std::net::TcpStream {}
+
+impl TimedStream for std::io::Cursor<Vec<u8>> {}
+
+#[cfg(unix)]
+impl TimedStream for std::os::unix::net::UnixStream {}
+
+struct ExchangeGuard<'a, S: TimedStream>(&'a mut S);
+
+impl<'a, S: TimedStream> ExchangeGuard<'a, S> {
+    fn new(stream: &'a mut S) -> Self {
+        stream.begin_exchange();
+        Self(stream)
+    }
+}
+
+impl<S: TimedStream> Drop for ExchangeGuard<'_, S> {
+    fn drop(&mut self) {
+        self.0.finish_exchange();
+    }
+}
 
 /// 连 Server 的一个会话客户端，开在一条已连好的双工流上（Windows 下是命名管道，测试里是内存流）。
 /// 传输是一问一答；开关会话与通知类消息单向发。
@@ -20,7 +50,7 @@ pub struct EngineClient<S> {
     private: Option<bool>,
 }
 
-impl<S: Read + Write> EngineClient<S> {
+impl<S: TimedStream> EngineClient<S> {
     /// 开一个会话；Server 随即回一次按键行为设置（切换键、内置英文模式），带出来交给调用方。
     /// `app` 是宿主应用的 exe 文件名，Server 据此查按应用的设置。
     pub fn open(
@@ -28,17 +58,20 @@ impl<S: Read + Write> EngineClient<S> {
         session: SessionId,
         app: Option<String>,
     ) -> Result<(Self, InputSettings), ClientError> {
-        write_message(
-            &mut stream,
-            &ClientMessage::OpenSession {
-                session,
-                app,
-                protocol: PROTOCOL_VERSION,
-            },
-        )?;
-        let input = match read_message(&mut stream)?.ok_or(ClientError::Closed)? {
-            ServerMessage::SessionOpened { input, .. } => input,
-            _ => InputSettings::default(),
+        let input = {
+            let guard = ExchangeGuard::new(&mut stream);
+            write_message(
+                guard.0,
+                &ClientMessage::OpenSession {
+                    session,
+                    app,
+                    protocol: PROTOCOL_VERSION,
+                },
+            )?;
+            match read_message(guard.0)?.ok_or(ClientError::Closed)? {
+                ServerMessage::SessionOpened { input, .. } => input,
+                _ => InputSettings::default(),
+            }
         };
         Ok((
             Self {
@@ -56,7 +89,8 @@ impl<S: Read + Write> EngineClient<S> {
 
     /// 在一条临时流上通知 Server「本线程切成了别的输入法」（状态条收起）。不开会话、不回话。
     pub fn notify_ime_switched(mut stream: S, session: SessionId) -> Result<(), ClientError> {
-        write_message(&mut stream, &ClientMessage::ImeSwitched { session })?;
+        let guard = ExchangeGuard::new(&mut stream);
+        write_message(guard.0, &ClientMessage::ImeSwitched { session })?;
         Ok(())
     }
 
@@ -231,13 +265,15 @@ impl<S: Read + Write> EngineClient<S> {
     }
 
     fn send(&mut self, message: &ClientMessage) -> Result<(), ClientError> {
-        write_message(&mut self.stream, message)?;
+        let guard = ExchangeGuard::new(&mut self.stream);
+        write_message(guard.0, message)?;
         Ok(())
     }
 
-    /// 一问一答；对端在帧边界关闭算 [`ClientError::Closed`]。
+    /// 一问一答；对端在帧边界关闭算 [`ClientError::Closed`]。整趟写+读共用单次超时预算。
     fn call(&mut self, message: &ClientMessage) -> Result<ServerMessage, ClientError> {
-        self.send(message)?;
-        read_message(&mut self.stream)?.ok_or(ClientError::Closed)
+        let guard = ExchangeGuard::new(&mut self.stream);
+        write_message(guard.0, message)?;
+        read_message(guard.0)?.ok_or(ClientError::Closed)
     }
 }

@@ -63,6 +63,10 @@ impl Engine {
 
     /// 壳告知应用里光标前的文本（每次查询前给；应用给不出就 `None`，退回本会话历史）。
     pub fn set_rescoring_context(&mut self, before: Option<String>) {
+        use zeroize::Zeroize;
+        if let Some(mut previous) = self.rescoring_before.take() {
+            previous.zeroize();
+        }
         self.rescoring_before = before;
     }
 

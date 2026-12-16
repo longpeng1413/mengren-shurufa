@@ -45,10 +45,10 @@ impl<T: FromBytes + Immutable + KnownLayout> Deref for Table<T> {
     fn deref(&self) -> &[T] {
         match self {
             Self::Owned(items) => items,
-            Self::Mapped { map, offset, len } => {
-                <[T]>::ref_from_bytes(&map[*offset..*offset + *len])
-                    .expect("mapped table was validated when the container was opened")
-            }
+            Self::Mapped { map, offset, len } => map
+                .get(*offset..*offset + *len)
+                .and_then(|bytes| <[T]>::ref_from_bytes(bytes).ok())
+                .unwrap_or(&[]),
         }
     }
 }

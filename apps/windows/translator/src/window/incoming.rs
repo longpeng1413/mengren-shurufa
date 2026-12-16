@@ -94,13 +94,26 @@ fn send(hwnd: HWND, tag: usize, text: &str) {
 /// # Safety
 /// `l` 必须是系统交来的 `WM_COPYDATA` 参数，数据只在本次消息处理期间有效。
 pub(super) unsafe fn receive(l: LPARAM) -> Option<usize> {
-    let data = unsafe { (l.0 as *const COPYDATASTRUCT).as_ref() }?;
-    if !matches!(data.dwData, COPY_TEXT | COPY_CARD) || data.lpData.is_null() {
+    let data = l.0 as *const COPYDATASTRUCT;
+    if data.is_null() || !data.is_aligned() {
         return None;
     }
-    let units =
-        unsafe { std::slice::from_raw_parts(data.lpData.cast::<u16>(), data.cbData as usize / 2) };
-    let text = String::from_utf16_lossy(units);
+    let data = unsafe { &*data };
+    let len = data.cbData as usize;
+    if !matches!(data.dwData, COPY_TEXT | COPY_CARD)
+        || data.lpData.is_null()
+        || len > (MAX_BYTES as usize) * 2
+        || !len.is_multiple_of(2)
+    {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data.lpData.cast::<u8>(), len) };
+    let units = bytes
+        .chunks_exact(2)
+        .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]));
+    let text: String = char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect();
     if data.dwData == COPY_TEXT {
         INCOMING.with_borrow_mut(|slot| *slot = Some(text));
     } else {
@@ -123,7 +136,7 @@ pub(super) fn take_card() -> Option<(i32, i32, String, bool)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_CARD, COPY_TEXT, parse_point, receive, take, take_card};
+    use super::{COPY_CARD, COPY_TEXT, MAX_BYTES, parse_point, receive, take, take_card};
     use windows::Win32::Foundation::LPARAM;
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 
@@ -143,6 +156,33 @@ mod tests {
         assert_eq!(unsafe { receive(param) }, Some(COPY_TEXT));
         assert_eq!(take().as_deref(), Some("你好 world"));
         assert_eq!(take(), None);
+    }
+
+    #[test]
+    fn rejects_copydata_above_the_utf16_limit() {
+        let len = (MAX_BYTES as usize) * 2;
+        let mut buffer = vec![u16::from(b'x'); len / 2 + 1];
+        for tag in [COPY_TEXT, COPY_CARD] {
+            let data = COPYDATASTRUCT {
+                dwData: tag,
+                cbData: (len + 2) as u32,
+                lpData: buffer.as_mut_ptr().cast(),
+            };
+            let param = LPARAM((&raw const data) as isize);
+            assert_eq!(unsafe { receive(param) }, None);
+            assert!(take().is_none());
+            assert!(take_card().is_none());
+        }
+        let data = COPYDATASTRUCT {
+            dwData: COPY_TEXT,
+            cbData: len as u32,
+            lpData: buffer.as_mut_ptr().cast(),
+        };
+        assert_eq!(
+            unsafe { receive(LPARAM((&raw const data) as isize)) },
+            Some(COPY_TEXT)
+        );
+        assert_eq!(take().expect("message at the limit").len(), len / 2);
     }
 
     #[test]

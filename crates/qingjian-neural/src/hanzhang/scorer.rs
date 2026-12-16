@@ -59,10 +59,11 @@ impl CharScorer {
         })?;
         let cfg = ModelConfig::from_json(&text, &config_path)?;
         let vocab = Vocab::load(&dir.join(qjm::VOCAB_FILE))?;
-        // SAFETY：mmap 的权重文件在模型存活期间不改动
-        let vb = unsafe {
-            VarBuilder::from_mmaped_safetensors(&[dir.join(qjm::WEIGHTS_FILE)], dtype, &device)?
-        };
+        let path = dir.join(qjm::WEIGHTS_FILE);
+        // SAFETY: 权重文件只整体替换，张量载入后即释放映射。
+        let weights = unsafe { qingjian_format::map_read_only(&path) }
+            .map_err(|source| NeuralError::Io { path, source })?;
+        let vb = VarBuilder::from_slice_safetensors(&weights, dtype, &device)?;
         Self::assemble(cfg, vocab, vb, device, None)
     }
 

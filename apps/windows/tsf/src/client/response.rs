@@ -1,4 +1,4 @@
-use qingjian_platform::protocol::{Frame, IndicatorState, InputSettings, KeyOutcome};
+use qingjian_ipc::protocol::{Frame, IndicatorState, InputSettings, KeyOutcome};
 
 /// Server 对一次「同步中英模式」轮询的答复。
 pub struct ModeSyncReply {

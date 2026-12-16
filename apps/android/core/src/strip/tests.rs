@@ -1,7 +1,9 @@
 //! 帧里的候选换成候选条要画的东西：译文只留第一条、长译文截断、emoji 与云端标记。
 
-use super::*;
+use super::{fit, has_emoji, rows};
+use crate::frame::FrameCandidate;
 use crate::frame::FrameSense;
+use qingjian_render::Tone;
 
 /// 一个字符算 1 点宽，量得准、好算。
 fn chars(text: &str, _size: f32) -> f32 {
@@ -78,3 +80,5 @@ fn cloud_candidates_carry_the_cloud_mark() {
     assert!(!rows[0].cloud);
     assert!(rows[1].cloud);
 }
+
+mod viewport;

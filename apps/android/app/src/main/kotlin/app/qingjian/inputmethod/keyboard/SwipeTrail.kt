@@ -43,13 +43,15 @@ class SwipeTrail(palette: Palette, density: Float) {
         add(x, y)
     }
 
-    /** 记一个点；返回这一点是不是刚好让它变成滑行（调用方据此撤掉点按的状态）。 */
+    /** 记一个点；返回这一步是否真正改变了滑行视觉状态（刚转入滑行，或滑行中新增了可见位移点）。 */
     fun add(x: Float, y: Float): Boolean {
         if (pointer < 0) return false
+        if (xs.isNotEmpty() && hypot(x - xs.last(), y - ys.last()) < MIN_STEP_PX) return false
         xs += x
         ys += y
         if (xs.size == 1) path.moveTo(x, y) else path.lineTo(x, y)
-        if (swiping || hypot(x - xs[0], y - ys[0]) < threshold) return false
+        if (swiping) return true
+        if (hypot(x - xs[0], y - ys[0]) < threshold) return false
         swiping = true
         return true
     }
@@ -90,5 +92,6 @@ class SwipeTrail(palette: Palette, density: Float) {
         const val START_KEYS = 0.6f
         const val STROKE_DP = 5f
         const val ALPHA = 0xB0
+        const val MIN_STEP_PX = 1f
     }
 }

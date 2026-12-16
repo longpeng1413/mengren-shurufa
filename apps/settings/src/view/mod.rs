@@ -51,6 +51,7 @@ pub fn view(
         palette,
         scale,
         content_width: width as f32 - (sidebar::WIDTH + CONTENT_PADDING * 2.0) * scale,
+        content_height: (height as f32 - (TITLEBAR + 12.0 + 28.0) * scale).max(0.0),
     };
     let current = settings.page;
     ui.info_links(tr("common.info_hint"), move |title| {
@@ -106,6 +107,7 @@ pub fn index(settings: &Settings) -> Vec<Entry> {
         palette: &LIGHT,
         scale: 1.0,
         content_width: 600.0,
+        content_height: 600.0,
     };
     let mut entries = Vec::new();
     for id in PageId::ALL.into_iter().filter(|id| id.shown()) {
@@ -178,9 +180,14 @@ fn content(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
         &children,
     )?;
     // 每页各记各的滚动位置
-    ScrollArea::new(Style {
+    let area = ScrollArea::new(Style {
         flex_grow: 1.0,
         ..Style::default()
-    })
-    .build(ui, &page.theme, ("content", page.settings.page), column)
+    });
+    let area = if page.settings.page == PageId::Phrases {
+        area.virtualized()
+    } else {
+        area
+    };
+    area.build(ui, &page.theme, ("content", page.settings.page), column)
 }

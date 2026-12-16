@@ -181,7 +181,7 @@ impl QingjianInputController {
             return false;
         };
         host::with(|h| h.engine.accept_prediction(&text));
-        tracing::debug!(%text, "接受整句补全");
+        tracing::debug!(chars = text.chars().count(), "Sentence completion accepted");
         client.insert_text(&text);
         self.refresh(client);
         true

@@ -6,7 +6,7 @@ use windows::Win32::Foundation::TRUE;
 use windows::Win32::UI::TextServices::{ITfCandidateListUIElement, ITfContext, ITfUIElementMgr};
 use windows::core::ComObject;
 
-use qingjian_platform::protocol::Frame;
+use qingjian_ipc::protocol::Frame;
 
 use super::CandidateElement;
 use crate::com::log::log;
@@ -62,7 +62,7 @@ impl CandidateList {
                 if let Err(error) =
                     unsafe { manager.BeginUIElement(&interface, &mut show, &mut id) }
                 {
-                    log(&format!(
+                    log(format_args!(
                         "BeginUIElement 失败，候选照常由 Server 画: {error}"
                     ));
                     return;
@@ -86,5 +86,11 @@ impl CandidateList {
         if let Some(manager) = self.manager.borrow().clone() {
             let _ = unsafe { manager.EndUIElement(id) };
         }
+    }
+}
+
+impl Drop for CandidateList {
+    fn drop(&mut self) {
+        crate::com::external::forget_on_exit(self.manager.get_mut());
     }
 }

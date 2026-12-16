@@ -50,6 +50,29 @@ pub struct LastCommit {
 }
 
 impl LastCommit {
+    pub(in crate::engine) fn erase(&mut self) {
+        use zeroize::Zeroize;
+        self.text.zeroize();
+        self.input.zeroize();
+        self.chosen.zeroize();
+        if let Some(choice) = &mut self.choice {
+            choice.reading.zeroize();
+            choice.text.zeroize();
+        }
+        for transition in &mut self.transitions {
+            transition.erase();
+        }
+        for (typed, intended) in &mut self.typos {
+            typed.zeroize();
+            intended.zeroize();
+        }
+        if let Some((key, choice)) = &mut self.phrase {
+            key.zeroize();
+            choice.reading.zeroize();
+            choice.text.zeroize();
+        }
+    }
+
     /// 没记任何学习的上屏：只记文本长度。
     pub fn plain(text: &str) -> Self {
         Self {

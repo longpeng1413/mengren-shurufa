@@ -88,3 +88,23 @@ fn holding_can_be_turned_off() {
     assert!(engine.backspace());
     assert_eq!(engine.composition().text(), "xia");
 }
+
+#[test]
+fn private_word_selection_cannot_prefix_public_commits() {
+    for swap in [false, true] {
+        let mut engine = engine();
+        engine.set_private(true);
+        engine.set_input("kaifaxian");
+        assert_eq!(pick(&mut engine, "开发"), "");
+        assert_eq!(engine.held_text(), "开发");
+        assert!(engine.accept_prediction("private completion").is_empty());
+        if swap {
+            engine.swap_session(&mut crate::EngineSession::default());
+        } else {
+            engine.set_private(false);
+        }
+        assert!(engine.held_text().is_empty());
+        engine.set_input("xian");
+        assert_eq!(pick(&mut engine, "先"), "先");
+    }
+}

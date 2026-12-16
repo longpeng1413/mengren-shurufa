@@ -145,6 +145,8 @@ class Composer(private val engine: Engine, private val host: Host) {
     /** 猛人输入法：删除键的撤回记录，服务在换输入框、收起键盘时清空，密码框里关掉。 */
     val deleteHistory = DeleteHistory()
 
+    private val backspaceNotifyBudget = BackspaceNotifyBudget()
+
     /** 猛人输入法：删除键上滑。组句中只清空拼音（拼音不进撤回记录）；否则清空输入框的全部文字，记一条撤回。 */
     fun clearAll() {
         if (composing) {
@@ -246,7 +248,7 @@ class Composer(private val engine: Engine, private val host: Host) {
                 } else {
                     // 猛人输入法：删之前记下要删的字，删除键下滑可以撤回
                     deleteHistory.beforeBackspace(host.connection)
-                    engine.noteBackspace()
+                    if (!directInput && !privateInput) backspaceNotifyBudget.notifyBackspace { engine.noteBackspace() }
                     host.sendKey(KeyEvent.KEYCODE_DEL)
                 }
 
@@ -348,7 +350,11 @@ class Composer(private val engine: Engine, private val host: Host) {
 
     /** 识别出的字上屏：过引擎（繁体输出、输入历史与统计）；不过引擎的输入框与引擎没装好时原样上屏。 */
     fun commitVoice(text: String) {
-        if (engine.ready && !directInput) apply(engine.commitVoice(text)) else commit(text)
+        if (engine.ready && !directInput) {
+            apply(engine.commitVoice(text))
+        } else {
+            commit(text)
+        }
     }
 
     /** 仅过引擎词库校准，不上屏到手机输入框（用于语音直输到电脑）。 */
@@ -391,10 +397,11 @@ class Composer(private val engine: Engine, private val host: Host) {
      * 别的符号先顶首选再上屏。
      */
     private fun onExpressionText(text: String) {
-        val c = text.singleOrNull()?.let(engine::expressionChar)
+        val symbol = text.singleOrNull()
+        val mapped = symbol?.let(engine::expressionChar)
         when {
-            c != null -> apply(engine.push(c.code))
-            c == '=' -> {
+            mapped != null -> apply(engine.push(mapped.code))
+            symbol == '=' -> {
                 val index = candidates.indexOfFirst { '=' in it.text }
                 if (index >= 0) select(index) else selectFirst()
             }
@@ -410,6 +417,7 @@ class Composer(private val engine: Engine, private val host: Host) {
     fun moveCursor(steps: Int) {
         // 组句中不响应：落下拼音再挪会把没选的字母上屏；拼音里的光标靠点拼音行挪（[moveCaret]）
         if (steps == 0 || composing) return
+        deleteHistory.invalidateContext()
         val code = if (steps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
         repeat(abs(steps)) { host.sendKey(code) }
     }
@@ -419,7 +427,7 @@ class Composer(private val engine: Engine, private val host: Host) {
      * 有就放在候选条上，选中走 [select]。只显示、不写输入框，所以不会再触发光标变化。
      */
     fun refreshCompletions() {
-        if (composing || !engine.ready) return
+        if (directInput || privateInput || composing || !engine.ready) return
         val before = host.connection?.getTextBeforeCursor(COMPLETION_CONTEXT, 0)?.toString().orEmpty()
         if (!completing && '@' !in before && before.lastOrNull()?.let(engine::mayEndCalculation) != true) return
         val frame = engine.complete(before)
@@ -429,7 +437,13 @@ class Composer(private val engine: Engine, private val host: Host) {
 
     /** 组句中光标被点到别处：敲的字母原样落下，不留带 ' 的显示形式。 */
     fun onCursorMovedAway() {
+        deleteHistory.invalidateContext()
         if (composing) settle()
+    }
+
+    /** 选区非空（用户拖选了文字）时，作废连删上下文缓存。 */
+    fun onSelectionRangeActive() {
+        deleteHistory.invalidateContext()
     }
 
     /** 输入框换了或键盘收起：组句不带走。 */
@@ -439,6 +453,8 @@ class Composer(private val engine: Engine, private val host: Host) {
         expression = false
         candidates = emptyList()
         completing = false
+        backspaceNotifyBudget.clear()
+        deleteHistory.invalidateContext()
         engine.reset()
         host.shift = ShiftState.OFF
         host.showSideItems(pinyinChoices)
@@ -505,15 +521,20 @@ class Composer(private val engine: Engine, private val host: Host) {
     private fun apply(frame: Frame) {
         val connection = host.connection ?: return
         // 一段组句开头：组合文字放进去之前读光标前后文，给云联想
-        val surrounding = if (engine.predicting && preedit.isEmpty() && frame.preedit.isNotEmpty()) {
+        val surrounding = if (!privateInput && engine.predicting && preedit.isEmpty() && frame.preedit.isNotEmpty()) {
             (connection.getTextBeforeCursor(SURROUNDING_BEFORE, 0)?.toString().orEmpty()) to
                 (connection.getTextAfterCursor(SURROUNDING_AFTER, 0)?.toString().orEmpty())
         } else {
             null
         }
+        if (frame.replace > 0 || frame.commit.isNotEmpty() || frame.preedit.isNotEmpty()) {
+            deleteHistory.invalidateContext()
+        }
         connection.beginBatchEdit()
         if (frame.replace > 0) connection.deleteSurroundingText(frame.replace, 0)
-        if (frame.commit.isNotEmpty()) connection.commitText(frame.commit, 1)
+        if (frame.commit.isNotEmpty() && connection.commitText(frame.commit, 1) && !privateInput && !directInput) {
+            backspaceNotifyBudget.addCommit(frame.commit)
+        }
         if (frame.preedit.isNotEmpty()) {
             connection.setComposingText(frame.preedit, 1)
         } else if (frame.commit.isEmpty()) {
@@ -531,21 +552,23 @@ class Composer(private val engine: Engine, private val host: Host) {
         if (frame.notice.isNotEmpty()) host.showNotice(frame.notice)
         surrounding?.let { (before, after) -> engine.setSurrounding(before, after) }
         handler.removeCallbacks(pollPrediction)
-        if (engine.predicting && composing) handler.postDelayed(pollPrediction, PREDICTION_POLL_MS)
+        if (engine.predicting && composing && !privateInput) handler.postDelayed(pollPrediction, PREDICTION_POLL_MS)
     }
 
     /** 组句中隔一会儿取一次云联想结果；到了就插进候选重画，组句结束不再取。 */
     private val pollPrediction: Runnable = Runnable {
-        if (!composing) return@Runnable
+        if (!composing || privateInput) return@Runnable
         val frame = engine.pollPrediction()
         if (frame != null && frame.preedit == preedit) {
             candidates = frame.candidates
             host.showComposition(frame.preedit, frame.candidates)
         }
-        if (engine.predicting) handler.postDelayed(pollPrediction, PREDICTION_POLL_MS)
+        if (engine.predicting && !privateInput) handler.postDelayed(pollPrediction, PREDICTION_POLL_MS)
     }
 
     private fun commit(text: String) {
+        deleteHistory.invalidateContext()
+        if (!directInput && !privateInput) backspaceNotifyBudget.addPlainText(text)
         host.connection?.commitText(text, 1)
     }
 
@@ -567,5 +590,6 @@ class Composer(private val engine: Engine, private val host: Host) {
 
         /** 日语里当长音敲的键。 */
         val LONG_VOWEL = setOf("-", "ー")
+
     }
 }

@@ -12,6 +12,7 @@ import android.system.OsConstants
 import android.webkit.MimeTypeMap
 import app.qingjian.inputmethod.R
 import app.qingjian.inputmethod.clipboard.sync.PrivateNotice
+import app.qingjian.inputmethod.core.AppLog
 import app.qingjian.inputmethod.core.Native
 import java.io.File
 import kotlin.concurrent.thread
@@ -28,7 +29,10 @@ internal object LanFiles {
     fun clearReceived(c: Context) {
         root(c).listFiles().orEmpty()
             .filter { it.name.startsWith("item-") && it.isDirectory }
-            .forEach { runCatching { it.deleteRecursively() } }
+            .forEach {
+                runCatching { it.deleteRecursively() }
+                    .onFailure { err -> AppLog.warn("lan files clear failed: ${err.javaClass.simpleName}") }
+            }
     }
 
     fun single(c:Context) = notice(c,R.string.file_single)
@@ -54,9 +58,10 @@ internal object LanFiles {
         thread(name="mengren-lan-file-open") {
             try {
                 check(Native.lanFileEnabled())
-                require(uri.scheme == "content" && !uri.authority.isNullOrEmpty() && '@' !in uri.authority.orEmpty())
-                val provider=c.packageManager.resolveContentProvider(uri.authority!!,0)
-                require(provider?.applicationInfo?.uid != android.os.Process.myUid() && !uri.authority.orEmpty().startsWith(c.packageName+"."))
+                val authority = uri.authority
+                require(uri.scheme == "content" && !authority.isNullOrEmpty() && '@' !in authority)
+                val provider=c.packageManager.resolveContentProvider(authority,0)
+                require(provider?.applicationInfo?.uid != android.os.Process.myUid() && !authority.startsWith(c.packageName+"."))
                 val resolver = c.contentResolver
                 if (resolver.getType(uri) == DocumentsContract.Document.MIME_TYPE_DIR) { single(c); return@thread }
                 var name:String? = null
@@ -100,10 +105,11 @@ internal object LanFiles {
             if (c.getSystemService(PowerManager::class.java)?.isInteractive != true) return@runCatching
             val previous=board.primaryClipDescription
             if (maxOf(lastClipboardChange,previous?.timestamp ?: 0) >= event.getLong("stamp")) return@runCatching
+            val parentName = file.parentFile?.name ?: return@runCatching
             val uri=Uri.Builder().scheme("content").authority(c.packageName+".lanfiles")
-                .appendPath(file.parentFile!!.name).appendPath(file.name).build()
+                .appendPath(parentName).appendPath(file.name).build()
             board.setPrimaryClip(ClipData.newUri(c.contentResolver,file.name,uri))
-        }
+        }.onFailure { AppLog.warn("lan files clipboard publish failed: ${it.javaClass.simpleName}") }
         notice(c,R.string.file_received)
     }
 

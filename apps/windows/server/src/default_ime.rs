@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{ERROR_SUCCESS, FreeLibrary, HMODULE};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
@@ -92,12 +92,14 @@ fn set_default(tip: &str) -> bool {
             tracing::warn!("input.dll unavailable");
             return false;
         };
-        let Some(proc) = GetProcAddress(module, s!("SetDefaultLayoutOrTip")) else {
+        let module = InputLibrary(module);
+        let Some(proc) = GetProcAddress(module.0, s!("SetDefaultLayoutOrTip")) else {
             tracing::warn!("SetDefaultLayoutOrTip unavailable");
             return false;
         };
         let set: SetDefault = std::mem::transmute(proc);
-        set(PCWSTR(HSTRING::from(tip).as_ptr()), 0) != 0
+        let tip = HSTRING::from(tip);
+        set(PCWSTR(tip.as_ptr()), 0) != 0
     };
     if !ok {
         tracing::warn!("SetDefaultLayoutOrTip failed");
@@ -112,4 +114,14 @@ fn clear_override() -> bool {
 
 fn previous_file() -> Option<PathBuf> {
     qingjian_platform::dirs::user_dir().map(|dir| dir.join("default-ime-previous"))
+}
+
+struct InputLibrary(HMODULE);
+
+impl Drop for InputLibrary {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { FreeLibrary(self.0) } {
+            tracing::debug!(code = error.code().0, "Could not release the input library");
+        }
+    }
 }

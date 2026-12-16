@@ -27,6 +27,19 @@ pub(crate) struct InputContext {
 
 /// 起组句时读一次：先判私密，不私密再读前文。
 pub(crate) fn input_context(context: &ITfContext, ec: u32) -> InputContext {
+    use crate::com::context::{empty_context, keyboard_disabled_only};
+    if empty_context(context) {
+        return InputContext {
+            private: false,
+            before: None,
+        };
+    }
+    if keyboard_disabled_only(context) {
+        return InputContext {
+            private: true,
+            before: None,
+        };
+    }
     let Some(range) = selection_start(context, ec) else {
         return InputContext {
             private: false,
@@ -57,7 +70,7 @@ fn text_before_caret(context: &ITfContext, ec: u32, range: ITfRange) -> Option<S
     let mut buf = [0u16; LOOKBACK as usize];
     let mut fetched = 0u32;
     unsafe { range.GetText(ec, 0, &mut buf, &mut fetched) }.ok()?;
-    let text = String::from_utf16_lossy(&buf[..fetched as usize]);
+    let text = String::from_utf16_lossy(&buf[..(fetched as usize).min(buf.len())]);
     (!text.is_empty()).then_some(text)
 }
 
@@ -91,52 +104,33 @@ const SECRET_SCOPES: [InputScope; 5] = [
 ];
 
 /// 输入框声明了私密类输入范围（`GUID_PROP_INPUTSCOPE` 里含 [`SECRET_SCOPES`] 之一）。拿不到属性按不私密。
-fn private_input(context: &ITfContext, ec: u32, range: &ITfRange) -> bool {
-    match input_scopes(context, ec, range) {
-        Ok(scopes) => {
-            crate::com::log::log(&format!("输入范围: {scopes:?}"));
-            scopes.iter().any(|scope| SECRET_SCOPES.contains(scope))
-        }
-        // 不支持输入范围属性的应用（如记事本）GetValue 会失败，按不私密，不记日志
-        Err(_) => false,
-    }
+pub(super) fn private_input(context: &ITfContext, ec: u32, range: &ITfRange) -> bool {
+    input_scopes_are_private(context, ec, range).unwrap_or(false)
 }
 
-/// 应用给 `range` 声明的全部输入范围；哪一步拿不到就说哪一步。
-fn input_scopes(
-    context: &ITfContext,
-    ec: u32,
-    range: &ITfRange,
-) -> Result<Vec<InputScope>, String> {
-    let property = unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE) }
-        .map_err(|error| format!("GetAppProperty {error}"))?;
-    let value =
-        unsafe { property.GetValue(ec, range) }.map_err(|error| format!("GetValue {error}"))?;
+fn input_scopes_are_private(context: &ITfContext, ec: u32, range: &ITfRange) -> Option<bool> {
+    let property = unsafe { context.GetAppProperty(&GUID_PROP_INPUTSCOPE).ok()? };
+    let value = unsafe { property.GetValue(ec, range).ok()? };
     // SAFETY: 只在 vt 是 VT_UNKNOWN 时读 punkVal 那个联合体成员。
     let scope: ITfInputScope = unsafe {
         let inner = &value.Anonymous.Anonymous;
         if inner.vt != VT_UNKNOWN {
-            return Err(format!("vt={}", inner.vt.0));
+            return None;
         }
-        inner
-            .Anonymous
-            .punkVal
-            .as_ref()
-            .ok_or_else(|| "punkVal 空".to_owned())?
-            .cast()
-            .map_err(|error| format!("cast ITfInputScope {error}"))?
+        inner.Anonymous.punkVal.as_ref()?.cast().ok()?
     };
     let mut scopes: *mut InputScope = std::ptr::null_mut();
     let mut count = 0u32;
-    unsafe { scope.GetInputScopes(&mut scopes, &mut count) }
-        .map_err(|error| format!("GetInputScopes {error}"))?;
+    unsafe { scope.GetInputScopes(&mut scopes, &mut count).ok()? };
     if scopes.is_null() {
-        return Err("GetInputScopes 返回空数组".to_owned());
+        return None;
     }
     // SAFETY: GetInputScopes 返回 count 个元素的 CoTaskMem 数组，由调用方释放。
     unsafe {
-        let list = std::slice::from_raw_parts(scopes, count as usize).to_vec();
+        let list = std::slice::from_raw_parts(scopes, count as usize);
+        crate::com::log::log(format_args!("Input scopes: {list:?}"));
+        let private = list.iter().any(|scope| SECRET_SCOPES.contains(scope));
         CoTaskMemFree(Some(scopes.cast()));
-        Ok(list)
+        Some(private)
     }
 }

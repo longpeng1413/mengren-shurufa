@@ -15,10 +15,7 @@ pub fn encode(width: u32, height: u32, rgba: &[u8]) -> Option<(Vec<u8>, Vec<u8>)
         tracing::info!(width, height, "image too large to record");
         return None;
     }
-    let mut pixmap = Pixmap::new(width, height)?;
-    for (out, source) in pixmap.pixels_mut().iter_mut().zip(rgba.chunks_exact(4)) {
-        *out = ColorU8::from_rgba(source[0], source[1], source[2], source[3]).premultiply();
-    }
+    let pixmap = pixmap_from_rgba(width, height, rgba)?;
     let png = pixmap.encode_png().ok()?;
     if png.len() > MAX_IMAGE_BYTES {
         tracing::info!(size = png.len(), "image too large to record");
@@ -56,6 +53,20 @@ pub fn from_file(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
+    // 原生 PNG 的字节就是同步 id 的依据：只生成缩略图，原图直接复用，不能重新编码。
+    if is_png(bytes) {
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        let (width, height) = reader.into_dimensions().ok()?;
+        if u64::from(width) * u64::from(height) > MAX_PIXELS {
+            return None;
+        }
+        let decoded = image::load_from_memory(bytes).ok()?.into_rgba8();
+        let pixmap = pixmap_from_rgba(decoded.width(), decoded.height(), decoded.as_raw())?;
+        let thumbnail = thumbnail(&pixmap)?.encode_png().ok()?;
+        return Some((bytes.to_vec(), thumbnail));
+    }
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -66,8 +77,19 @@ pub fn from_file(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     let decoded = image::load_from_memory(bytes).ok()?.into_rgba8();
     let (width, height) = decoded.dimensions();
     let (png, thumbnail) = encode(width, height, decoded.as_raw())?;
-    let is_png = image::guess_format(bytes).ok() == Some(image::ImageFormat::Png);
-    Some((if is_png { bytes.to_vec() } else { png }, thumbnail))
+    Some((png, thumbnail))
+}
+
+fn is_png(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+}
+
+fn pixmap_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Pixmap> {
+    let mut pixmap = Pixmap::new(width, height)?;
+    for (out, source) in pixmap.pixels_mut().iter_mut().zip(rgba.chunks_exact(4)) {
+        *out = ColorU8::from_rgba(source[0], source[1], source[2], source[3]).premultiply();
+    }
+    Some(pixmap)
 }
 
 /// PNG 解回 `(宽, 高, RGBA)`，写回系统剪贴板用。
@@ -83,7 +105,9 @@ pub fn decode(png: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, encode};
+    use image::ImageEncoder as _;
+
+    use super::{decode, encode, from_file};
 
     #[test]
     fn png_round_trip_keeps_opaque_pixels() {
@@ -99,5 +123,40 @@ mod tests {
         let (_, thumbnail) = encode(2000, 100, &rgba).unwrap();
         let (width, height, _) = decode(&thumbnail).unwrap();
         assert_eq!((width, height), (640, 32));
+    }
+
+    #[test]
+    fn native_png_reuses_the_original_bytes() {
+        let rgba = [10, 20, 30, 255, 200, 100, 50, 255];
+        let (png, _) = encode(2, 1, &rgba).unwrap();
+        let (reused, thumbnail) = from_file(&png).unwrap();
+        assert_eq!(reused, png);
+        assert_eq!(decode(&thumbnail).unwrap().0, 2);
+    }
+
+    #[test]
+    fn corrupt_png_and_pixel_bomb_are_rejected() {
+        let rgba = [10, 20, 30, 255, 200, 100, 50, 255];
+        let (png, _) = encode(2, 1, &rgba).unwrap();
+        assert!(from_file(&png[..png.len() / 2]).is_none());
+        let mut corrupted = png.clone();
+        let middle = corrupted.len() / 2;
+        corrupted[middle] ^= 0xff;
+        assert!(from_file(&corrupted).is_none());
+        let (width, height) = (6_325_u32, 6_325_u32);
+        let mut bomb = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut bomb)
+            .write_image(
+                &vec![0; (width * height) as usize],
+                width,
+                height,
+                image::ExtendedColorType::L8,
+            )
+            .unwrap();
+        let reader = image::ImageReader::new(std::io::Cursor::new(&bomb))
+            .with_guessed_format()
+            .unwrap();
+        assert_eq!(reader.into_dimensions().unwrap(), (width, height));
+        assert!(from_file(&bomb).is_none());
     }
 }

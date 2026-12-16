@@ -86,13 +86,15 @@ impl ModelLoader {
 
 fn load_sentence(path: &std::path::Path) -> Result<(LoadedModel, &'static str), NeuralError> {
     let scorer = CharScorer::load(path)?;
-    if scorer.vocab().sep().is_some() {
-        let p2c = P2cScorer::new(scorer).expect("P2C vocab checked above");
-        p2c.0.score_p2c("ni", &["你"])?;
-        Ok((LoadedModel::Sentence(Box::new(p2c)), "含章·通变"))
-    } else {
-        scorer.score("", &["的"])?;
-        Ok((LoadedModel::Sentence(Box::new(scorer)), "含章·知微"))
+    match P2cScorer::try_new(scorer) {
+        Ok(p2c) => {
+            p2c.0.score_p2c("ni", &["你"])?;
+            Ok((LoadedModel::Sentence(Box::new(p2c)), "含章·通变"))
+        }
+        Err(scorer) => {
+            scorer.score("", &["的"])?;
+            Ok((LoadedModel::Sentence(scorer), "含章·知微"))
+        }
     }
 }
 

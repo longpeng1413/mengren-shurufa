@@ -287,6 +287,9 @@ pub struct Engine {
     /// 这段组句生成过的 UUID / 时间戳：(关键字, 各写法)。壳每次刷新都重查候选，同一段组句里得是同一组值；新一段组句的第一键清掉。
     generated_forms: std::cell::RefCell<Option<(String, Vec<String>)>>,
 
+    /// 单轮 `query()` 内按需惰性缓存的本地时间：非日期/时间/快捷词输入 0 次系统调用，触发时同轮最多 1 次。
+    query_now: std::cell::RefCell<Option<jiff::Zoned>>,
+
     /// 上一次算过的拼写纠正：(作用域, 结果)。query 算一次，commit / take_raw 复用，别再跑一遍变体枚举。
     correction_cache: std::cell::RefCell<Option<(String, Option<Correction>)>>,
 
@@ -594,6 +597,7 @@ impl Engine {
             examples: vocabulary::ExampleCollector::default(),
             last_query: std::cell::RefCell::new(None),
             generated_forms: std::cell::RefCell::new(None),
+            query_now: std::cell::RefCell::new(None),
             recording: Vec::new(),
             history: InputHistory::default(),
             prediction_sequence: 0,

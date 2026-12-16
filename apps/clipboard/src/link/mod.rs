@@ -47,6 +47,11 @@ impl SyncLink {
         self.service.as_ref()
     }
 
+    #[cfg(windows)]
+    pub(crate) fn outbox(&self) -> Option<(Sender<Signal>, Waker)> {
+        self.outbox.clone()
+    }
+
     fn directory(&self) -> PathBuf {
         self.database
             .parent()
@@ -142,6 +147,13 @@ impl SyncLink {
     pub fn changed(&self) {
         if let Some(service) = &self.service {
             service.notify_changed();
+        }
+    }
+
+    /// 本机自定义短语变了。
+    pub fn phrases_changed(&self) {
+        if let Some(service) = &self.service {
+            service.notify_phrases_changed();
         }
     }
 }

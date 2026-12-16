@@ -2,6 +2,10 @@
 //! 桌面调度与安卓共用同一份版本、验签和内容校验逻辑；系统安装由平台壳负责。
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
+)]
 
 mod available;
 #[cfg(feature = "desktop")]

@@ -114,12 +114,19 @@ fn unregister_profile() -> Result<()> {
 
 /// regsvr32 一般已初始化过 COM；已是别的套间模式（`RPC_E_CHANGED_MODE`）就不配对反初始化。
 fn com_scope<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
-    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
-    let result = body();
-    if initialized {
-        unsafe { CoUninitialize() };
+    let _apartment =
+        ComApartment(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+    body()
+}
+
+struct ComApartment(bool);
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
     }
-    result
 }
 
 /// 以 0 结尾的宽字符串。

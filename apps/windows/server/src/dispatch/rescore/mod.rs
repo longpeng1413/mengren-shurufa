@@ -11,7 +11,7 @@ mod state;
 
 use std::time::Duration;
 
-use qingjian_core::CandidateLayout;
+use qingjian_core::{Candidate, CandidateKind, CandidateLayout};
 use qingjian_platform::LocalModelConfig;
 use qingjian_platform::protocol::SessionId;
 
@@ -19,6 +19,7 @@ pub(crate) use self::loader::ModelLoader;
 use self::loader::{Loaded, LoadedModel};
 pub use self::models::{ModelDirs, find_model};
 pub(crate) use self::state::RescoreState;
+pub use self::state::{RescoreClock, VISUAL_FREEZE_WINDOW};
 use super::Router;
 use super::composed::{Composed, marked_parts};
 
@@ -111,9 +112,15 @@ impl Router {
         self.engine.set_rescoring_wake(Some(wake));
     }
 
+    /// 注入重排时钟（供确定性测试控制防抖与 120ms 视觉冻结窗，生产缺省为 `Instant::now`）。
+    pub fn set_rescore_clock(&mut self, clock: RescoreClock) {
+        self.rescore.set_clock(clock);
+    }
+
     /// 组句结束：什么都不等了；应用前文也作废（下一段组句 DLL 会再送）。
     pub(super) fn stop_rescoring(&mut self) {
         self.rescore.stop();
+        self.rescore.clear_composition_shown();
         self.surrounding_before.clear();
         self.engine.set_rescoring_context(None);
     }
@@ -121,7 +128,10 @@ impl Router {
     /// DLL 送来聚焦会话的光标前文：给 Engine 当前文，缓存里按旧前文记的「要打分的」作废，重新攒一次并重新计时。
     /// 组句已经结束 / 不是聚焦会话的丢掉。
     pub(super) fn set_surrounding(&mut self, session: SessionId, text: String) {
-        if self.focused != Some(session) || self.engine.composition().is_empty() {
+        if self.is_private()
+            || self.focused != Some(session)
+            || self.engine.composition().is_empty()
+        {
             return;
         }
         self.surrounding_before = text.clone();
@@ -204,7 +214,9 @@ impl Router {
     }
 
     /// 分回来了：按重排后的顺序重建候选布局，云端词与整句补全留着，重画当前页。
+    /// 若当前第 1 候选展示已超过 120ms 视觉冻结保护窗，则冻结第 1 候选不变、仅更新第 2 及后续候选。
     fn requery_rescored(&mut self) {
+        let freeze_first = self.rescore.first_frozen();
         let Ok(mut query) = self.engine.query() else {
             return;
         };
@@ -219,12 +231,18 @@ impl Router {
         else {
             return;
         };
+        let old_lead = layout
+            .local()
+            .iter()
+            .find(|c| !matches!(c.kind, CandidateKind::Custom(_)))
+            .cloned();
+        let mut items = std::mem::take(&mut query.candidates.items);
+        if freeze_first && let Some(pinned) = old_lead.clone() {
+            freeze_leading_candidate(&mut items, pinned);
+        }
         let cloud = layout.cloud().to_vec();
-        let mut rebuilt = CandidateLayout::new(
-            std::mem::take(&mut query.candidates.items),
-            self.config.page_size,
-            self.config.cloud_slots,
-        );
+        let mut rebuilt =
+            CandidateLayout::new(items, self.config.page_size, self.config.cloud_slots);
         if !cloud.is_empty() {
             if layout.cloud_first() {
                 rebuilt.set_cloud_first(cloud);
@@ -245,4 +263,86 @@ impl Router {
             self.rescore.stop();
         }
     }
+}
+
+/// 超过 120ms 视觉冻结窗时，保留原第 1 个非自定义候选 `pinned` 在首位不变，后续候选按新重排结果排列。
+fn freeze_leading_candidate(items: &mut Vec<Candidate>, pinned: Candidate) {
+    if items
+        .iter()
+        .any(|item| item.text == pinned.text && matches!(item.kind, CandidateKind::Custom(_)))
+    {
+        return;
+    }
+    let Some(lead_slot) = items
+        .iter()
+        .position(|c| !matches!(c.kind, CandidateKind::Custom(_)))
+    else {
+        items.push(pinned);
+        return;
+    };
+    if items[lead_slot].text == pinned.text {
+        return;
+    }
+    if let Some(found) = items[lead_slot + 1..]
+        .iter()
+        .position(|c| c.text == pinned.text && !matches!(c.kind, CandidateKind::Custom(_)))
+    {
+        let candidate = items.remove(lead_slot + 1 + found);
+        items.insert(lead_slot, candidate);
+    } else {
+        items.insert(lead_slot, pinned);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn freezing_lead_does_not_duplicate_a_custom_candidate() {
+    let pinned = Candidate {
+        text: "同文".to_owned(),
+        kind: CandidateKind::Chinese,
+        syllables: Vec::new(),
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    let custom = Candidate {
+        kind: CandidateKind::Custom(1),
+        ..pinned.clone()
+    };
+    let mut items = vec![custom.clone()];
+    freeze_leading_candidate(&mut items, pinned);
+    assert_eq!(items, [custom]);
+}
+
+#[cfg(test)]
+#[test]
+fn requery_preserves_the_deadline_from_the_user_edit() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    use std::time::{Duration, Instant};
+
+    let dictionary =
+        qingjian_dictionary::Dictionary::parse("你\tni\t300\n尼\tni\t10\n").expect("fixture");
+    let engine = qingjian_core::Engine::new(dictionary);
+    let mut router = Router::new(engine, crate::dispatch::RouterConfig::default());
+    let elapsed = Arc::new(AtomicU64::new(0));
+    let clock = Arc::clone(&elapsed);
+    let started = Instant::now();
+    router.rescore.set_clock(Arc::new(move || {
+        started + Duration::from_millis(clock.load(Ordering::Relaxed))
+    }));
+    router.engine.set_input("ni");
+    router.recompose();
+    // 模拟首轮查询改变了显示首位，确保旧实现会重置时间戳。
+    if let Some(Composed::Candidates { layout, .. }) = &mut router.composed {
+        layout.local_mut().swap(0, 1);
+    } else {
+        panic!("expected candidate composition");
+    }
+    elapsed.store(90, Ordering::Relaxed);
+    router.requery_rescored();
+    elapsed.store(150, Ordering::Relaxed);
+    assert!(router.rescore.first_frozen());
 }

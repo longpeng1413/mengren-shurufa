@@ -37,7 +37,6 @@ fn protect(path: &Path, bytes: &[u8], encrypt: bool) -> std::io::Result<Vec<u8>>
 
 #[cfg(windows)]
 fn crypt(bytes: &[u8], encrypt: bool) -> std::io::Result<Vec<u8>> {
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
     use windows::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
     };
@@ -70,8 +69,64 @@ fn crypt(bytes: &[u8], encrypt: bool) -> std::io::Result<Vec<u8>> {
             )
         };
         result.map_err(std::io::Error::other)?;
-        let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
-        Ok(result)
+        let buffer = DpapiOutput::new(output, !encrypt)?;
+        Ok(buffer.bytes().to_vec())
+    }
+}
+
+#[cfg(windows)]
+struct DpapiOutput {
+    data: *mut u8,
+
+    len: usize,
+
+    plaintext: bool,
+}
+
+#[cfg(windows)]
+impl DpapiOutput {
+    /// 只接收 DPAPI 成功后移交的本地堆内存。
+    unsafe fn new(
+        data: windows::Win32::Security::Cryptography::CRYPT_INTEGER_BLOB,
+        plaintext: bool,
+    ) -> std::io::Result<Self> {
+        let buffer = Self {
+            data: data.pbData,
+            len: data.cbData as usize,
+            plaintext,
+        };
+        if buffer.len > isize::MAX as usize {
+            return Err(std::io::Error::other("DPAPI output is too large"));
+        }
+        Ok(buffer)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        if self.len == 0 || self.data.is_null() {
+            return b"";
+        }
+        // SAFETY: DPAPI 返回这一段的所有权，切片生命周期受 guard 限制。
+        unsafe { std::slice::from_raw_parts(self.data, self.len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DpapiOutput {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
+
+        if self.data.is_null() {
+            return;
+        }
+        // SAFETY: DPAPI 返回的内存由 guard 独占，清零后按同一 API 释放。
+        unsafe {
+            if self.plaintext {
+                for offset in 0..self.len {
+                    self.data.wrapping_add(offset).write_volatile(0);
+                }
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            }
+            LocalFree(Some(HLOCAL(self.data.cast())));
+        }
     }
 }

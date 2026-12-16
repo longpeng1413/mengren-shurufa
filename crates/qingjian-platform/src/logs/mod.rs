@@ -2,7 +2,6 @@
 //! 日志目录本身在 [`crate::dirs::log_dir`]。
 
 mod composition;
-pub mod daily;
-pub mod secrets;
 
 pub use composition::CompositionTrace;
+pub use qingjian_ipc::logs::{daily, secrets};

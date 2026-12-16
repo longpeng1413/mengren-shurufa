@@ -25,7 +25,9 @@ pub fn run() -> Result<()> {
     let background = incoming::background();
     unsafe {
         let mutex = CreateMutexW(None, false, w!("Local\\Mengren.Translator"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let existing = GetLastError() == ERROR_ALREADY_EXISTS;
+        let _mutex = MutexHandle(mutex);
+        if existing {
             for _ in 0..100 {
                 if let Ok(hwnd) = FindWindowW(CLASS, None) {
                     let hide = GetForegroundWindow() == hwnd;
@@ -51,10 +53,10 @@ pub fn run() -> Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            CloseHandle(mutex)?;
             return Ok(());
         }
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _apartment = ComApartment;
         if let Some(dir) = dirs::user_dir() {
             let _ = dotenvy::from_path(dir.join(".env"));
         }
@@ -82,8 +84,6 @@ pub fn run() -> Result<()> {
         // 只弹卡片或后台预起时不开主窗口
         let visible = card.is_none() && !background;
         let mut win = Window::new(cfg, visible)?;
-        // 卡片从这里起地址不变，拖边框时窗口过程直接找它重排
-        win.card.bind();
         match (text, card) {
             (Some(text), Some((x, y, hover))) => win.show_card(x, y, text, hover),
             (Some(text), None) => win.receive(text),
@@ -97,7 +97,7 @@ pub fn run() -> Result<()> {
                 break;
             }
             if msg.message == WM_KEYDOWN && msg.wParam.0 == 27 {
-                if win.card.owns(msg.hwnd) {
+                if win.card.borrow().owns(msg.hwnd) {
                     win.close_card();
                 } else {
                     win.hide();
@@ -118,8 +118,24 @@ pub fn run() -> Result<()> {
             win.events();
         }
         drop(win);
-        CoUninitialize();
-        CloseHandle(mutex)?;
         Ok(())
+    }
+}
+
+struct MutexHandle(windows::Win32::Foundation::HANDLE);
+
+impl Drop for MutexHandle {
+    fn drop(&mut self) {
+        if let Err(error) = unsafe { CloseHandle(self.0) } {
+            tracing::debug!(code = error.code().0, "Could not close translator mutex");
+        }
+    }
+}
+
+struct ComApartment;
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
     }
 }

@@ -2,8 +2,8 @@
 
 use std::fs::File;
 use std::io::{BufReader, Write};
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -36,7 +36,7 @@ pub(super) fn run(pack: Pack, user_dir: &Path, shared: &Shared) -> Result<(), St
         .map_err(|error| tr_args("download.cant_start", &[("error", &error)]))?;
     let models = user_dir.join("models");
     let work = models.join(format!(".download-{}", pack.tag));
-    let _ = std::fs::remove_dir_all(&work);
+    prepare_work_dir(&work, &models, pack.tag);
     std::fs::create_dir_all(&work)
         .map_err(|error| tr_args("download.cant_create_dir", &[("error", &error)]))?;
     let result = runtime.block_on(download(pack, &work, shared));
@@ -44,8 +44,63 @@ pub(super) fn run(pack: Pack, user_dir: &Path, shared: &Shared) -> Result<(), St
         shared.set(Stage::Installing);
         install(pack, &archive, &work, user_dir)
     });
-    let _ = std::fs::remove_dir_all(&work);
+    cleanup_work_dir(&work);
     result
+}
+
+fn backup_destination(models_dir: &Path, pack_id: &str) -> PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let base = models_dir.join(format!("{pack_id}.backup-{stamp}"));
+    if !base.exists() {
+        return base;
+    }
+    for seq in 1u32.. {
+        let candidate = models_dir.join(format!("{pack_id}.backup-{stamp}-{seq}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    base
+}
+
+fn evacuate_old_backup(old: &Path, models_dir: &Path, pack_id: &str) -> PathBuf {
+    let _ = std::fs::create_dir_all(models_dir);
+    let safe_backup = backup_destination(models_dir, pack_id);
+    match std::fs::rename(old, &safe_backup) {
+        Ok(()) => safe_backup,
+        Err(_) => old.to_path_buf(),
+    }
+}
+
+fn prepare_work_dir(work: &Path, models_dir: &Path, pack_id: &str) {
+    let old = work.join("old");
+    if old.exists() {
+        let preserved = evacuate_old_backup(&old, models_dir, pack_id);
+        if preserved == old {
+            cleanup_work_dir(work);
+            return;
+        }
+    }
+    let _ = std::fs::remove_dir_all(work);
+}
+
+fn cleanup_work_dir(work: &Path) {
+    // 若回滚失败留下了 work/old，严禁连同 work 一起删掉，防止永久销毁用户旧模型。
+    if work.join("old").exists() {
+        let _ = std::fs::remove_dir_all(work.join("extracted"));
+        if let Ok(entries) = std::fs::read_dir(work) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        return;
+    }
+    let _ = std::fs::remove_dir_all(work);
 }
 
 /// 下载全部分块拼成一个压缩包，返回它的路径。
@@ -216,18 +271,57 @@ fn install(pack: Pack, archive: &Path, work: &Path, user_dir: &Path) -> Result<(
         return Err(tr("download.no_model_dir").to_owned());
     }
     let target = pack.install_path(user_dir);
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| tr_args("download.cant_create_model_dir", &[("error", &error)]))?;
-    }
+    let models_dir = target.parent().unwrap_or(user_dir);
+    std::fs::create_dir_all(models_dir)
+        .map_err(|error| tr_args("download.cant_create_model_dir", &[("error", &error)]))?;
+    let pack_id = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(pack.tag);
+    replace_installed_dir(&source, &target, work, models_dir, pack_id, |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+fn replace_installed_dir<F>(
+    source: &Path,
+    target: &Path,
+    work: &Path,
+    models_dir: &Path,
+    pack_id: &str,
+    mut rename_fn: F,
+) -> Result<(), String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let old = work.join("old");
-    if target.exists() {
-        std::fs::rename(&target, &old)
+    let had_old = target.exists();
+    if had_old {
+        rename_fn(target, &old)
             .map_err(|error| tr_args("download.cant_move_old", &[("error", &error)]))?;
     }
-    if let Err(error) = std::fs::rename(&source, &target) {
-        let _ = std::fs::rename(&old, &target);
+    if let Err(error) = rename_fn(source, target) {
+        if had_old && let Err(rollback) = rename_fn(&old, target) {
+            let preserved = evacuate_old_backup(&old, models_dir, pack_id);
+            tracing::error!(
+                %error,
+                %rollback,
+                backup = %preserved.display(),
+                "model install and rollback both failed, preserving old backup outside work dir"
+            );
+            return Err(tr_args(
+                "download.rollback_failed",
+                &[
+                    ("error", &error),
+                    ("rollback", &rollback),
+                    ("backup", &preserved.display()),
+                ],
+            ));
+        }
         return Err(tr_args("download.cant_install", &[("error", &error)]));
+    }
+    if had_old {
+        let _ = std::fs::remove_dir_all(&old);
     }
     Ok(())
 }
@@ -307,5 +401,132 @@ mod tests {
         assert_eq!(manifest.tag, "zhiyi-v1.0.0");
         assert_eq!(manifest.archive.bytes, 3);
         assert_eq!(manifest.parts[1].name, "zhiyi-v1.0.0.tar.gz.part2");
+    }
+
+    #[test]
+    fn cleanup_preserves_old_backup_when_rollback_directory_exists() {
+        let dir =
+            std::env::temp_dir().join(format!("qingjian-model-rollback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work = dir.join(".download-test");
+        let old = work.join("old");
+        let extracted = work.join("extracted");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&extracted).unwrap();
+        std::fs::write(old.join("keep.qjm"), b"old-model").unwrap();
+        std::fs::write(extracted.join("tmp.qjm"), b"new-model").unwrap();
+        std::fs::write(work.join("pack.tar.gz"), b"archive").unwrap();
+
+        cleanup_work_dir(&work);
+        assert!(old.join("keep.qjm").is_file());
+        assert!(!extracted.exists());
+        assert!(!work.join("pack.tar.gz").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_upgrade_removes_old_and_work_without_residue() {
+        let dir = std::env::temp_dir().join(format!(
+            "qingjian-model-upgrade-clean-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let target = models.join("hanzhang-tongbian");
+        let work = models.join(".download-hanzhang-tongbian-v1.0.0");
+        let source = work.join("extracted/hanzhang/tongbian");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(target.join("hanzhang-tongbian-small.qjm"), b"v1-old").unwrap();
+        std::fs::write(source.join("hanzhang-tongbian-small.qjm"), b"v2-new").unwrap();
+
+        replace_installed_dir(
+            &source,
+            &target,
+            &work,
+            &models,
+            "hanzhang-tongbian",
+            |from, to| std::fs::rename(from, to),
+        )
+        .unwrap();
+        assert!(
+            !work.join("old").exists(),
+            "old backup must be removed after upgrade"
+        );
+        cleanup_work_dir(&work);
+        assert!(!work.exists(), "work dir must be completely cleaned");
+        assert_eq!(
+            std::fs::read(target.join("hanzhang-tongbian-small.qjm")).unwrap(),
+            b"v2-new"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn double_failure_evacuates_backup_outside_work_and_survives_retry_wipe() {
+        let dir =
+            std::env::temp_dir().join(format!("qingjian-model-double-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let models = dir.join("models");
+        let target = models.join("zhiyi-onnx");
+        let work = models.join(".download-zhiyi-onnx-v1.0.0");
+        let source = work.join("extracted/zhiyi-onnx");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(target.join("laya.int8g.onnx"), b"precious-old-model").unwrap();
+        std::fs::write(source.join("laya.int8g.onnx"), b"incoming-model").unwrap();
+
+        let mut step = 0usize;
+        let err = replace_installed_dir(
+            &source,
+            &target,
+            &work,
+            &models,
+            "zhiyi-onnx",
+            |from, to| {
+                step += 1;
+                if step == 1 {
+                    std::fs::rename(from, to)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated target locked",
+                    ))
+                }
+            },
+        );
+        assert!(err.is_err());
+        assert!(
+            !work.join("old").exists(),
+            "old must be evacuated out of work"
+        );
+        cleanup_work_dir(&work);
+        assert!(!work.exists());
+
+        // 模拟用户点重试下载：prepare_work_dir 清空重建 work，独立备份目录必须完好保留
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("stale.part"), b"partial").unwrap();
+        prepare_work_dir(&work, &models, "zhiyi-onnx");
+        assert!(!work.exists());
+
+        let backups: Vec<_> = std::fs::read_dir(&models)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("zhiyi-onnx.backup-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            std::fs::read(backups[0].join("laya.int8g.onnx")).unwrap(),
+            b"precious-old-model"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

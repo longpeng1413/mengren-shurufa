@@ -320,4 +320,52 @@ mod manual {
         assert_eq!(fixed.set_cloud(vec![cloud("云")]), 0);
         assert_eq!(fixed.candidate(8).unwrap().text, "第九");
     }
+
+    #[test]
+    fn zero_alloc_cell_and_page_match_materialized_cells_across_modes() {
+        let items = vec![
+            Candidate {
+                kind: CandidateKind::Custom(2),
+                ..local("固定二")
+            },
+            Candidate {
+                kind: CandidateKind::Custom(7),
+                ..local("固定七")
+            },
+            local("本0"),
+            local("本1"),
+            local("本2"),
+            local("本3"),
+        ];
+        let mut layout = CandidateLayout::new(items, 5, 2);
+        for mode in 0..3 {
+            match mode {
+                1 => {
+                    layout.set_cloud(vec![cloud("本1"), cloud("云尾")]);
+                }
+                2 => {
+                    layout.set_cloud_first(vec![cloud("本1"), cloud("云首")]);
+                }
+                _ => {}
+            }
+            let expected = layout.cells();
+            assert_eq!(expected.len(), layout.len());
+            for i in 0..=expected.len() + 2 {
+                assert_eq!(layout.cell(i), expected.get(i).copied());
+                assert_eq!(
+                    layout.candidate(i),
+                    expected.get(i).and_then(|c| c.candidate())
+                );
+            }
+            for p in 0..=layout.pages() {
+                let slice: Vec<_> = expected
+                    .iter()
+                    .copied()
+                    .skip(p * layout.page_size())
+                    .take(layout.page_size())
+                    .collect();
+                assert_eq!(layout.page(p), slice);
+            }
+        }
+    }
 }

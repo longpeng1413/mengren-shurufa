@@ -16,7 +16,6 @@ mod question;
 mod request;
 mod response;
 mod script;
-mod surrounding_text;
 
 pub use cloud_word::CloudWord;
 pub use fuzzy::{mismatch_count, tolerance};
@@ -27,7 +26,7 @@ pub use question::restates_question;
 pub use request::PredictionRequest;
 pub use response::Prediction;
 pub use script::translation_target;
-pub use surrounding_text::SurroundingText;
+pub use qingjian_ipc::SurroundingText;
 
 use super::{
     Engine, MIN_PREDICTION_LETTERS, PREDICTION_CANDIDATE_HINTS, is_raw, query,
@@ -391,6 +390,9 @@ impl Engine {
     /// 取回最近一次请求的结果；过期结果直接丢。没有就绪的结果返回 `None`，不阻塞。
     /// 结果可能是空的（模型没给出可用条目），壳据此停止等待。
     pub fn poll_prediction(&mut self) -> Option<Prediction> {
+        if self.private {
+            return None;
+        }
         while let Some(mut prediction) = self
             .translation_predictor
             .as_mut()
@@ -454,14 +456,10 @@ impl Engine {
         let letters = typed.chars().filter(|c| *c != '\'').count();
         let allowed = tolerance(letters);
         words.retain(|word| {
-            let fits = !word.syllables.is_empty()
+            !word.syllables.is_empty()
                 && word.text.chars().count() == word.syllables.len()
                 && word.syllables.iter().all(|s| parser::is_syllable(s))
-                && mismatch_count(typed, &word.syllables) <= allowed;
-            if !fits {
-                tracing::debug!(text = %word.text, syllables = ?word.syllables, "云端词与拼音不符，丢弃");
-            }
-            fits
+                && mismatch_count(typed, &word.syllables) <= allowed
         });
     }
 
@@ -469,6 +467,9 @@ impl Engine {
     /// 但按语言模型把它切成词（[`sentence::segment_text`]）逐条记进个人 n-gram，与选整句候选一样；
     /// 标点处断句，句尾是标点时之后的词按句首记。整句退格删光再重打时这些转移一并退回。
     pub fn accept_prediction(&mut self, text: &str) -> String {
+        if self.private {
+            return String::new();
+        }
         // 壳送回来的是繁体那份：先换回简体，下面的学习、日志、n-gram 一律看简体
         let traditional_text = text.to_owned();
         let restored = self.traditional.restore(text);

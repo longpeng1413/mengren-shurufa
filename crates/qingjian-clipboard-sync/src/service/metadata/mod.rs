@@ -11,10 +11,13 @@ use hello::DeviceHello;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
+pub(in crate::service) const CAP_PHRASES_V2: u32 = 1;
+
 pub(in crate::service) fn local_hello(shared: &Shared) -> Result<Vec<u8>, SyncError> {
     let own = DeviceHello {
         version: 1,
         name: shared.name.clone(),
+        capabilities: CAP_PHRASES_V2,
     };
     if !own.valid() {
         return Err(SyncError::Protocol("invalid local device name".into()));
@@ -26,7 +29,7 @@ pub(in crate::service) fn apply_remote_hello(
     remote_key: &[u8; 32],
     bytes: &[u8],
     shared: &Shared,
-) -> Result<(), SyncError> {
+) -> Result<u32, SyncError> {
     let remote: DeviceHello = serde_json::from_slice(bytes)?;
     if !remote.valid() {
         return Err(SyncError::Protocol("invalid remote device name".into()));
@@ -36,7 +39,7 @@ pub(in crate::service) fn apply_remote_hello(
     if changed {
         shared.emit(SyncEvent::NearbyChanged);
     }
-    Ok(())
+    Ok(remote.capabilities)
 }
 
 fn exchange<S: Read + Write>(

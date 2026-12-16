@@ -1,6 +1,7 @@
-//! 原生多行编辑框保留 TSF 输入。窗口过程只排队，控件通知不会重入界面状态。
+//! 原生多行编辑框保留 TSF 输入，主窗口过程排队交接控件通知。
 mod card;
 mod colors;
+mod events;
 mod fit;
 mod incoming;
 mod layout;
@@ -10,15 +11,11 @@ mod repeat_menu;
 mod run;
 mod speech;
 mod translation;
-use card::{CARD_CLOSE, CARD_COMMAND, Card};
+use card::Card;
 use qingjian_platform::{Config, LookupConfig, windows_text::tr};
 pub use run::run;
-use speech::{MM_MCINOTIFY, Outcome, SPEEDS, Side, Source, Speech, VOICE_IN};
-use std::{
-    cell::RefCell,
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
+use speech::{MM_MCINOTIFY, SPEEDS, Side, Source, Speech, VOICE_IN};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Instant};
 use translation::{LANGS, Translation};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM},
@@ -27,7 +24,24 @@ use windows::Win32::{
         SelectObject,
     },
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::SetFocus,
+        WindowsAndMessaging::{
+            BS_OWNERDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
+            EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOVSCROLL, ES_MULTILINE, ES_READONLY, ES_WANTRETURN,
+            GetDlgCtrlID, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW,
+            IsIconic, IsWindow, IsZoomed, LoadCursorW, MINMAXINFO, MSGF_MENU, PostMessageW,
+            PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW,
+            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, SetWindowTextW, ShowWindow,
+            SystemParametersInfoW, WA_INACTIVE, WINDOW_STYLE, WM_ACTIVATE, WM_APP, WM_CLOSE,
+            WM_COMMAND, WM_COPY, WM_COPYDATA, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+            WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ENTERIDLE, WM_ERASEBKGND,
+            WM_GETMINMAXINFO, WM_MEASUREITEM, WM_SIZE, WM_TIMER, WNDCLASSW, WS_CHILD,
+            WS_CLIPCHILDREN, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+        },
+    },
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 const CLASS: PCWSTR = w!("Mengren.Translator.Window");
@@ -73,93 +87,125 @@ const DEFAULT_HEIGHT: i32 = 615;
 const FIXED_HEIGHT: i32 = 268;
 /// 每块文本区比其中的文本框高出的部分（96 DPI 下的像素）。
 const BOX_MARGIN: i32 = 20;
-thread_local! {static EVENTS:RefCell<VecDeque<(u32,usize)>>=const{RefCell::new(VecDeque::new())};}
+thread_local! {
+    static EVENTS: RefCell<VecDeque<(u32, usize, isize)>> = const { RefCell::new(VecDeque::new()) };
+}
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg {
-        WM_DRAWITEM if l.0 != 0 => {
-            let item = unsafe { &*(l.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT) };
-            if item.CtlType == windows::Win32::UI::Controls::ODT_MENU {
-                popup::draw(item);
-            } else {
-                colors::draw_button(item);
-            }
-            LRESULT(1)
-        }
-        WM_MEASUREITEM if l.0 != 0 => {
-            popup::measure(unsafe {
-                &mut *(l.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT)
-            });
-            LRESULT(1)
-        }
-        // 菜单弹着时 wParam 是 MSGF_MENU、lParam 是菜单窗口
-        WM_ENTERIDLE if w.0 as u32 == MSGF_MENU => {
-            popup::frame(HWND(l.0 as _));
-            LRESULT(0)
-        }
-        WM_ERASEBKGND if colors::erase(hwnd, HDC(w.0 as _)) => LRESULT(1),
-        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
-            let id = unsafe { GetDlgCtrlID(HWND(l.0 as _)) } as usize;
-            if let Some(brush) = colors::brush(HDC(w.0 as _), matches!(id, SOURCE | RESULT)) {
-                if id == NOTE {
-                    colors::mute(HDC(w.0 as _));
-                }
-                LRESULT(brush.0 as isize)
-            } else {
-                unsafe { DefWindowProcW(hwnd, msg, w, l) }
-            }
-        }
-        WM_GETMINMAXINFO => {
-            let size = unsafe { &mut *(l.0 as *mut MINMAXINFO) };
-            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
-            size.ptMinTrackSize.x = 640 * dpi / 96;
-            size.ptMinTrackSize.y = 455 * dpi / 96;
-            LRESULT(0)
-        }
-        WM_COPYDATA => match unsafe { incoming::receive(l) } {
-            Some(tag) => {
-                let event = if tag == incoming::COPY_CARD {
-                    CARD_IN
+    qingjian_platform::ffi::guard(LRESULT(0), || {
+        match msg {
+            WM_DRAWITEM if l.0 != 0 => {
+                let item =
+                    unsafe { &*(l.0 as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT) };
+                if item.CtlType == windows::Win32::UI::Controls::ODT_MENU {
+                    popup::draw(item);
                 } else {
-                    TEXT_IN
-                };
-                let _ = unsafe { PostMessageW(Some(hwnd), event, WPARAM(0), LPARAM(0)) };
+                    colors::draw_button(item);
+                }
                 LRESULT(1)
             }
-            None => LRESULT(0),
-        },
-        // 切回窗口时重查朗读声音：用户可能刚在系统设置里装了语音
-        WM_ACTIVATE if w.0 & 0xFFFF != WA_INACTIVE as usize => {
-            EVENTS.with_borrow_mut(|q| q.push_back((msg, w.0)));
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            WM_MEASUREITEM if l.0 != 0 => {
+                popup::measure(unsafe {
+                    &mut *(l.0 as *mut windows::Win32::UI::Controls::MEASUREITEMSTRUCT)
+                });
+                LRESULT(1)
+            }
+            // 菜单弹着时 wParam 是 MSGF_MENU、lParam 是菜单窗口
+            WM_ENTERIDLE if w.0 as u32 == MSGF_MENU => {
+                popup::frame(HWND(l.0 as _));
+                LRESULT(0)
+            }
+            WM_ERASEBKGND if colors::erase(hwnd, HDC(w.0 as _)) => LRESULT(1),
+            WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX => {
+                let id = unsafe { GetDlgCtrlID(HWND(l.0 as _)) } as usize;
+                if let Some(brush) = colors::brush(HDC(w.0 as _), matches!(id, SOURCE | RESULT)) {
+                    if id == NOTE {
+                        colors::mute(HDC(w.0 as _));
+                    }
+                    LRESULT(brush.0 as isize)
+                } else {
+                    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+                }
+            }
+            WM_GETMINMAXINFO => {
+                let size = l.0 as *mut MINMAXINFO;
+                if size.is_null() || !size.is_aligned() {
+                    return LRESULT(0);
+                }
+                let size = unsafe { &mut *size };
+                let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
+                size.ptMinTrackSize.x = 640 * dpi / 96;
+                size.ptMinTrackSize.y = 455 * dpi / 96;
+                LRESULT(0)
+            }
+            WM_COPYDATA => match unsafe { incoming::receive(l) } {
+                Some(tag) => {
+                    let event = if tag == incoming::COPY_CARD {
+                        CARD_IN
+                    } else {
+                        TEXT_IN
+                    };
+                    let _ = unsafe { PostMessageW(Some(hwnd), event, WPARAM(0), LPARAM(0)) };
+                    LRESULT(1)
+                }
+                None => LRESULT(0),
+            },
+            // 切回窗口时重查朗读声音：用户可能刚在系统设置里装了语音
+            WM_ACTIVATE if w.0 & 0xFFFF != WA_INACTIVE as usize => {
+                EVENTS.with_borrow_mut(|q| q.push_back((msg, w.0, l.0)));
+                unsafe { DefWindowProcW(hwnd, msg, w, l) }
+            }
+            WM_TIMER => {
+                enqueue_once(WM_TIMER, w.0);
+                LRESULT(0)
+            }
+            WM_CLOSE | WM_SIZE | WM_COMMAND | TOGGLE | TEXT_IN | CARD_IN | VOICE_IN
+            | MM_MCINOTIFY => {
+                EVENTS.with_borrow_mut(|q| q.push_back((msg, w.0, l.0)));
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                if unsafe { apply_dpi_bounds(hwnd, l) } {
+                    enqueue_once(WM_SIZE, 0);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
         }
-        WM_CLOSE | WM_SIZE | WM_TIMER | WM_COMMAND | TOGGLE | TEXT_IN | CARD_IN | VOICE_IN
-        | MM_MCINOTIFY => {
-            EVENTS.with_borrow_mut(|q| q.push_back((msg, w.0)));
-            LRESULT(0)
-        }
-        WM_DPICHANGED => {
-            let r = unsafe { &*(l.0 as *const RECT) };
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
-            EVENTS.with_borrow_mut(|q| q.push_back((WM_SIZE, 0)));
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
-    }
+    })
 }
+fn enqueue_once(message: u32, param: usize) {
+    EVENTS.with_borrow_mut(|events| {
+        if !events.iter().any(|&(queued, _, _)| queued == message) {
+            events.push_back((message, param, 0));
+        }
+    });
+}
+
+/// lparam 由系统的 WM_DPICHANGED 提供，调整窗口前拷出建议矩形。
+unsafe fn apply_dpi_bounds(hwnd: HWND, lparam: LPARAM) -> bool {
+    let bounds = lparam.0 as *const RECT;
+    if bounds.is_null() || !bounds.is_aligned() {
+        return false;
+    }
+    let bounds = unsafe { bounds.read() };
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            bounds.left,
+            bounds.top,
+            bounds.right.saturating_sub(bounds.left),
+            bounds.bottom.saturating_sub(bounds.top),
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    }
+    .is_ok()
+}
+
 struct Window {
     hwnd: HWND,
     controls: [HWND; CONTROL_COUNT],
@@ -177,9 +223,10 @@ struct Window {
 
     /// 上次自动调出的窗口外框尺寸；当前尺寸与它不同说明用户拖过，就不再缩小。
     fitted: Option<(i32, i32)>,
+    layout_geometry: Option<(u32, i32, i32)>,
 
     /// 划词卡片。
-    card: Card,
+    card: Rc<RefCell<Card>>,
 
     /// `[lookup]`：划词翻译开着时进程常驻，随时弹卡片。
     lookup: LookupConfig,
@@ -313,10 +360,11 @@ impl Window {
                 )?;
             }
             let lookup = config.lookup;
-            let card = Card::new(
+            let card = Rc::new(RefCell::new(Card::new(
                 config.clone(),
                 lookup.selection || lookup.hover != qingjian_platform::HoverMode::Off,
-            )?;
+            )?));
+            card::bind(&card);
             let model = Translation::new(config);
             let mut this = Self {
                 hwnd,
@@ -329,6 +377,7 @@ impl Window {
                 card_speech: false,
                 hidden: (!visible).then(Instant::now),
                 fitted: None,
+                layout_geometry: None,
                 card,
                 lookup,
             };
@@ -349,10 +398,16 @@ impl Window {
 
     /// 文字在窗口字体下的宽度（96 DPI 下的像素）。
     fn text_width(&self, text: &str) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = SIZE::default();
         unsafe {
             let dc = GetDC(Some(self.hwnd));
+            if dc.is_invalid() {
+                return 0;
+            }
             let old = SelectObject(dc, self.font.into());
             let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
             SelectObject(dc, old);
@@ -425,9 +480,12 @@ impl Window {
     /// 控件里的文字，换行统一成 `\n`（系统文本框里存的是 `\r\n`）。
     fn text(&self, id: usize) -> String {
         let text = unsafe {
-            let mut buf = vec![0; GetWindowTextLengthW(self.controls[id]) as usize + 1];
+            let mut buf = vec![0; GetWindowTextLengthW(self.controls[id]).max(0) as usize + 1];
             let n = GetWindowTextW(self.controls[id], &mut buf);
-            String::from_utf16_lossy(&buf[..n as usize])
+            if n <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..(n.max(0) as usize).min(buf.len())])
         };
         text.replace("\r\n", "\n")
     }
@@ -469,14 +527,24 @@ impl Window {
         }
         note
     }
-    fn change(&mut self) {
+    fn update_source(&mut self) -> bool {
+        let source = self.text(SOURCE);
+        if source == self.model.source {
+            return false;
+        }
         self.model
-            .change(self.text(SOURCE), self.model.language, Instant::now());
-        self.render();
+            .change(source, self.model.language, Instant::now());
+        true
+    }
+
+    fn change(&mut self) {
+        if self.update_source() {
+            self.render();
+        }
     }
     /// 「翻译」按钮与 Ctrl+Enter：内容没变但上次失败（没有译文）时也重发。
     fn translate_now(&mut self) {
-        self.change();
+        self.update_source();
         self.model.retry(Instant::now());
         self.model.send();
         self.render();
@@ -509,10 +577,10 @@ impl Window {
             ),
         ] {
             unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(
-                    self.controls[id],
-                    enabled,
-                );
+                use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
+                if IsWindowEnabled(self.controls[id]).as_bool() != enabled {
+                    let _ = EnableWindow(self.controls[id], enabled);
+                }
             }
         }
     }
@@ -567,16 +635,19 @@ impl Window {
             TRANSLATE => self.translate_now(),
             SWAP if !self.model.output.is_empty() => {
                 self.set(SOURCE, &self.model.output);
-                self.change();
+                self.update_source();
                 self.model.send();
                 self.render();
             }
             LOOKUP => self.lookup_menu(),
             LOOP | SOURCE_LOOP => self.loop_menu(self.hwnd, self.controls[id]),
             BACKGROUND => {
+                let card = self.card.borrow().hwnd;
                 match self.menu(BACKGROUND, &[tr("background"), tr("reset_background")], &[]) {
-                    Some(0) => colors::choose(self.hwnd),
-                    Some(1) => colors::apply(self.hwnd, windows::Win32::Foundation::COLORREF(0)),
+                    Some(0) => colors::choose(self.hwnd, card),
+                    Some(1) => {
+                        colors::apply(self.hwnd, card, windows::Win32::Foundation::COLORREF(0))
+                    }
                     _ => {}
                 }
             }
@@ -637,88 +708,31 @@ impl Window {
             _ => {}
         }
     }
-    fn events(&mut self) {
-        while let Some((msg, param)) = EVENTS.with_borrow_mut(VecDeque::pop_front) {
-            match msg {
-                WM_TIMER => {
-                    // 划词翻译开着时常驻，随时弹卡片；卡片开着时也不退
-                    if self
-                        .hidden
-                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(600))
-                        && !self.lookup.selection
-                        && self.lookup.hover == qingjian_platform::HoverMode::Off
-                        && !self.card.visible()
-                    {
-                        unsafe { PostQuitMessage(0) };
-                    } else {
-                        if self.card.model.tick(Instant::now()) {
-                            self.card.render();
-                            self.card_translated();
-                        }
-                        self.card.watch_outside_click();
-                        self.speech.tick();
-                        // 原文一变译文就清空，所以译文由空变有就是新结果到了
-                        let waiting = self.model.output.is_empty();
-                        if self.model.tick(Instant::now()) {
-                            self.render();
-                            if waiting && !self.model.output.is_empty() {
-                                self.fit(false);
-                            }
-                        }
-                    }
-                }
-                WM_SIZE => self.layout(),
-                WM_COMMAND => self.command(param),
-                WM_CLOSE => self.hide(),
-                VOICE_IN => {
-                    if let Some(Outcome::Failed) = self.speech.online_ready() {
-                        self.set(STATUS, tr("speech_online_failed"));
-                    }
-                }
-                MM_MCINOTIFY => self.speech.online_notify(param),
-                WM_ACTIVATE => {
-                    self.speech.refresh();
-                    self.render();
-                }
-                TEXT_IN => {
-                    if let Some(text) = incoming::take() {
-                        self.receive(text);
-                    }
-                }
-                CARD_IN => {
-                    if let Some((x, y, text, hover)) = incoming::take_card() {
-                        self.show_card(x, y, text, hover);
-                    }
-                }
-                CARD_COMMAND => self.card_command(param),
-                CARD_CLOSE => self.close_card(),
-                TOGGLE => unsafe {
-                    if param == 1 {
-                        self.hide();
-                    } else {
-                        self.hidden = None;
-                        self.speech.refresh();
-                        self.render();
-                        let _ = ShowWindow(self.hwnd, SW_RESTORE);
-                        let _ = SetForegroundWindow(self.hwnd);
-                        let _ = SetFocus(Some(self.controls[SOURCE]));
-                    }
-                },
-                _ => {}
-            }
-        }
-    }
 }
 impl Drop for Window {
     fn drop(&mut self) {
         self.speech.stop();
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
+        let destroyed =
+            unsafe { DestroyWindow(self.hwnd).is_ok() || !IsWindow(Some(self.hwnd)).as_bool() };
+        self.hwnd = HWND::default();
+        if destroyed {
             for font in [self.font, self.small] {
-                if !font.is_invalid() {
-                    let _ = DeleteObject(font.into());
+                if !font.is_invalid() && !unsafe { DeleteObject(font.into()) }.as_bool() {
+                    tracing::debug!("Could not release translator window font");
                 }
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn timer_notifications_coalesce_during_modal_dispatch() {
+    for _ in 0..40 {
+        unsafe { proc(HWND::default(), WM_TIMER, WPARAM(1), LPARAM(0)) };
+    }
+    EVENTS.with_borrow_mut(|events| {
+        assert_eq!(events.pop_front(), Some((WM_TIMER, 1, 0)));
+        assert!(events.is_empty());
+    });
 }

@@ -1,7 +1,7 @@
 //! 标点切换键的登记与触发：Server 下发配置，避免读取宿主不可访问的用户目录。
 
-use qingjian_platform::KeyCombo;
-use qingjian_platform::protocol::IndicatorCommand;
+use qingjian_ipc::KeyCombo;
+use qingjian_ipc::protocol::IndicatorCommand;
 use windows::Win32::UI::TextServices::ITfKeystrokeMgr;
 use windows::core::Interface;
 
@@ -26,7 +26,7 @@ impl TextService_Impl {
         if let Some(combo) = combo {
             match preserved::register_punctuation(&keys, self.client_id.get(), combo) {
                 Ok(()) => self.punctuation_combo.set(Some(combo)),
-                Err(error) => log(&format!("登记标点切换快捷键失败: {error}")),
+                Err(error) => log(format_args!("登记标点切换快捷键失败: {error}")),
             }
         }
     }
@@ -44,7 +44,7 @@ impl TextService_Impl {
         match result {
             Some(Ok(())) => true,
             Some(Err(error)) => {
-                log(&format!("切换标点失败: {error}"));
+                log(format_args!("切换标点失败: {error}"));
                 self.disconnect();
                 false
             }

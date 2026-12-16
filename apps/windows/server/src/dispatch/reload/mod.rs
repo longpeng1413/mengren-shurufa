@@ -157,6 +157,7 @@ impl Router {
                 [
                     mtime(&dir.join("phrase-sync.json")),
                     mtime(&dir.join("phrase-sync-hidden.json")),
+                    mtime(&dir.join("phrase-sync-v2.json")),
                 ]
             })
             .unwrap_or_default();
@@ -253,6 +254,7 @@ impl Router {
                     [
                         mtime(&dir.join("phrase-sync.json")),
                         mtime(&dir.join("phrase-sync-hidden.json")),
+                        mtime(&dir.join("phrase-sync-v2.json")),
                     ]
                 })
                 .unwrap_or_default();

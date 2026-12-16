@@ -84,7 +84,7 @@ fn open_resolved(
     for address in addresses {
         let connected = (|| {
             let tcp = TcpStream::connect_timeout(&address, Duration::from_secs(1))?;
-            tcp.set_nodelay(true)?;
+            crate::tcp::configure(&tcp)?;
             tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
             tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
             let stream = if secure {

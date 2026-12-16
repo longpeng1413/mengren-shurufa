@@ -1,8 +1,10 @@
 package app.qingjian.inputmethod.service.input
 
+import android.os.SystemClock
 import android.text.InputType
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import java.lang.ref.WeakReference
 
 /**
  * 猛人输入法：删除键的撤回记录。删除键上滑清空，下滑放回上一次删掉的文字，可以一直往前撤。
@@ -26,6 +28,14 @@ class DeleteHistory {
 
     private val entries = ArrayDeque<Entry>()
 
+    /** 长按连删时的短时上下文缓存，避免每 50ms 跨进程同步调 3 次 Binder IPC。 */
+    private var cachedConnection: WeakReference<InputConnection>? = null
+    private var cachedBefore: String? = null
+    private var cachedAfter: String? = null
+    private var cachedCompleteBefore = false
+    private var cachedAtMs = 0L
+    private var expectedUnits = 0
+
     /** 这个输入框记不记；关掉时顺手清空。密码框关。 */
     var enabled = true
         set(value) {
@@ -35,25 +45,93 @@ class DeleteHistory {
 
     val isEmpty: Boolean get() = entries.isEmpty()
 
-    fun clear() = entries.clear()
+    fun clear() {
+        entries.clear()
+        invalidateContext()
+    }
+
+    /** 输入、挪光标或换选区后作废连删上下文缓存，下次退格重读最新文字。 */
+    fun invalidateContext() {
+        cachedConnection = null
+        cachedBefore = null
+        cachedAfter = null
+        cachedCompleteBefore = false
+        cachedAtMs = 0L
+        expectedUnits = 0
+    }
+
+    fun selectionChanged(oldStart: Int, oldEnd: Int, newStart: Int, newEnd: Int) {
+        if (oldStart == newStart && oldEnd == newEnd) return
+        val delta = oldStart - newStart
+        if (isExpectedBackspace(oldStart, oldEnd, newStart, newEnd, expectedUnits)) {
+            expectedUnits -= delta
+        } else {
+            invalidateContext()
+        }
+    }
 
     /** 单删（发 DEL 之前）调：记下要删的那个字或选中的文字，连着删的并成一条。 */
     fun beforeBackspace(connection: InputConnection?) {
         if (!enabled || connection == null) return
-        val textBefore = connection.getTextBeforeCursor(CONTEXT, 0)?.toString() ?: return
-        val textAfter = connection.getTextAfterCursor(CONTEXT, 0)?.toString() ?: return
-        val selected = connection.getSelectedText(0)?.toString().orEmpty()
+        val now = SystemClock.uptimeMillis()
+        val cachedLeft = cachedBefore
+        val cachedRight = cachedAfter
+        val canReuse = cachedLeft != null &&
+            cachedRight != null &&
+            cachedConnection?.get() === connection &&
+            now - cachedAtMs <= REPEAT_CACHE_TTL_MS &&
+            (cachedCompleteBefore || cachedLeft.length >= CONTEXT) && !hasComplexTail(cachedLeft)
+        val textBefore: String
+        val textAfter: String
+        val selected: String
+        if (canReuse) {
+            textBefore = cachedLeft
+            textAfter = cachedRight
+            selected = ""
+        } else {
+            val fetchedBefore = connection.getTextBeforeCursor(FETCH_BEFORE, 0)?.toString() ?: run {
+                invalidateContext()
+                return
+            }
+            val fetchedAfter = connection.getTextAfterCursor(CONTEXT, 0)?.toString() ?: run {
+                invalidateContext()
+                return
+            }
+            selected = connection.getSelectedText(0)?.toString().orEmpty()
+            textBefore = fetchedBefore
+            textAfter = fetchedAfter
+            cachedCompleteBefore = fetchedBefore.length < FETCH_BEFORE
+        }
         val removed: String
         val left: String
         if (selected.isNotEmpty()) {
             removed = selected
             left = textBefore
+            invalidateContext()
         } else {
-            if (textBefore.isEmpty()) return
-            // 按码点退一格：emoji 这类代理对算一个字
-            val cut = textBefore.offsetByCodePoints(textBefore.length, -1)
+            if (textBefore.isEmpty()) {
+                invalidateContext()
+                return
+            }
+            val complex = hasComplexTail(textBefore)
+            val cut = if (complex) {
+                val boundaries = android.icu.text.BreakIterator.getCharacterInstance()
+                boundaries.setText(textBefore)
+                boundaries.preceding(textBefore.length).coerceAtLeast(0)
+            } else {
+                textBefore.offsetByCodePoints(textBefore.length, -1)
+            }
             removed = textBefore.substring(cut)
             left = textBefore.substring(0, cut)
+            if (complex || hasComplexTail(left)) {
+                invalidateContext()
+            } else {
+                cachedConnection = WeakReference(connection)
+                cachedBefore = left
+                cachedAfter = textAfter
+                cachedAtMs = now
+                expectedUnits = (expectedUnits + removed.length).coerceAtMost(FETCH_BEFORE)
+            }
         }
         val top = entries.lastOrNull()
         if (selected.isEmpty() && top != null && top.run && top.anchorBefore == tail(textBefore) && top.anchorAfter == head(textAfter)) {
@@ -72,6 +150,7 @@ class DeleteHistory {
         val selected = connection.getSelectedText(0)?.toString().orEmpty()
         val after = connection.getTextAfterCursor(MAX_CLEAR, 0)?.toString().orEmpty()
         if (before.isEmpty() && selected.isEmpty() && after.isEmpty()) return false
+        invalidateContext()
         connection.beginBatchEdit()
         if (selected.isNotEmpty()) connection.commitText("", 1)
         connection.deleteSurroundingText(before.length, after.length)
@@ -98,6 +177,7 @@ class DeleteHistory {
             return false
         }
         entries.removeLast()
+        invalidateContext()
         connection.beginBatchEdit()
         connection.commitText(top.before, 1)
         // newCursorPosition 为 0：光标停在这段文字的开头，也就是 before 与 after 之间
@@ -123,6 +203,12 @@ class DeleteHistory {
         /** 单删时往前读多少个字符（要比 [ANCHOR] 长，才算得出删完后的锚点）。 */
         const val CONTEXT = ANCHOR + 8
 
+        /** 首次连删预取的前文窗口，覆盖连按几十次退格无需重跨进程。 */
+        const val FETCH_BEFORE = 256
+
+        /** 两次连删间隔在此之内复用内存窗口（连删定时器是 50ms）。 */
+        const val REPEAT_CACHE_TTL_MS = 250L
+
         /** 上滑清空时光标两边各最多删多少个字符。 */
         const val MAX_CLEAR = 5_000
 
@@ -142,3 +228,18 @@ fun EditorInfo.isPasswordField(): Boolean {
         else -> false
     }
 }
+
+/** 多码点尾部由编辑器按字素处理，不能预测缓存里的删除长度。 */
+internal fun hasComplexTail(text: String): Boolean {
+    if (text.isEmpty()) return false
+    val last = text.codePointBefore(text.length)
+    val start = text.length - Character.charCount(last)
+    val previous = if (start > 0) text.codePointBefore(start) else -1
+    return last == 0x200D || previous == 0x200D || last in 0xFE00..0xFE0F ||
+        last in 0xE0100..0xE01EF || last in 0x1F1E6..0x1F1FF ||
+        last in 0x1F3FB..0x1F3FF || last in 0xE0020..0xE007F ||
+        Character.getType(last) in 6..8
+}
+
+internal fun isExpectedBackspace(oldStart: Int, oldEnd: Int, start: Int, end: Int, units: Int): Boolean =
+    oldStart == oldEnd && start == end && oldStart >= 0 && start >= 0 && oldStart - start in 1..units

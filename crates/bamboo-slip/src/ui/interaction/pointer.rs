@@ -5,9 +5,53 @@ use crate::ui::Response;
 
 impl<M: Clone> Interaction<M> {
     pub(super) fn pointer_moved(&mut self, pointer: Option<(f32, f32)>) -> Response<M> {
+        let previous = self.pointer;
         self.pointer = pointer;
         let mut response = Response::new();
-        response.changed = self.rehover();
+        let old_hovered = self.hovered.clone();
+        if self.rehover() {
+            for key in old_hovered.iter().chain(&self.hovered) {
+                let hovered = self.hovered.contains(key);
+                if hovered == old_hovered.contains(key) {
+                    continue;
+                }
+                if let Some(element) = self.element(*key)
+                    && let Some(colors) = element.interact.hover_colors
+                {
+                    let state = self.state(*key);
+                    let variant = if state.pressed {
+                        2
+                    } else {
+                        usize::from(state.hovered)
+                    };
+                    let old_pressed = old_hovered.contains(key) && self.pressed == Some(*key);
+                    let old_variant = if old_pressed {
+                        2
+                    } else if old_hovered.contains(key) {
+                        1
+                    } else {
+                        0
+                    };
+                    // 禁用按钮三种底色相同，进出悬停没有颜色可换，别再驱动一次微更新。
+                    if colors[variant] != colors[old_variant] {
+                        response.hover.push((element.node(), colors[variant]));
+                    }
+                } else {
+                    response.changed = true;
+                }
+            }
+        }
+        response.changed |= self.hovered.iter().any(|&key| {
+            let Some(element) = self.element(key) else {
+                return false;
+            };
+            let Some(region) = &element.interact.hover_region else {
+                return false;
+            };
+            let (x, y, _, _) = element.rect();
+            let locate = |point: (f32, f32)| region((point.0 - x, point.1 - y));
+            previous.and_then(locate) != pointer.and_then(locate)
+        });
         response.changed |= self.drag_scrollbar();
         self.drag(&mut response);
         response

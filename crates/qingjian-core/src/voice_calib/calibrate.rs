@@ -102,7 +102,9 @@ fn strip_colloquial_fillers(text: &str) -> String {
                 continue;
             }
         }
-        let ch = text[i..].chars().next().unwrap();
+        let Some(ch) = text.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
         at_boundary = matches!(
@@ -437,7 +439,9 @@ fn apply_homophone_hotwords(
 
         // 找到下一个非锁定、连续纯汉字片段的边界。
         let next_lock_start = locked_ranges.get(lock_idx).map_or(text.len(), |&(s, _)| s);
-        let ch = text[byte_pos..].chars().next().unwrap();
+        let Some(ch) = text.get(byte_pos..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         if !is_han(ch) {
             out.push(ch);
             byte_pos += ch.len_utf8();
@@ -446,7 +450,9 @@ fn apply_homophone_hotwords(
 
         let mut clause_end = byte_pos + ch.len_utf8();
         while clause_end < next_lock_start {
-            let next_ch = text[clause_end..].chars().next().unwrap();
+            let Some(next_ch) = text.get(clause_end..).and_then(|s| s.chars().next()) else {
+                break;
+            };
             if !is_han(next_ch) {
                 break;
             }

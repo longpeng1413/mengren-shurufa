@@ -25,6 +25,14 @@ impl Replica for LockedReplica {
         lock(&self.0).record(id)
     }
 
+    fn record_size(&self, id: &str) -> Result<Option<usize>, SyncError> {
+        lock(&self.0).record_size(id)
+    }
+
+    fn contains(&self, id: &str) -> Result<bool, SyncError> {
+        lock(&self.0).contains(id)
+    }
+
     fn apply(&mut self, record: Record) -> Result<(), SyncError> {
         lock(&self.0).apply(record)
     }

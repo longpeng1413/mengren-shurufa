@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use qingjian_core::storage::{read_text_lossy, write_atomic_str};
+use qingjian_core::storage::read_text_lossy;
 use qingjian_core::{PanelHistory, PanelUse};
 
 use crate::error::LearningError;
@@ -19,16 +19,42 @@ pub struct PanelUsage {
 
     /// `None` 只在内存里记。
     path: Option<PathBuf>,
+
+    /// 是否有已投递后台尚未显式同步的写入。
+    pending_async: bool,
 }
 
 impl PanelUsage {
     /// 读数据目录里的记录（不存在就从零开始）；读不了就退回只在内存里记。
     pub fn open(dir: &Path) -> Self {
+        crate::persist::flush_blocking();
+        Self::load(dir.join(PANEL_USAGE_FILE))
+    }
+
+    /// 后台按顺序读、计数、写回，点击面板无需等待持久化栅栏。
+    pub fn record_in_background(dir: &Path, item: String) {
         let path = dir.join(PANEL_USAGE_FILE);
+        crate::persist::update_panel_async(
+            path.clone(),
+            Box::new(move || {
+                let mut usage = Self::load(path);
+                if usage.count_at(&item, jiff::Timestamp::now().as_second())
+                    && let Some(path) = &usage.path
+                    && let Err(error) =
+                        qingjian_core::storage::write_atomic_str(path, &usage.render())
+                {
+                    tracing::warn!(kind = ?error.kind(), "Background panel usage write failed");
+                }
+            }),
+        );
+    }
+
+    fn load(path: PathBuf) -> Self {
         match read_text_lossy(&path) {
             Ok(text) => Self {
                 uses: text.as_deref().map(parse).unwrap_or_default(),
                 path: Some(path),
+                pending_async: false,
             },
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "面板使用记录读不了，本次只在内存里记");
@@ -43,8 +69,15 @@ impl PanelUsage {
 
     /// 记一次 `item` 在 `at`（Unix 秒）被用了，当场落盘。
     pub fn record_at(&mut self, item: &str, at: i64) -> Result<(), LearningError> {
+        if self.count_at(item, at) {
+            self.enqueue_save();
+        }
+        Ok(())
+    }
+
+    fn count_at(&mut self, item: &str, at: i64) -> bool {
         if item.is_empty() || item.contains(['\t', '\n']) {
-            return Ok(());
+            return false;
         }
         match self.uses.iter_mut().find(|entry| entry.item == item) {
             Some(entry) => {
@@ -62,7 +95,7 @@ impl PanelUsage {
                 .sort_by(|a, b| b.count.cmp(&a.count).then(b.last.cmp(&a.last)));
             self.uses.truncate(MAX_ENTRIES);
         }
-        self.save()
+        true
     }
 
     /// 记一次现在用的。
@@ -70,17 +103,35 @@ impl PanelUsage {
         self.record_at(item, jiff::Timestamp::now().as_second())
     }
 
-    fn save(&self) -> Result<(), LearningError> {
-        let Some(path) = &self.path else {
-            return Ok(());
+    /// 阻塞等待后台队列将最新的面板常用记录落盘。
+    pub fn flush_blocking(&mut self) {
+        if self.pending_async {
+            crate::persist::flush_blocking();
+            self.pending_async = false;
+        }
+    }
+
+    fn enqueue_save(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
         };
-        let text: String = self
-            .uses
+        self.pending_async = true;
+        crate::persist::write_atomic_async(path, self.render());
+    }
+
+    fn render(&self) -> String {
+        self.uses
             .iter()
             .map(|entry| format!("{}\t{}\t{}\n", entry.item, entry.count, entry.last))
-            .collect();
-        write_atomic_str(path, &text)?;
-        Ok(())
+            .collect()
+    }
+}
+
+impl Drop for PanelUsage {
+    fn drop(&mut self) {
+        if self.pending_async {
+            crate::persist::flush_blocking();
+        }
     }
 }
 

@@ -7,17 +7,25 @@
 //! 录音源用 [`CaptureFactory`] 注入，保持本模块平台无关：Windows 的 `main` 注入 WASAPI 工厂，
 //! 测试注入假工厂。识别方由 [`transcriber::build`] 按 `[voice]` 配置装配。
 
+mod cast;
+mod runtime;
+mod speech;
 mod transcriber;
+
+use runtime::{Active, PendingCommit, old_provider_changed};
+pub use runtime::{Capture, CaptureFactory, VoiceRuntime, VoiceSink};
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
-use qingjian_core::{NoTranscriber, Transcriber, TranscriptEvent};
+use qingjian_core::TranscriptEvent;
 use qingjian_platform::protocol::SessionId;
 use qingjian_platform::{VoiceConfig, dirs, foreground::InputFocus};
+#[cfg(test)]
+use speech::meaningful;
 
 use super::Router;
 use qingjian_platform::windows_text::tr;
@@ -29,14 +37,6 @@ pub enum VoiceInsertResult {
     Sent,
     Busy,
     Failed,
-}
-
-struct PendingCommit {
-    session: SessionId,
-    focus: Option<InputFocus>,
-    fallback_at: Instant,
-    expires: Instant,
-    text: String,
 }
 
 /// 一段录音的采样率；豆包与 SenseVoice 都按 16 kHz 单声道。
@@ -56,17 +56,7 @@ const SILENT_PEAK: f32 = 0.003;
 const DEAD_PEAK: f32 = 0.0005;
 
 /// 整段原始峰值低于它（约 -34 dBFS）就按「没说话」处理，模型给的字一律不写。
-/// SenseVoice 对近乎无声的片段会猜出完整单词：2026-11-29 用 0.5 秒轻碰麦克风的录音实测为
-/// 「Yeah.」，同等底噪的 1.3 秒录音为「그.」；用户日志里粘密码时被追加的「Okay.」也是这类
-/// 0.3～1.3 秒、峰值 -44～-40 dBFS 的片段。之前只挡 -66 dBFS 的数字静音，挡不住这些。
 const SPEECH_PEAK: f32 = 0.02;
-
-/// 录音线程大约每 20 ms 报一次整段原始峰值（见 `audio::POLL_INTERVAL`）。
-const LEVEL_BLOCK: Duration = Duration::from_millis(20);
-
-/// 20 ms 电平块里峰值不低于整段峰值这个比例的算「有声音」：真人说话是连续几百毫秒，
-/// 敲一下键、碰一下麦克风只有一个脉冲（20～40 ms），后者不是听写。
-const VOICED_RATIO: f32 = 0.1;
 
 /// 「有声音」的时长至少要有这么多：低于它的整段都是按键 / 碰撞的脉冲。
 const MIN_VOICED: Duration = Duration::from_millis(120);
@@ -77,34 +67,6 @@ const MIN_SPEECH_CHECK: Duration = Duration::from_millis(300);
 /// 最多留多少块电平（10 分钟）；再长的会话早已不是普通听写，超出后不再增长。
 const MAX_LEVELS: usize = 30_000;
 
-/// 一次录音会话里，录音线程 -> Router 的东西。
-pub struct Capture {
-    /// 单声道 16 位 PCM 块。
-    pub pcm: Receiver<Vec<i16>>,
-    /// 音量电平（0..1），画话筒波形；没有就忽略。
-    pub level: Option<Receiver<f32>>,
-    /// 置 true 让录音线程停下；线程自行收尾并关闭发送端。
-    pub stop: Arc<AtomicBool>,
-
-    /// 录到一半出错时收到 `Err(给用户看的原因)`；线程正常结束只是断开。没有就忽略。
-    pub failure: Option<Receiver<Result<(), String>>>,
-}
-
-/// 录音源工厂：开一段新录音，返回通道。注入的闭包在 Router 线程调用，不能阻塞太久。
-pub type CaptureFactory = Arc<dyn Fn() -> Result<Capture, String> + Send + Sync>;
-
-/// 语音面板输出端：中间文字 / 音量 / 出错提示，以及收起。窗口在 UI 线程自绘。
-pub trait VoiceSink: Send {
-    /// 正在听：显示中间结果（可以是空串）与音量。
-    fn listening(&self, text: &str, level: f32, hint: &str);
-    /// 松手后还在等最终结果：面板停留，文字不变。
-    fn recognizing(&self, text: &str, hint: &str);
-    /// 出错提示。
-    fn error(&self, message: &str);
-    /// 收起面板。
-    fn hide(&self);
-}
-
 /// 没有面板时（测试 / UI 起不来）的空实现。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoopVoiceSink;
@@ -113,78 +75,6 @@ impl VoiceSink for NoopVoiceSink {
     fn recognizing(&self, _text: &str, _hint: &str) {}
     fn error(&self, _message: &str) {}
     fn hide(&self) {}
-}
-
-/// 进行中的一段语音。
-struct Active {
-    /// 哪个会话发起的；失焦 / 换会话时作废。
-    session: SessionId,
-    focus: Option<InputFocus>,
-    /// 录音流；`stop` 置位后录音线程会收尾。
-    capture: Capture,
-    /// 最近一次中间结果（整段，不是增量）。
-    partial: String,
-    /// 说完后还在等最终结果的起点，用于 UI 状态切换。
-    finished_at: Option<Instant>,
-
-    started: Instant,
-
-    /// 这段录音的原始峰值（0..1），判断是不是整段没声音。
-    peak: f32,
-
-    /// 录音线程报的每 20 ms 原始峰值，用来数真正有声音的时长（按键脉冲与说话的区别）。
-    levels: Vec<f32>,
-
-    /// 收到过电平：录音线程收到包就报，纯静音也报 0。测试里的假录音源没有电平通道。
-    level_seen: bool,
-
-    finish_sent: bool,
-
-    /// 焦点不在本机 TSF 会话时（例如在 UU远程 远控画面内），将识别结果经剪贴板长连接直输给在线设备。
-    remote_cast: bool,
-}
-
-/// 语音运行状态：识别方常驻，一段录音的进行态在其下。
-pub struct VoiceRuntime {
-    transcriber: Box<dyn Transcriber>,
-    /// 当前装配的是不是本机离线：私密输入的判断用（云端在私密框里不发声）。
-    offline: bool,
-
-    /// 识别方类型，写日志用。
-    provider: &'static str,
-    capture_factory: Option<CaptureFactory>,
-    sink: Box<dyn VoiceSink>,
-    active: Option<Active>,
-    foreground: Option<fn() -> Option<InputFocus>>,
-    pending: Option<PendingCommit>,
-    insert_text: Option<InsertText>,
-    /// 最近一次给面板的音量（平滑用）。
-    last_level: f32,
-    notice_until: Option<Instant>,
-    from_status: bool,
-    configure_keys: ConfigureKeys,
-    listening_changed: fn(bool),
-}
-
-impl Default for VoiceRuntime {
-    fn default() -> Self {
-        Self {
-            transcriber: Box::new(NoTranscriber),
-            offline: false,
-            provider: "none",
-            capture_factory: None,
-            sink: Box::new(NoopVoiceSink),
-            active: None,
-            foreground: None,
-            pending: None,
-            insert_text: None,
-            last_level: 0.0,
-            notice_until: None,
-            from_status: false,
-            configure_keys: |_, _| {},
-            listening_changed: |_| {},
-        }
-    }
 }
 
 impl Router {
@@ -267,14 +157,39 @@ impl Router {
             return;
         }
         let session = self.foreground_session();
-        if let Some(session) = session.filter(|id| self.sessions.contains_key(id)) {
+        let matched_session = session.filter(|id| self.sessions.contains_key(id));
+        let can_cast = self.remote_voice_cast_ready();
+        if can_cast && self.foreground_is_remote_client(matched_session) {
+            tracing::info!(
+                ?matched_session,
+                "remote desktop client in foreground, routing voice to remote cast"
+            );
+            self.handle_remote_voice_start();
+        } else if let Some(session) = matched_session {
             self.handle_voice_start(session);
-        } else if voice_cast_available() && has_paired_sync_peer(dirs::user_dir().as_deref()) {
+        } else if can_cast {
             self.handle_remote_voice_start();
         } else {
             tracing::info!(?session, "voice trigger without a Mengren input session");
             self.voice.notice(tr("voice_focus"));
         }
+    }
+
+    fn remote_voice_cast_ready(&self) -> bool {
+        if self.voice.cast_sender.is_some() {
+            return true;
+        }
+        cast::voice_cast_available() && cast::has_paired_sync_peer(dirs::user_dir().as_deref())
+    }
+
+    fn foreground_is_remote_client(&self, matched_session: Option<SessionId>) -> bool {
+        if cast::foreground_remote_desktop() {
+            return true;
+        }
+        matched_session
+            .and_then(|id| self.sessions.get(&id))
+            .and_then(|info| info.app.as_deref())
+            .is_some_and(cast::is_remote_desktop_process)
     }
 
     /// 按配置重建识别方；启动时与配置热加载（换了服务 / 密钥）都走这里。
@@ -311,15 +226,9 @@ impl Router {
 
     fn prepare_offline_hotwords(&mut self) {
         if self.voice.transcriber_is_offline() {
-            let mut lex = dirs::user_dir()
-                .map(|dir| qingjian_learning::load_voice_lexicon(&dir))
-                .unwrap_or_default();
-            for phrase in self.configured_phrases() {
-                if phrase.enabled {
-                    lex.extend_from_phrase_text(&phrase.text);
-                }
-            }
-            let hotwords = lex.prompt_hotwords(25);
+            let hotwords = self
+                .engine
+                .voice_hotwords(qingjian_core::Engine::DEFAULT_VOICE_HOTWORDS);
             self.voice.transcriber.set_hotwords(&hotwords);
         }
     }
@@ -488,7 +397,7 @@ impl Router {
             .voice
             .active
             .as_ref()
-            .is_some_and(|active| active.session == session)
+            .is_some_and(|active| !active.remote_cast && active.session == session)
         {
             tracing::info!(?session, "voice cancelled: field became private");
             self.voice.cancel_active("输入框变成私密");
@@ -510,7 +419,7 @@ impl Router {
             .voice
             .active
             .as_ref()
-            .is_some_and(|a| a.session == session)
+            .is_some_and(|a| !a.remote_cast && a.session == session)
         {
             self.voice.cancel_active("会话结束");
             self.reconcile_status();
@@ -588,7 +497,7 @@ impl Router {
             .voice
             .active
             .as_ref()
-            .is_some_and(|active| !self.voice.focus_matches(active.focus))
+            .is_some_and(|active| !active.remote_cast && !self.voice.focus_matches(active.focus))
         {
             self.voice.cancel_active("焦点改变");
             self.reconcile_status();
@@ -599,7 +508,7 @@ impl Router {
             return false;
         };
         // 录音线程中途出错（麦克风被拔、被独占）：这段到此为止，面板说明原因
-        if let Some(message) = capture_failure(active) {
+        if let Some(message) = speech::capture_failure(active) {
             tracing::warn!(%message, "voice capture ended unexpectedly");
             self.voice.cancel_active("录音中断");
             self.voice.notice(&message);
@@ -662,8 +571,8 @@ impl Router {
         // 都算没说话，模型对这类片段会猜出「Okay.」「Yeah.」或假名这类完整的词。
         // 峰值检查对任何长度都做：0.26 秒、峰值 −63 dBFS 的一段曾猜出「う。」写进 ChatGPT；
         // 「有声音」的时长检查只在电平块够多时才做，免得松手过快的极短录音被误丢。
-        let (peak, voiced) = speech_level(&active.levels);
-        let observed = LEVEL_BLOCK * u32::try_from(active.levels.len()).unwrap_or(u32::MAX);
+        let (peak, voiced) = speech::speech_level(&active.levels);
+        let observed = speech::LEVEL_BLOCK * u32::try_from(active.levels.len()).unwrap_or(u32::MAX);
         let checked = active.level_seen && observed >= MIN_SPEECH_CHECK;
         let no_speech =
             (active.level_seen && peak < SPEECH_PEAK) || (checked && voiced < MIN_VOICED);
@@ -691,7 +600,7 @@ impl Router {
                         seconds = format!("{:.2}", spoken.as_secs_f32()),
                         "voice final"
                     );
-                    if dead_silence || no_speech || !meaningful(&text) {
+                    if dead_silence || no_speech || !speech::meaningful(&text) {
                         if !text.is_empty() {
                             tracing::info!(
                                 chars = text.chars().count(),
@@ -710,7 +619,10 @@ impl Router {
                     } else {
                         let commit = self.engine.commit_voice(&text);
                         if remote_cast {
-                            let ok = send_voice_cast(&commit);
+                            let ok = match &self.voice.cast_sender {
+                                Some(sender) => sender(&commit),
+                                None => cast::send_voice_cast(&commit),
+                            };
                             tracing::info!(
                                 chars = commit.chars().count(),
                                 ok,
@@ -767,171 +679,10 @@ impl Router {
     }
 }
 
-/// 这一段的原始峰值，以及「有声音」的时长：20 ms 电平块里峰值不低于整段峰值
-/// [`VOICED_RATIO`] 的算有声音。敲一下键只有一个脉冲，连续说话有几百毫秒。
-fn speech_level(levels: &[f32]) -> (f32, Duration) {
-    let peak = levels.iter().copied().fold(0.0, f32::max);
-    if peak <= 0.0 {
-        return (0.0, Duration::ZERO);
-    }
-    let floor = peak * VOICED_RATIO;
-    let blocks = levels.iter().filter(|level| **level >= floor).count();
-    (
-        peak,
-        LEVEL_BLOCK * u32::try_from(blocks).unwrap_or(u32::MAX),
-    )
-}
-
-/// 识别结果里有没有真正的文字：汉字、假名、完整的韩文音节、字母或数字。
-/// 模型自动判断语言时，噪音常被认成「ㄱ.」这类单独的韩文字母加标点，不能写进输入框。
-fn meaningful(text: &str) -> bool {
-    text.chars().any(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(c as u32,
-                0x3040..=0x30FF            // 平假名、片假名
-                | 0x3400..=0x4DBF          // 汉字扩展 A
-                | 0x4E00..=0x9FFF          // 汉字
-                | 0xAC00..=0xD7A3          // 韩文音节
-                | 0xF900..=0xFAFF          // 兼容汉字
-                | 0xFF10..=0xFF19          // 全角数字
-                | 0xFF21..=0xFF3A
-                | 0xFF41..=0xFF5A          // 全角字母
-                | 0x20000..=0x323AF)       // 汉字扩展 B 以后
-            || (c.is_alphabetic() && !matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F))
-    })
-}
-
 fn exe_dir() -> Option<std::path::PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))
-}
-
-fn has_paired_sync_peer(user_dir: Option<&Path>) -> bool {
-    let Some(dir) = user_dir else {
-        return false;
-    };
-    let path = dir.join("clipboard-sync").join("peers.json");
-    std::fs::read_to_string(path).is_ok_and(|raw| raw.contains("\"device_id\""))
-}
-
-#[cfg(windows)]
-fn find_clipboard_listener_window() -> Option<windows::Win32::Foundation::HWND> {
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE};
-    use windows::core::{PCWSTR, w};
-    let hwnd = unsafe {
-        FindWindowExW(
-            Some(HWND_MESSAGE),
-            None,
-            w!("QingjianClipboardListener"),
-            PCWSTR::null(),
-        )
-    }
-    .ok()?;
-    if hwnd.0.is_null() { None } else { Some(hwnd) }
-}
-
-#[cfg(windows)]
-fn voice_cast_available() -> bool {
-    find_clipboard_listener_window().is_some()
-}
-
-#[cfg(not(windows))]
-fn voice_cast_available() -> bool {
-    false
-}
-
-#[cfg(windows)]
-fn send_voice_cast(text: &str) -> bool {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_COPYDATA,
-    };
-    const VOICE_CAST_MAGIC: usize = 0x514A_5643;
-    let Some(hwnd) = find_clipboard_listener_window() else {
-        return false;
-    };
-    let bytes = text.as_bytes();
-    let mut cds = COPYDATASTRUCT {
-        dwData: VOICE_CAST_MAGIC,
-        cbData: u32::try_from(bytes.len()).unwrap_or(0),
-        lpData: bytes.as_ptr() as *mut std::ffi::c_void,
-    };
-    if cds.cbData == 0 {
-        return false;
-    }
-    let mut result = 0usize;
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            WM_COPYDATA,
-            WPARAM(0),
-            LPARAM(&raw mut cds as isize),
-            SMTO_ABORTIFHUNG,
-            1000,
-            Some(&raw mut result),
-        )
-    };
-    ok.0 != 0 && result == 1
-}
-
-#[cfg(not(windows))]
-fn send_voice_cast(_text: &str) -> bool {
-    false
-}
-
-/// 录音线程报的中途错误；还没松手线程就退了却没留原因（不该发生）时同样按中断处理。
-fn capture_failure(active: &Active) -> Option<String> {
-    match active.capture.failure.as_ref()?.try_recv() {
-        Ok(Err(message)) => Some(message),
-        // 线程退出就会关掉这个通道；松手前就断开说明线程意外结束
-        Err(TryRecvError::Disconnected) if active.finished_at.is_none() => {
-            Some(tr("mic_lost").to_owned())
-        }
-        _ => None,
-    }
-}
-
-fn old_provider_changed(old: &VoiceConfig, new: &VoiceConfig) -> bool {
-    old.provider != new.provider
-        || old.offline_model != new.offline_model
-        || old.model_root != new.model_root
-        || old.resource_id != new.resource_id
-        || old.api_key != new.api_key
-        || old.api_key_env != new.api_key_env
-}
-impl VoiceRuntime {
-    fn focus_matches(&self, focus: Option<InputFocus>) -> bool {
-        self.foreground
-            .is_none_or(|current| focus.is_some() && current() == focus)
-    }
-
-    fn hint(&self) -> &'static str {
-        tr(if self.from_status { "click" } else { "hold" })
-    }
-    fn notice(&mut self, message: &str) {
-        self.sink.error(message);
-        self.notice_until = Some(Instant::now() + std::time::Duration::from_millis(2500));
-    }
-
-    /// 当前是否离线识别：私密输入的判断用。
-    fn transcriber_is_offline(&self) -> bool {
-        // 装配时按配置记一份比探测 transcriber 类型可靠；这里用 capture 之外的标记。
-        self.offline
-    }
-
-    /// 收掉进行中的一段：停录音、取消识别、清状态、收面板。
-    fn cancel_active(&mut self, _reason: &str) {
-        if let Some(active) = self.active.take() {
-            active.capture.stop.store(true, Ordering::Relaxed);
-        }
-        (self.listening_changed)(false);
-        self.notice_until = None;
-        self.transcriber.cancel();
-        self.last_level = 0.0;
-        self.sink.hide();
-    }
 }
 
 #[cfg(test)]

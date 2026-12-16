@@ -43,6 +43,19 @@ fn tip<M>(
     let Some((x, y, width, _)) = ui.rect(key) else {
         return Ok(());
     };
+    tip_at(ui, theme, chart, (x, y, width), text)
+}
+
+fn tip_at<M>(
+    ui: &mut Ui<M>,
+    theme: &WidgetTheme,
+    chart: Key,
+    (x, y, width): (f32, f32, f32),
+    text: &str,
+) -> Result<(), RenderError> {
+    if text.is_empty() {
+        return Ok(());
+    }
     let right_half = ui
         .rect(chart)
         .is_some_and(|(left, _, chart_width, _)| x + width / 2.0 > left + chart_width / 2.0);

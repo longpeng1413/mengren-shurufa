@@ -163,7 +163,11 @@ impl ChatClient {
             });
         }
         let user = prompt::user_prompt(request);
-        tracing::debug!(sequence = request.sequence, %user, "联想请求");
+        tracing::debug!(
+            sequence = request.sequence,
+            bytes = user.len(),
+            "Prediction request"
+        );
         let content = self
             .chat(
                 prompt::system_prompt(request),
@@ -190,13 +194,12 @@ impl ChatClient {
             return Err(PredictError::MissingApiKey(String::new()));
         }
         if let Some((client, token)) = &self.subscription {
-            let token = if token.is_empty() {
-                crate::subscription::access_token(client).await?
-            } else {
-                token.clone()
-            };
-            return tokio::time::timeout(
-                self.timeout,
+            return tokio::time::timeout(self.timeout, async {
+                let token = if token.is_empty() {
+                    crate::subscription::access_token(client).await?
+                } else {
+                    token.clone()
+                };
                 crate::subscription::complete(
                     client,
                     "https://api.openai.com/v1/responses",
@@ -204,12 +207,13 @@ impl ChatClient {
                     &self.model,
                     system,
                     user,
-                ),
-            )
+                )
+                .await
+                .map_err(PredictError::Subscription)
+            })
             .await
             .map_err(|_| PredictError::Timeout(self.timeout.as_millis() as u64))?
-            .map(|text| reply::unfenced(&text).to_owned())
-            .map_err(PredictError::Subscription);
+            .map(|text| reply::unfenced(&text).to_owned());
         }
         let mut format = ReplyFormat::from_index(self.reply_format.load(Ordering::Relaxed));
         let mut body = self.request_body(system, user, max_tokens)?;
@@ -226,14 +230,14 @@ impl ChatClient {
                     if rejects_thinking_control(&error) && strip_thinking_params(&mut body) =>
                 {
                     self.parameters.disable_thinking();
-                    tracing::info!(model = %self.model, error = %error, "模型拒绝关思考，去掉该参数重试");
+                    tracing::info!(model = %self.model, "Retrying without thinking parameter");
                 }
                 // 接口不认这一级的 response_format（LM Studio 不认 json_object）：降一级重试并记住
                 Err(PredictError::Api(error))
                     if format.fallback().is_some() && reply::rejects_reply_format(&error) =>
                 {
                     let next = format.fallback().unwrap_or(format);
-                    tracing::info!(model = %self.model, error = %error, from = ?format, to = ?next, "接口不认这种回复格式，降一级重试");
+                    tracing::info!(model = %self.model, from = ?format, to = ?next, "Retrying with a simpler reply format");
                     format = next;
                     format.apply(&mut body, schema);
                     self.reply_format.store(format.index(), Ordering::Relaxed);
@@ -288,9 +292,10 @@ impl ChatClient {
         response
     }
 
-    /// 从原始响应里取正文；空正文时把原始响应记进日志，方便排查思考占满预算、模型名不对这类问题。
+    /// 从原始响应里取正文；诊断只保留回复状态与长度。
     fn parse_content(&self, raw: serde_json::Value) -> Result<String, PredictError> {
-        let response = chat_response(raw.clone())?;
+        let response = chat_response(raw)?;
+        let choices = response.choices.len();
         let cut_off = response
             .choices
             .iter()
@@ -299,19 +304,18 @@ impl ChatClient {
             .choices
             .into_iter()
             .inspect(
-                |choice| tracing::debug!(finish_reason = ?choice.finish_reason, "联想回复结束原因"),
+                |choice| tracing::debug!(finish_reason = ?choice.finish_reason, "Provider reply finished"),
             )
             .find_map(|choice| choice.message.content.filter(|c| !c.trim().is_empty()))
             .ok_or_else(|| {
-                // 正文为空时原因五花八门（思考占满额度、模型名不对、接口字段不标准），留下原始响应才查得了
-                tracing::warn!(model = %self.model, response = %truncated(&raw), "接口回复里没有正文");
+                tracing::warn!(choices, "Provider reply missing content");
                 if cut_off {
                     PredictError::BudgetExhausted
                 } else {
                     PredictError::EmptyReply
                 }
             })?;
-        tracing::debug!(%content, "模型回复");
+        tracing::debug!(bytes = content.len(), "Provider reply received");
         Ok(reply::unfenced(&content).to_owned())
     }
 }
@@ -325,17 +329,6 @@ fn chat_response(
         object.remove("service_tier");
     }
     serde_json::from_value(raw)
-}
-
-/// 日志里的原始响应最多留这么多字符。
-const LOGGED_RESPONSE_CHARS: usize = 2000;
-
-fn truncated(response: &serde_json::Value) -> String {
-    let text = response.to_string();
-    match text.char_indices().nth(LOGGED_RESPONSE_CHARS) {
-        Some((end, _)) => format!("{}…", &text[..end]),
-        None => text,
-    }
 }
 
 /// 各家关思考的参数不一样，严格的接口遇到不认识的参数会报 400，所以按接口地址只发对的那个。
@@ -442,10 +435,23 @@ fn http_client(base_url: &str) -> reqwest::Client {
     http_client_with_proxy(base_url, "").unwrap_or_default()
 }
 
+fn is_loopback_endpoint(base_url: &str) -> bool {
+    host_of(base_url).is_some_and(|host| {
+        let bare = host.trim_matches(['[', ']']);
+        bare == "localhost"
+            || bare == "::1"
+            || bare
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 fn http_client_with_proxy(base_url: &str, proxy: &str) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = client_builder();
     if !proxy.trim().is_empty() {
-        builder = builder.proxy(reqwest::Proxy::all(proxy.trim())?);
+        builder = builder.no_proxy().proxy(reqwest::Proxy::all(proxy.trim())?);
+    } else if cfg!(test) || is_loopback_endpoint(base_url) {
+        builder = builder.no_proxy();
     }
     let builder = match HeaderValue::from_str(&SESSION_ID) {
         Ok(value) if is_opencode(base_url) => {
@@ -471,7 +477,7 @@ pub(crate) fn install_crypto_provider() {}
 /// 桌面用系统 TLS，reqwest 缺省就是。
 #[cfg(feature = "native-tls")]
 pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
+    reqwest::Client::builder().connect_timeout(Duration::from_secs(10))
 }
 
 /// 只开 `rustls` 时（安卓）：ring 做加密、内置 Mozilla 根证书验服务端，不碰平台证书库（那要 Java 侧组件）。
@@ -482,13 +488,14 @@ pub(crate) fn client_builder() -> reqwest::ClientBuilder {
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map(|config| config.with_root_certificates(roots).with_no_client_auth());
-    match builder {
+    let base = match builder {
         Ok(tls) => reqwest::Client::builder().tls_backend_preconfigured(tls),
         Err(error) => {
             tracing::error!(%error, "rustls 配置失败");
             reqwest::Client::builder()
         }
-    }
+    };
+    base.connect_timeout(Duration::from_secs(10))
 }
 
 /// 接口地址是否指向 OpenCode（`opencode.ai` 及其子域）。

@@ -33,7 +33,9 @@ pub fn build<'a>(count: usize, key_of: impl Fn(u32) -> &'a str) -> Vec<u32> {
     let mask = capacity - 1;
     let mut table = vec![EMPTY; capacity];
     for id in 0..count {
-        let id = u32::try_from(id).expect("hash index holds at most u32::MAX entries");
+        let Ok(id) = u32::try_from(id) else {
+            break;
+        };
         let mut slot = (stable_hash(key_of(id)) as usize) & mask;
         while table[slot] != EMPTY {
             slot = (slot + 1) & mask;

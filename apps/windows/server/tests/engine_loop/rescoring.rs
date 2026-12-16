@@ -1,6 +1,145 @@
 //! 本地模型重排与隐私会话。
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use qingjian_windows_server::dispatch::VISUAL_FREEZE_WINDOW;
+
 use crate::support::*;
+
+struct ManualClock {
+    base: Instant,
+    offset_ms: AtomicU64,
+}
+
+impl ManualClock {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            base: Instant::now(),
+            offset_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn advance_ms(&self, delta_ms: u64) {
+        self.offset_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    fn now(&self) -> Instant {
+        self.base + Duration::from_millis(self.offset_ms.load(Ordering::SeqCst))
+    }
+}
+
+fn poll_frame(router: &mut Router) -> Frame {
+    match router.handle(ClientMessage::Poll { session: SESSION }) {
+        Some(ServerMessage::Update { frame, .. }) => frame,
+        other => panic!("expected Update, got {other:?}"),
+    }
+}
+
+#[test]
+fn fast_rescore_within_120ms_replaces_first_candidate_deterministically() {
+    let clock = ManualClock::new();
+    let mut router = router_with_scorer("你它");
+    let clock_ref = Arc::clone(&clock);
+    router.set_rescore_clock(Arc::new(move || clock_ref.now()));
+    let (wake_tx, wake_rx) = mpsc::channel();
+    router.set_rescoring_wake(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+
+    let (_, _, frame) = type_letters(&mut router, "nita");
+    assert_eq!(candidate_texts(&frame).first(), Some(&"你他"));
+
+    // 推进 30ms 跨过防抖阈值并发起后台打分，不用 sleep
+    clock.advance_ms(30);
+    router.tick();
+    wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("scorer worker should signal completion");
+
+    // 停键 90ms（处于 30ms~120ms 快速重排窗口内）收到结果：允许替换第 1 候选
+    clock.advance_ms(60);
+    assert!(Duration::from_millis(90) <= VISUAL_FREEZE_WINDOW);
+    router.tick();
+    let frame = poll_frame(&mut router);
+    assert_eq!(candidate_texts(&frame).first(), Some(&"你它"));
+}
+
+#[test]
+fn late_rescore_after_120ms_freezes_first_and_updates_following_candidates() {
+    let clock = ManualClock::new();
+    let mut router = router_with_scorer("你它");
+    let clock_ref = Arc::clone(&clock);
+    router.set_rescore_clock(Arc::new(move || clock_ref.now()));
+    let (wake_tx, wake_rx) = mpsc::channel();
+    router.set_rescoring_wake(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+
+    let (_, _, frame) = type_letters(&mut router, "nita");
+    assert_eq!(candidate_texts(&frame).first(), Some(&"你他"));
+
+    // 30ms 触发请求，但重排结果在 150ms（超过 120ms 视觉冻结窗）才被主循环消费
+    clock.advance_ms(30);
+    router.tick();
+    wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("scorer worker should signal completion");
+    clock.advance_ms(120);
+    router.tick();
+
+    let frame = poll_frame(&mut router);
+    let texts = candidate_texts(&frame);
+    assert_eq!(
+        texts.first(),
+        Some(&"你他"),
+        "超过 120ms 视觉冻结窗后第 1 候选必须冻结，防止眼看 A 敲空格上屏 B: {texts:?}"
+    );
+    assert_eq!(
+        texts.get(1),
+        Some(&"你它"),
+        "重排偏爱的整句应更新到第 2 候选供数字键选择: {texts:?}"
+    );
+
+    // 此时按空格（0x20）上屏的必须是用户眼看的第 1 候选「你他」
+    let (outcome, commit, _) = press(&mut router, KeyEvent::new(0x20, Some(' '), Default::default()));
+    assert_eq!(outcome, KeyOutcome::Consumed);
+    assert_eq!(commit.as_deref(), Some("你他"));
+}
+
+#[test]
+fn next_keystroke_resets_120ms_freeze_window_for_new_composition() {
+    let clock = ManualClock::new();
+    let mut router = router_with_scorer("你它");
+    let clock_ref = Arc::clone(&clock);
+    router.set_rescore_clock(Arc::new(move || clock_ref.now()));
+    let (wake_tx, wake_rx) = mpsc::channel();
+    router.set_rescoring_wake(Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+
+    // 先敲前半截并停顿 250ms（远超 120ms）
+    type_letters(&mut router, "ni");
+    clock.advance_ms(250);
+
+    // 再继续敲后半截：新击键刷新屏幕首选，重置 120ms 窗口
+    let (_, _, frame) = type_letters(&mut router, "ta");
+    assert_eq!(candidate_texts(&frame).first(), Some(&"你他"));
+    while wake_rx.try_recv().is_ok() {}
+
+    clock.advance_ms(30);
+    router.tick();
+    wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("scorer worker should signal completion");
+
+    // 距离最新击键仅 70ms（<= 120ms）：快速重排正常生效替换第 1 候选
+    clock.advance_ms(40);
+    router.tick();
+    let frame = poll_frame(&mut router);
+    assert_eq!(candidate_texts(&frame).first(), Some(&"你它"));
+}
 
 #[test]
 fn local_model_rescoring_reorders_sentence_after_pause() {
@@ -77,7 +216,10 @@ fn privacy_follows_the_focused_session() {
         None
     );
     assert!(router.is_private());
-    // 私密中照常上屏
+    // 隐私边界丢弃原组句，随后在私密框重新输入仍可上屏。
+    let (_, commit, _) = press(&mut router, digit(1));
+    assert!(commit.is_none());
+    type_letters(&mut router, "kaifa");
     let (_, commit, _) = press(&mut router, digit(1));
     assert!(commit.is_some());
     // 另一个会话开进来拿焦点：它不私密
@@ -105,4 +247,58 @@ fn privacy_follows_the_focused_session() {
         None
     );
     assert!(!router.is_private());
+}
+
+#[test]
+fn asynchronous_public_confirmation_keeps_the_first_key() {
+    let mut router = router();
+    let (_, commit, _) = press(&mut router, letter('k'));
+    assert!(commit.is_none());
+    assert!(!router.is_private());
+    router.handle(ClientMessage::Privacy {
+        session: SESSION,
+        private: false,
+    });
+    type_letters(&mut router, "aifa");
+    let (_, commit, _) = press(&mut router, digit(1));
+    assert_eq!(commit.as_deref(), Some("开发"));
+}
+
+#[test]
+fn closing_private_session_and_switching_ime_reset_engine_privacy() {
+    let mut router = router();
+    press(&mut router, letter('k'));
+    router.handle(ClientMessage::Privacy {
+        session: SESSION,
+        private: true,
+    });
+    assert!(router.is_private());
+
+    router.handle(ClientMessage::ImeSwitched {
+        session: SessionId(9),
+    });
+    assert!(router.is_private());
+    router.handle(ClientMessage::CloseSession { session: SESSION });
+    assert!(!router.is_private());
+    router.handle(ClientMessage::ImeSwitched { session: SESSION });
+    assert!(!router.is_private());
+}
+
+#[test]
+fn reopening_or_switching_the_focused_private_session_resets_engine_privacy() {
+    let mut router = router();
+    for reopen in [true, false] {
+        press(&mut router, letter('k'));
+        router.handle(ClientMessage::Privacy {
+            session: SESSION,
+            private: true,
+        });
+        assert!(router.is_private());
+        if reopen {
+            open_session(&mut router, SESSION, None);
+        } else {
+            router.handle(ClientMessage::ImeSwitched { session: SESSION });
+        }
+        assert!(!router.is_private());
+    }
 }

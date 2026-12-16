@@ -13,7 +13,7 @@ path = "src/main.rs"
 # 不依赖 qingjian-core / -dictionary / -lm：前端不扛 Engine，词库、排序、学习全在 Server 那一侧。
 # 线上类型走 qingjian-platform::protocol（与 Windows 的 TSF DLL 同一条理由，见那个模块的文档）。
 [dependencies]
-qingjian-platform.workspace = true
+qingjian-platform = { workspace = true, default-features = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

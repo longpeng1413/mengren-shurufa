@@ -18,11 +18,13 @@ mod locate;
 mod located;
 mod node;
 mod paint;
+pub(crate) mod shadow_cache;
 mod split;
 mod visual;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use taffy::prelude::TaffyMaxContent;
 use taffy::{
@@ -51,7 +53,7 @@ pub struct Scene {
     tree: TaffyTree<SceneNode>,
 
     /// 算过的效果遮罩：动画帧重画时没动的节点直接复用（离屏图层里画的子树也用同一份，键里有画布大小）。
-    effect_cache: RefCell<HashMap<CacheKey, Option<EffectMask>>>,
+    effect_cache: RefCell<HashMap<CacheKey, Option<Arc<EffectMask>>>>,
 
     /// 画好的图片填充框（九宫格窗口背景这类，每像素都要采样）：动画帧里没动就贴回去。
     visual_cache: RefCell<HashMap<CacheKey, CachedVisual>>,
@@ -67,6 +69,12 @@ pub struct Scene {
 
     /// 表格的各行（不含横跨整行的格子），布局时按基线对齐。
     table_rows: Vec<Vec<NodeId>>,
+
+    carets: Vec<NodeId>,
+    translations: HashMap<NodeId, (f32, f32)>,
+
+    /// 这一帧在根上挂了浮层（悬停说明、弹层）：纯滚动平移会漏掉它们，要整棵重建。
+    has_overlays: bool,
 }
 
 /// 缓存的一块画面：左上角在画布里的整数位置与位图。
@@ -96,7 +104,19 @@ impl Scene {
             order: std::cell::Cell::new(0),
             marks: RefCell::new(Vec::new()),
             table_rows: Vec::new(),
+            carets: Vec::new(),
+            translations: HashMap::new(),
+            has_overlays: false,
         }
+    }
+
+    /// 记下这一帧挂了浮层。
+    pub fn mark_overlays(&mut self) {
+        self.has_overlays = true;
+    }
+
+    pub fn has_overlays(&self) -> bool {
+        self.has_overlays
     }
 
     /// 加一个节点，`children` 按画的先后排。
@@ -147,6 +167,65 @@ impl Scene {
     pub fn append(&mut self, parent: NodeId, child: NodeId) -> Result<(), RenderError> {
         self.tree.add_child(parent, child)?;
         Ok(())
+    }
+
+    /// 更新保留帧的滚动位置，不修改布局约束。
+    pub(crate) fn translate(&mut self, node: NodeId, (x, y): (f32, f32)) {
+        let offset = self.translations.entry(node).or_default();
+        offset.0 += x;
+        offset.1 += y;
+        // 旧坐标键下的遮罩和图层不能随滚动无限积累。
+        self.effect_cache.get_mut().clear();
+        self.visual_cache.get_mut().clear();
+    }
+
+    fn box_layout(&self, node: NodeId) -> Result<taffy::Layout, RenderError> {
+        let mut layout = *self.tree.layout(node)?;
+        if let Some(&(x, y)) = self.translations.get(&node) {
+            layout.location.x += x;
+            layout.location.y += y;
+        }
+        Ok(layout)
+    }
+
+    pub(crate) fn repaint_color(&mut self, node: NodeId, color: crate::color::Color) {
+        if let Some(context) = self.tree.get_node_context_mut(node) {
+            context.visual = context.visual.recolored(color);
+        }
+        self.invalidate_paint(node);
+    }
+
+    pub(crate) fn register_caret(&mut self, node: NodeId, visible: bool) {
+        self.carets.push(node);
+        self.set_opacity(node, if visible { 1.0 } else { 0.0 });
+    }
+
+    pub(crate) fn show_carets(&mut self, visible: bool) -> bool {
+        if self.carets.is_empty() {
+            return false;
+        }
+        for &node in &self.carets {
+            if let Some(context) = self.tree.get_node_context_mut(node) {
+                context.opacity = if visible { 1.0 } else { 0.0 };
+            }
+        }
+        for &node in &self.carets {
+            self.invalidate_paint(node);
+        }
+        true
+    }
+
+    fn invalidate_paint(&self, node: NodeId) {
+        let mut current = Some(node);
+        while let Some(node) = current {
+            self.visual_cache
+                .borrow_mut()
+                .retain(|key, _| key.node() != node);
+            self.effect_cache
+                .borrow_mut()
+                .retain(|key, _| key.node() != node);
+            current = self.tree.parent(node);
+        }
     }
 
     /// 节点连同子节点的不透明度。
@@ -231,58 +310,38 @@ impl Scene {
                     inputs,
                     style,
                     |_, _| 0.0,
-                    |known, available: Size<AvailableSpace>| match visual {
-                        Some(SceneNode {
-                            visual:
-                                Visual::Text {
-                                    text: content,
-                                    style,
-                                }
-                                | Visual::RichText {
-                                    text: content,
-                                    style,
-                                    ..
-                                },
-                            ..
-                        }) if style.wrap => {
-                            // 段落：最窄按一个字宽，最宽一行到底，给了宽度就按它折
+                    |known, available: Size<AvailableSpace>| {
+                        let (content, style, spans) = match visual.map(|node| &node.visual) {
+                            Some(Visual::Text { text, style }) => (text, style, &[][..]),
+                            Some(Visual::RichText { text, style, spans }) => {
+                                (text, style, spans.as_slice())
+                            }
+                            _ => {
+                                return Size {
+                                    width: known.width.unwrap_or(0.0),
+                                    height: known.height.unwrap_or(0.0),
+                                };
+                            }
+                        };
+                        let size = if style.wrap {
+                            // 段落：最窄按一个字宽，最宽一行到底，给了宽度就按它折。
                             let width = known.width.or(match available.width {
                                 AvailableSpace::Definite(width) => Some(width),
                                 AvailableSpace::MinContent => Some(style.size),
                                 AvailableSpace::MaxContent => None,
                             });
-                            let size = text.measure_within(content, style, width);
+                            let size = text.measure_colored(content, style, width, spans);
                             measured.insert(node, size);
-                            Size {
-                                width: known.width.unwrap_or(size.width),
-                                height: known.height.unwrap_or(size.height),
-                            }
+                            size
+                        } else {
+                            *measured.entry(node).or_insert_with(|| {
+                                text.measure_colored(content, style, None, spans)
+                            })
+                        };
+                        Size {
+                            width: known.width.unwrap_or(size.width),
+                            height: known.height.unwrap_or(size.height),
                         }
-                        Some(SceneNode {
-                            visual:
-                                Visual::Text {
-                                    text: content,
-                                    style,
-                                }
-                                | Visual::RichText {
-                                    text: content,
-                                    style,
-                                    ..
-                                },
-                            ..
-                        }) => {
-                            let size = *measured
-                                .entry(node)
-                                .or_insert_with(|| text.measure(content, style));
-                            Size {
-                                width: known.width.unwrap_or(size.width),
-                                height: known.height.unwrap_or(size.height),
-                            }
-                        }
-                        _ => Size {
-                            width: known.width.unwrap_or(0.0),
-                            height: known.height.unwrap_or(0.0),
-                        },
                     },
                 )
             },
@@ -290,3 +349,6 @@ impl Scene {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -4,7 +4,16 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 fn owned(name: &str) -> bool {
-    let name = name.strip_suffix(".part").unwrap_or(name);
+    let name = if let Some((base, id)) = name.rsplit_once(".part-") {
+        if !id.split_once('-').is_some_and(|(pid, sequence)| {
+            pid.parse::<u32>().is_ok() && sequence.parse::<u64>().is_ok()
+        }) {
+            return false;
+        }
+        base
+    } else {
+        name.strip_suffix(".part").unwrap_or(name)
+    };
     let Some(hash) = name
         .strip_suffix(".apk")
         .or_else(|| name.strip_suffix(".exe"))
@@ -27,11 +36,14 @@ pub(super) fn prune(cache: &Path, now: SystemTime) {
         if entry
             .metadata()
             .ok()
+            .filter(|metadata| !super::is_redirected(metadata))
             .and_then(|m| m.modified().ok())
             .and_then(|at| now.duration_since(at).ok())
             .is_some_and(|age| age > Duration::from_secs(86400))
+            && let Err(error) = std::fs::remove_file(entry.path())
+            && error.kind() != std::io::ErrorKind::NotFound
         {
-            let _ = std::fs::remove_file(entry.path());
+            tracing::warn!(kind = ?error.kind(), "Could not prune expired update cache file");
         }
     }
 }
@@ -48,9 +60,13 @@ mod tests {
         let expired = format!("{}.apk", "a".repeat(64));
         let partial = format!("{}.exe.part", "b".repeat(64));
         let recent = format!("{}.exe", "c".repeat(64));
+        let unique_partial = format!("{}.exe.part-123-42", "e".repeat(64));
+        let unrelated_partial = format!("{}.exe.part-other", "f".repeat(64));
         for name in [
             &expired,
             &partial,
+            &unique_partial,
+            &unrelated_partial,
             &recent,
             "personal-backup.exe",
             "config.json",
@@ -69,7 +85,13 @@ mod tests {
         prune(&dir, now);
         assert!(!dir.join(expired).exists());
         assert!(!dir.join(partial).exists());
-        for name in [&recent, "personal-backup.exe", "config.json"] {
+        assert!(!dir.join(unique_partial).exists());
+        for name in [
+            &recent,
+            &unrelated_partial,
+            "personal-backup.exe",
+            "config.json",
+        ] {
             assert!(dir.join(name).exists());
         }
         assert!(nested.join("keep.txt").exists());
