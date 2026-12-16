@@ -96,7 +96,7 @@ pub(super) fn assert_no_private_files_or_plaintext(dir: &Path, secrets: &[&str])
                 .and_then(|n| n.to_str())
                 .unwrap_or_default();
             assert!(
-                matches!(file_name, "identity.key" | "peers.json"),
+                matches!(file_name, "identity.key" | "peers.json" | "peers.json.bak"),
                 "unexpected private or cache file persisted on disk: {}",
                 path.display()
             );

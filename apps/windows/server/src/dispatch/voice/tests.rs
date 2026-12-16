@@ -668,3 +668,70 @@ fn remote_desktop_foreground_prefers_remote_cast_over_local_tsf_session() {
     );
     assert_eq!(cast_texts.lock().unwrap().len(), 1);
 }
+
+#[test]
+fn has_paired_sync_peer_reads_windows_clipboard_sync_path_and_validates_json() {
+    use super::cast::has_paired_sync_peer;
+
+    assert!(!has_paired_sync_peer(None));
+
+    let root = std::env::temp_dir().join(format!("qj-win-voice-peers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let local_qingjian = root.join("Local").join("Qingjian");
+    let roaming_qingjian = root.join("Roaming").join("Qingjian");
+
+    // 写在旧的 Android 风格路径 `%APPDATA%\Qingjian\clipboard-sync\peers.json` 不应被误判命中
+    let wrong_dir = roaming_qingjian.join("clipboard-sync");
+    std::fs::create_dir_all(&wrong_dir).unwrap();
+    std::fs::write(
+        wrong_dir.join("peers.json"),
+        r#"[{"device_id":"a1b2c3d4","name":"Phone"}]"#,
+    )
+    .unwrap();
+    assert!(!has_paired_sync_peer(Some(&local_qingjian)));
+    assert!(!has_paired_sync_peer(Some(&roaming_qingjian)));
+
+    // 真实 Windows 落盘路径：`<LOCALAPPDATA>\Qingjian\clipboard\sync\peers.json`
+    let peers_path = qingjian_platform::dirs::clipboard_sync_peers_path_in(&local_qingjian);
+    assert_eq!(
+        peers_path,
+        local_qingjian
+            .join("clipboard")
+            .join("sync")
+            .join("peers.json")
+    );
+    std::fs::create_dir_all(peers_path.parent().unwrap()).unwrap();
+
+    // 空数组、全 0x00 坏文件、截断 JSON（即使带 `"device_id"` 字样）、全零 device_id 均不得视为已配对
+    for invalid in [
+        b"[]".as_slice(),
+        &[0_u8; 96],
+        b"[{\"device_id\":\"a1b2c3\"",
+        b"[{\"device_id\":\"   \",\"name\":\"bad\"}]",
+        b"[{\"device_id\":\"00000000\",\"name\":\"zero\"}]",
+    ] {
+        std::fs::write(&peers_path, invalid).unwrap();
+        assert!(
+            !has_paired_sync_peer(Some(&local_qingjian)),
+            "invalid peers payload must return false"
+        );
+    }
+
+    // 真实有效配对 JSON 必须返回 true
+    let valid_payload = br#"[{"device_id":"7f8e9a0b1c2d3e4f","name":"Android"}]"#;
+    std::fs::write(&peers_path, valid_payload).unwrap();
+    assert!(has_paired_sync_peer(Some(&local_qingjian)));
+
+    // 主文件意外写坏但同目录存在完好 `.bak` 时，依然能识别出有效配对
+    let mut bak_path = peers_path.clone().into_os_string();
+    bak_path.push(".bak");
+    std::fs::write(&bak_path, valid_payload).unwrap();
+    std::fs::write(&peers_path, [0_u8; 64]).unwrap();
+    assert!(has_paired_sync_peer(Some(&local_qingjian)));
+
+    // 用户主动解除全部配对（主文件为合法空数组 `[]`）时，即使 `.bak` 仍有旧条目也必须返回 false
+    std::fs::write(&peers_path, b"[]").unwrap();
+    assert!(!has_paired_sync_peer(Some(&local_qingjian)));
+
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -179,7 +179,8 @@ impl Router {
         if self.voice.cast_sender.is_some() {
             return true;
         }
-        cast::voice_cast_available() && cast::has_paired_sync_peer(dirs::user_dir().as_deref())
+        cast::voice_cast_available()
+            && cast::has_paired_sync_peer(dirs::local_data_dir().as_deref())
     }
 
     fn foreground_is_remote_client(&self, matched_session: Option<SessionId>) -> bool {

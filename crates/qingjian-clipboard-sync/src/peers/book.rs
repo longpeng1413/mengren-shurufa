@@ -2,8 +2,9 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Peer, hex, write_private};
+use super::{Peer, backup_path, hex, write_atomic, write_private_checked};
 use crate::error::SyncError;
 
 /// 连上的时刻多久落一次盘。
@@ -17,11 +18,13 @@ pub struct PeerBook {
 }
 
 impl PeerBook {
-    /// 读名单，文件不存在就是空的。文件坏了报错，不当空名单，免得保存时冲掉配对。
+    /// 读取已配对名单；主文件损坏时尝试从 `.bak` 无损恢复，均损坏则隔离留证并以空名单启动。
     pub fn open(path: &Path) -> Result<Self, SyncError> {
         let peers = match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|error| SyncError::Storage(error.to_string()))?,
+            Ok(bytes) => match serde_json::from_slice::<Vec<Peer>>(&bytes) {
+                Ok(peers) => peers,
+                Err(primary_error) => recover_or_quarantine(path, &primary_error)?,
+            },
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(SyncError::Storage(error.to_string())),
         };
@@ -115,6 +118,79 @@ impl PeerBook {
 
     fn save(&self) -> Result<(), SyncError> {
         let storage = |error: io::Error| SyncError::Storage(error.to_string());
-        write_private(&self.path, &serde_json::to_vec_pretty(&self.peers)?).map_err(storage)
+        let bytes = serde_json::to_vec_pretty(&self.peers)?;
+        write_private_checked(&self.path, &bytes, |raw| {
+            serde_json::from_slice::<Vec<Peer>>(raw).is_ok()
+        })
+        .map_err(storage)
+    }
+}
+
+fn recover_or_quarantine(
+    path: &Path,
+    primary_error: &serde_json::Error,
+) -> Result<Vec<Peer>, SyncError> {
+    let storage = |error: io::Error| SyncError::Storage(error.to_string());
+    let backup = backup_path(path);
+    let mut backup_corrupt = false;
+
+    match std::fs::read(&backup) {
+        Ok(backup_bytes) => match serde_json::from_slice::<Vec<Peer>>(&backup_bytes) {
+            Ok(peers) => {
+                write_atomic(path, &backup_bytes).map_err(storage)?;
+                tracing::warn!(
+                    path = %path.display(),
+                    backup = %backup.display(),
+                    error = %primary_error,
+                    restored_peers = peers.len(),
+                    "corrupt peers.json restored from backup"
+                );
+                return Ok(peers);
+            }
+            Err(backup_error) => {
+                backup_corrupt = true;
+                tracing::warn!(
+                    backup = %backup.display(),
+                    error = %backup_error,
+                    "peers.json backup is also corrupt"
+                );
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(storage(error)),
+    }
+
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis());
+    let quarantined = quarantine_file(path, timestamp).map_err(storage)?;
+    if backup_corrupt {
+        quarantine_file(&backup, timestamp).map_err(storage)?;
+    }
+    tracing::warn!(
+        path = %path.display(),
+        quarantined = %quarantined.display(),
+        error = %primary_error,
+        "corrupt peers.json quarantined; starting with empty peer book"
+    );
+    Ok(Vec::new())
+}
+
+fn quarantine_file(path: &Path, timestamp: u128) -> io::Result<PathBuf> {
+    let mut attempt = 0_u32;
+    loop {
+        let suffix = if attempt == 0 {
+            format!(".corrupt-{timestamp}")
+        } else {
+            format!(".corrupt-{timestamp}-{attempt}")
+        };
+        let mut raw = path.as_os_str().to_os_string();
+        raw.push(suffix);
+        let destination = PathBuf::from(raw);
+        if !destination.exists() {
+            std::fs::rename(path, &destination)?;
+            return Ok(destination);
+        }
+        attempt += 1;
     }
 }

@@ -53,9 +53,7 @@ impl SyncLink {
     }
 
     fn directory(&self) -> PathBuf {
-        self.database
-            .parent()
-            .map_or_else(|| PathBuf::from("sync"), |parent| parent.join("sync"))
+        qingjian_ipc::dirs::clipboard_sync_dir_from_db(&self.database)
     }
 
     /// 配置说开就开，说关就关。名字或条数上限变了要重开。

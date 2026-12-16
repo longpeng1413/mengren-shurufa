@@ -22,15 +22,9 @@ mod view;
 /// 输入法的配置文件与剪贴板的数据库：Windows 在 `%APPDATA%` / `%LOCALAPPDATA%` 下，macOS 都在 `~/Library/Application Support/Qingjian/`。
 #[cfg(windows)]
 fn default_paths() -> Result<(Option<std::path::PathBuf>, std::path::PathBuf), &'static str> {
-    use std::path::PathBuf;
-
-    let config = std::env::var_os("APPDATA")
-        .map(|base| PathBuf::from(base).join("Qingjian").join("config.toml"));
-    let data = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or("LOCALAPPDATA is not set")?
-        .join("Qingjian");
-    Ok((config, data.join("clipboard").join("history.db")))
+    let config = qingjian_ipc::dirs::config_path();
+    let database = qingjian_ipc::dirs::clipboard_db_path().ok_or("LOCALAPPDATA is not set")?;
+    Ok((config, database))
 }
 
 #[cfg(target_os = "macos")]
@@ -104,8 +98,7 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
             .max_log_files(7)
             .build(&dir)
     {
-        let (writer, guard) =
-            tracing_appender::non_blocking(MaskingWriter::new(appender));
+        let (writer, guard) = tracing_appender::non_blocking(MaskingWriter::new(appender));
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_ansi(false)

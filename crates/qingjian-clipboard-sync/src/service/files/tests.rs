@@ -111,3 +111,44 @@ fn unknown_length_stops_at_the_first_forbidden_byte() {
     assert_eq!(input.limit(), 1);
     assert!(sent < FILE_LIMIT);
 }
+
+#[test]
+fn lan_files_policy_persists_backup_and_recovers_from_zero_filled_file() {
+    use std::collections::BTreeSet;
+
+    let dir = std::env::temp_dir().join(format!("qj-lan-files-policy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut policy = super::Policy::load(dir.clone());
+    policy
+        .update(true, BTreeSet::from(["peer-a".to_owned()]))
+        .unwrap();
+    policy
+        .update(
+            true,
+            BTreeSet::from(["peer-a".to_owned(), "peer-b".to_owned()]),
+        )
+        .unwrap();
+
+    let path = dir.join("lan-files.json");
+    let bak = crate::peers::backup_path(&path);
+    assert!(bak.exists(), "lan-files.json.bak must be created");
+
+    // 再更新一次，使 .bak 保存包含 peer-a 与 peer-b 的版本，随后模拟主文件断电变全 0x00
+    policy
+        .update(
+            false,
+            BTreeSet::from(["peer-a".to_owned(), "peer-b".to_owned()]),
+        )
+        .unwrap();
+    std::fs::write(&path, [0_u8; 48]).unwrap();
+
+    let restored = super::Policy::load(dir.clone());
+    assert_eq!(
+        restored.peers,
+        BTreeSet::from(["peer-a".to_owned(), "peer-b".to_owned()])
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

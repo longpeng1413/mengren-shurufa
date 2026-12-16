@@ -2,78 +2,96 @@
 
 mod book;
 mod peer;
+#[cfg(test)]
+mod tests;
 
-use std::io;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 pub use book::PeerBook;
 pub use peer::Peer;
 
-/// 先写临时文件再替换。文件放在应用私有目录，靠目录权限保护。
-pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+pub(crate) fn backup_path(path: &Path) -> PathBuf {
+    let mut raw = path.as_os_str().to_os_string();
+    raw.push(".bak");
+    PathBuf::from(raw)
+}
+
+/// 在应用私有目录内写唯一临时文件、`sync_all` 刷盘并关闭句柄后原子替换目标文件。
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = parent_dir(path);
+    std::fs::create_dir_all(parent)?;
+    write_atomic_in(parent, path, bytes)?;
+    sync_dir(parent)
+}
+
+/// 若原目标文件存在且通过 `is_valid` 校验，先安全原子备份为 `<path>.bak`，再原子刷盘写入新内容。
+pub(crate) fn write_private_checked(
+    path: &Path,
+    bytes: &[u8],
+    is_valid: impl FnOnce(&[u8]) -> bool,
+) -> io::Result<()> {
+    let parent = parent_dir(path);
+    std::fs::create_dir_all(parent)?;
+    match std::fs::read(path) {
+        Ok(existing) => {
+            if is_valid(&existing) {
+                write_atomic_in(parent, &backup_path(path), &existing)?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
-    let temporary = path.with_extension("tmp");
-    std::fs::write(&temporary, bytes)?;
-    std::fs::rename(&temporary, path)
+    write_atomic_in(parent, path, bytes)?;
+    sync_dir(parent)
+}
+
+/// 先写唯一临时文件并刷盘再替换；原文件存在且含非全零字节时先备份 `<path>.bak`。
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_checked(path, bytes, |existing| {
+        !existing.is_empty() && existing.iter().any(|&byte| byte != 0)
+    })
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn write_atomic_in(parent: &Path, target: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(bytes)?;
+    temporary.as_file().sync_all()?;
+    let temp_path = temporary.into_temp_path();
+    temp_path.persist(target).map_err(|error| error.error)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    match std::fs::File::open(dir) {
+        Ok(handle) => match handle.sync_all() {
+            Ok(()) => Ok(()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                ) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        },
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::*;
-    use crate::identity::Identity;
-
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("qj-sync-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir
-    }
-
-    #[test]
-    fn peers_persist_and_can_be_removed() {
-        let dir = folder("peers");
-        let path = dir.join("peers.json");
-        let key = [7_u8; 32];
-        let mut book = PeerBook::open(&path).unwrap();
-        assert!(!book.contains(&key));
-        book.add(&key, "手机".into(), Some("192.168.1.5:4000".into()))
-            .unwrap();
-        let mut book = PeerBook::open(&path).unwrap();
-        assert!(book.contains(&key));
-        assert_eq!(book.peers()[0].name, "手机");
-        book.remove(&hex(&key)).unwrap();
-        assert!(!PeerBook::open(&path).unwrap().contains(&key));
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn corrupt_files_are_errors_not_empty() {
-        let dir = folder("corrupt");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("peers.json");
-        std::fs::write(&path, b"{oops").unwrap();
-        assert!(PeerBook::open(&path).is_err());
-        let identity = dir.join("identity");
-        std::fs::write(&identity, b"short").unwrap();
-        assert!(Identity::load_or_create(&identity).is_err());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn identity_is_stable_across_loads() {
-        let dir = folder("identity");
-        let path = dir.join("identity");
-        let first = Identity::load_or_create(&path).unwrap();
-        let second = Identity::load_or_create(&path).unwrap();
-        assert_eq!(first.public, second.public);
-        assert_eq!(first.device_id(), second.device_id());
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
 }

@@ -22,10 +22,7 @@ struct Preferences {
 
 impl Policy {
     pub fn load(directory: PathBuf) -> Self {
-        let preferences: Preferences = std::fs::read(directory.join("lan-files.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let preferences = load_preferences(&directory.join("lan-files.json"));
         super::cache::clean(&directory.join("received-files"), true);
         Self {
             directory,
@@ -58,11 +55,53 @@ impl Policy {
     }
 }
 
+fn load_preferences(path: &Path) -> Preferences {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<Preferences>(&bytes) {
+            Ok(preferences) => return preferences,
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "corrupt lan-files.json; falling back to backup"
+                );
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Preferences::default();
+        }
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "cannot read lan-files.json");
+            return Preferences::default();
+        }
+    }
+    let backup = crate::peers::backup_path(path);
+    if let Ok(backup_bytes) = std::fs::read(&backup)
+        && let Ok(preferences) = serde_json::from_slice::<Preferences>(&backup_bytes)
+    {
+        if let Err(error) = crate::peers::write_atomic(path, &backup_bytes) {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "cannot restore lan-files.json from backup"
+            );
+        } else {
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup.display(),
+                "corrupt lan-files.json restored from backup"
+            );
+        }
+        return preferences;
+    }
+    Preferences::default()
+}
+
 fn save(directory: &Path, preferences: &Preferences) -> Result<(), SyncError> {
-    let file = tempfile::NamedTempFile::new_in(directory)?;
-    serde_json::to_writer(file.as_file(), preferences)?;
-    file.as_file().sync_all()?;
-    file.persist(directory.join("lan-files.json"))
-        .map_err(|e| e.error)?;
+    let path = directory.join("lan-files.json");
+    let bytes = serde_json::to_vec_pretty(preferences)?;
+    crate::peers::write_private_checked(&path, &bytes, |raw| {
+        serde_json::from_slice::<Preferences>(raw).is_ok()
+    })?;
     Ok(())
 }

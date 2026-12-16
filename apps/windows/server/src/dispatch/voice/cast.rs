@@ -45,12 +45,38 @@ pub(super) fn foreground_remote_desktop() -> bool {
     false
 }
 
-pub(super) fn has_paired_sync_peer(user_dir: Option<&Path>) -> bool {
-    let Some(dir) = user_dir else {
+#[derive(serde::Deserialize)]
+struct PairedPeerEntry {
+    device_id: String,
+}
+
+fn parse_has_valid_peer(bytes: &[u8]) -> Result<bool, serde_json::Error> {
+    let peers: Vec<PairedPeerEntry> = serde_json::from_slice(bytes)?;
+    Ok(peers.iter().any(|peer| {
+        let id = peer.device_id.trim();
+        !id.is_empty() && id.bytes().any(|byte| byte != b'0')
+    }))
+}
+
+pub(super) fn has_paired_sync_peer(local_data_dir: Option<&Path>) -> bool {
+    let Some(dir) = local_data_dir else {
         return false;
     };
-    let path = dir.join("clipboard-sync").join("peers.json");
-    std::fs::read_to_string(path).is_ok_and(|raw| raw.contains("\"device_id\""))
+    let path = qingjian_platform::dirs::clipboard_sync_peers_path_in(dir);
+    match std::fs::read(&path) {
+        Ok(bytes) => match parse_has_valid_peer(&bytes) {
+            Ok(has_peer) => has_peer,
+            Err(_) => {
+                let mut backup = path.into_os_string();
+                backup.push(".bak");
+                std::fs::read(backup)
+                    .ok()
+                    .and_then(|bak| parse_has_valid_peer(&bak).ok())
+                    .unwrap_or(false)
+            }
+        },
+        Err(_) => false,
+    }
 }
 
 #[cfg(windows)]
