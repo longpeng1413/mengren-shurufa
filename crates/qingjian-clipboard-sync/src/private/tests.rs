@@ -184,3 +184,46 @@ fn store_once_deduplicates_for_full_120s_lifetime() {
         t0 + super::LIFETIME + Duration::from_secs(1),
     ));
 }
+
+#[test]
+fn recent_secret_hash_survives_consume_expires_after_120s_and_clears_on_suspend() {
+    let vault = PrivateVault::default();
+    let t0 = std::time::Instant::now();
+    assert!(vault.store_at(
+        Secret::new("echo-guard-secret".into()).unwrap(),
+        super::LIFETIME,
+        t0,
+    ));
+    assert!(vault.is_recent_secret_at("echo-guard-secret", t0));
+
+    let (id, _) = vault.peek_at(t0).unwrap();
+    assert!(vault.consume_at(id, t0 + Duration::from_secs(1)));
+    assert!(vault.peek_at(t0 + Duration::from_secs(1)).is_none());
+    assert!(vault.is_recent_secret_at("echo-guard-secret", t0 + Duration::from_secs(30)));
+    assert!(!vault.is_recent_secret_at("echo-guard-secret", t0 + super::LIFETIME));
+
+    assert!(vault.store_at(
+        Secret::new("lock-wipe-secret".into()).unwrap(),
+        super::LIFETIME,
+        t0,
+    ));
+    assert!(vault.is_recent_secret_at("lock-wipe-secret", t0));
+    vault.suspend();
+    assert!(!vault.pending_at(t0));
+    assert!(!vault.is_recent_secret_at("lock-wipe-secret", t0));
+}
+
+#[test]
+fn recent_secret_hash_evicts_oldest_past_32_entries() {
+    let vault = PrivateVault::default();
+    let t0 = std::time::Instant::now();
+    for index in 0..33 {
+        let secret = Secret::new(format!("secret-{index:02}")).unwrap();
+        vault.remember_secret_at(&secret, t0 + Duration::from_millis(index));
+    }
+    let after = t0 + Duration::from_secs(1);
+    assert!(!vault.is_recent_secret_at("secret-00", after));
+    for index in 1..33 {
+        assert!(vault.is_recent_secret_at(&format!("secret-{index:02}"), after));
+    }
+}

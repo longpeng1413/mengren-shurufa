@@ -308,6 +308,10 @@ pub fn read_capture(
     if let Some(text) = text.map(|bytes| decode_text(&bytes))
         && !text.trim().is_empty()
     {
+        if super::private::is_recent_secret(&text) {
+            tracing::info!("skipped clipboard capture matching recent private secret");
+            return None;
+        }
         let mut formats = Vec::new();
         if let Some(data) = html {
             formats.push(ClipFormat::new(FORMAT_HTML, data));
@@ -322,19 +326,17 @@ pub fn read_capture(
 }
 
 pub(crate) fn publish_file(path: &Path, stamp: i64) {
-    let Some(opened) = Opened::new() else { return };
-    if i64::from(unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() })
-        != stamp
-    {
-        return;
-    }
     let Some(path) = path.to_str() else { return };
     let mut raw = vec![0u8; 20];
     raw[0] = 20;
     raw[16] = 1;
     raw.extend(encode_text(path));
     raw.extend([0, 0]);
-    if unsafe { EmptyClipboard() }.is_ok() {
+    SELF_WRITE.store(true, Ordering::SeqCst);
+    if let Some(opened) = Opened::new()
+        && i64::from(unsafe { GetClipboardSequenceNumber() }) == stamp
+        && unsafe { EmptyClipboard() }.is_ok()
+    {
         opened.write(
             unsafe { RegisterClipboardFormatW(w!("CanUploadToCloudClipboard")) },
             &0u32.to_le_bytes(),
@@ -344,9 +346,10 @@ pub(crate) fn publish_file(path: &Path, stamp: i64) {
             &0u32.to_le_bytes(),
         );
         opened.write(CF_HDROP, &raw);
+        drop(opened);
+        SELF_WRITE_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
     }
-    drop(opened);
-    SELF_WRITE_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
+    SELF_WRITE.store(false, Ordering::Release);
 }
 
 fn read_image() -> Option<(Vec<u8>, Vec<u8>)> {
@@ -379,6 +382,28 @@ pub fn write_payload(payload: &Payload) {
     SELF_WRITE.store(false, Ordering::Release);
 }
 
+fn should_cleanup_transient(
+    current_seq: u32,
+    written_seq: u32,
+    current_text_matches_secret: bool,
+) -> bool {
+    current_seq == written_seq || current_text_matches_secret
+}
+
+fn clipboard_text_matches(opened: &Opened, expected: &str) -> bool {
+    let Some(raw) = opened
+        .read(
+            CF_UNICODETEXT,
+            qingjian_clipboard_sync::private::MAX_SECRET_BYTES * 2 + 2,
+        )
+        .map(Zeroizing::new)
+    else {
+        return false;
+    };
+    let decoded = Zeroizing::new(decode_text(&raw));
+    decoded.as_str() == expected
+}
+
 /// 兼容瞬时粘贴：在单次剪贴板事务内写入防监控/防历史/防云同步排除格式与临时文本并发送 Ctrl+V，300ms 后自动擦除并还原。
 pub(crate) fn paste_secret_transient(
     secret: &qingjian_clipboard_sync::private::Secret,
@@ -400,22 +425,29 @@ pub(crate) fn paste_secret_transient(
         } else {
             opened.read(CF_UNICODETEXT, 1024 * 1024).map(Zeroizing::new)
         };
-        if unsafe { EmptyClipboard() }.is_ok() {
+        let text_ok = if unsafe { EmptyClipboard() }.is_ok() {
             let guards_written = write_transient_exclusion_formats(&opened);
-            let text_ok = guards_written > 0 && opened.write(CF_UNICODETEXT, &encoded);
-            let seq = unsafe { GetClipboardSequenceNumber() };
-            SELF_WRITE_SEQ.store(seq, Ordering::Release);
-            if !text_ok {
+            let ok = guards_written > 0 && opened.write(CF_UNICODETEXT, &encoded);
+            if !ok {
                 tracing::warn!(
                     guards_written,
                     "transient private paste aborted: clipboard text or exclusion write failed"
                 );
             }
-            (text_ok, backup, seq)
+            ok
         } else {
             tracing::warn!("transient private paste aborted: EmptyClipboard failed");
-            (false, backup, 0)
-        }
+            false
+        };
+        drop(opened);
+        let seq = if text_ok {
+            let seq = unsafe { GetClipboardSequenceNumber() };
+            SELF_WRITE_SEQ.store(seq, Ordering::Release);
+            seq
+        } else {
+            0
+        };
+        (text_ok, backup, seq)
     };
     SELF_WRITE.store(false, Ordering::Release);
     if !wrote {
@@ -453,30 +485,32 @@ pub(crate) fn paste_secret_transient(
     let sent = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) } as usize == keys.len();
 
     std::thread::sleep(Duration::from_millis(300));
-    if unsafe { GetClipboardSequenceNumber() } == written_seq {
-        SELF_WRITE.store(true, Ordering::SeqCst);
-        match Opened::new() {
-            Some(opened) => {
-                // 剪贴板锁内二次确认序号，杜绝锁外预判与 OpenClipboard 之间的 TOCTOU 竞态
-                if unsafe { GetClipboardSequenceNumber() } == written_seq {
-                    if unsafe { EmptyClipboard() }.is_ok() {
-                        if let Some(prev) = backup {
-                            write_transient_exclusion_formats(&opened);
-                            opened.write(CF_UNICODETEXT, &prev);
-                        }
-                        SELF_WRITE_SEQ
-                            .store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
-                    } else {
-                        tracing::warn!("transient private cleanup failed: EmptyClipboard failed");
+    SELF_WRITE.store(true, Ordering::SeqCst);
+    match Opened::new() {
+        Some(opened) => {
+            let current_seq = unsafe { GetClipboardSequenceNumber() };
+            let matches_secret =
+                current_seq != written_seq && clipboard_text_matches(&opened, secret.as_str());
+            if should_cleanup_transient(current_seq, written_seq, matches_secret) {
+                if unsafe { EmptyClipboard() }.is_ok() {
+                    if let Some(prev) = backup {
+                        write_transient_exclusion_formats(&opened);
+                        opened.write(CF_UNICODETEXT, &prev);
                     }
+                    drop(opened);
+                    SELF_WRITE_SEQ
+                        .store(unsafe { GetClipboardSequenceNumber() }, Ordering::Release);
+                } else {
+                    drop(opened);
+                    tracing::warn!("transient private cleanup failed: EmptyClipboard failed");
                 }
             }
-            None => {
-                tracing::warn!("transient private cleanup failed: cannot open clipboard");
-            }
         }
-        SELF_WRITE.store(false, Ordering::Release);
+        None => {
+            tracing::warn!("transient private cleanup failed: cannot open clipboard");
+        }
     }
+    SELF_WRITE.store(false, Ordering::Release);
     sent
 }
 
@@ -621,5 +655,15 @@ mod tests {
         );
         assert!(monitor_names.iter().any(|n| n == "Clipboard Viewer Ignore"));
         assert_eq!(TRANSIENT_EXCLUSION_DWORD_ZERO, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn transient_cleanup_decision_handles_seq_match_remote_refresh_and_user_copy() {
+        use super::should_cleanup_transient;
+
+        assert!(should_cleanup_transient(42, 42, false));
+        assert!(should_cleanup_transient(42, 42, true));
+        assert!(should_cleanup_transient(43, 42, true));
+        assert!(!should_cleanup_transient(43, 42, false));
     }
 }

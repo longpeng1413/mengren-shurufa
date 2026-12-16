@@ -55,6 +55,11 @@ pub(crate) fn send_current(only_sensitive: bool) {
         }
         return;
     };
+    if only_sensitive && is_recent_secret(secret.as_str()) {
+        tracing::info!("skipped automatic private echo for recent secret");
+        return;
+    }
+    remember_secret(&secret);
     if !SENDER
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -154,6 +159,16 @@ fn current() -> Option<Arc<PrivateVault>> {
         .upgrade()
 }
 
+pub(crate) fn is_recent_secret(text: &str) -> bool {
+    current().is_some_and(|vault| vault.is_recent_secret(text))
+}
+
+pub(crate) fn remember_secret(secret: &qingjian_clipboard_sync::private::Secret) {
+    if let Some(vault) = current() {
+        vault.remember_secret(secret);
+    }
+}
+
 /// 有私密内容时吞掉快捷键，即使输入失败也不退回普通粘贴。
 pub(crate) fn input() -> bool {
     if INPUT_GATE.active() {
@@ -242,6 +257,7 @@ fn input_at(target: Option<isize>) -> bool {
 }
 
 pub(super) fn inject(secret: &qingjian_clipboard_sync::private::Secret, replace: bool) -> bool {
+    remember_secret(secret);
     if COMPAT_PASTE.load(Ordering::SeqCst) {
         super::clipboard::paste_secret_transient(secret, replace)
     } else {

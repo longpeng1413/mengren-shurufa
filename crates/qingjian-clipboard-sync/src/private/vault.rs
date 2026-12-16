@@ -1,10 +1,19 @@
 //! 有界的单槽保险箱，取用即清空，不实现序列化。
 
 use super::{Secret, Slot};
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
+
+const MAX_RECENT_HASHES: usize = 32;
+
+fn hash_text(text: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    hasher.finalize().into()
+}
 
 pub struct PrivateVault {
     slot: Mutex<Option<Slot>>,
@@ -15,6 +24,9 @@ pub struct PrivateVault {
 
     /// 最近收过的 (peer, secret_id)；同一对长连接与回退短连接只接受一次。
     seen: Mutex<VecDeque<(String, String, Instant)>>,
+
+    /// 最近接触过的私密文本 SHA-256 指纹，用于 120s 内拦截远控回声与剪贴板污染。
+    recent_hashes: Mutex<VecDeque<([u8; 32], Instant)>>,
 }
 
 impl Default for PrivateVault {
@@ -24,6 +36,7 @@ impl Default for PrivateVault {
             accepting: AtomicBool::new(true),
             next_id: AtomicU64::new(1),
             seen: Mutex::new(VecDeque::new()),
+            recent_hashes: Mutex::new(VecDeque::new()),
         }
     }
 }
@@ -39,17 +52,56 @@ impl PrivateVault {
     }
 
     pub(crate) fn store_at(&self, secret: Secret, lifetime: Duration, now: Instant) -> bool {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if !self.accepting.load(Ordering::SeqCst) {
-            return false;
+        let digest = hash_text(secret.as_str());
+        {
+            let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.accepting.load(Ordering::SeqCst) {
+                return false;
+            }
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            *slot = Some(Slot {
+                id,
+                secret,
+                expires: now + lifetime.min(super::LIFETIME),
+            });
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        *slot = Some(Slot {
-            id,
-            secret,
-            expires: now + lifetime.min(super::LIFETIME),
-        });
+        self.record_hash_at(digest, now);
         true
+    }
+
+    fn record_hash_at(&self, digest: [u8; 32], now: Instant) {
+        let mut recent = self
+            .recent_hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        recent.retain(|(_, at)| now.saturating_duration_since(*at) < super::LIFETIME);
+        recent.retain(|(existing, _)| *existing != digest);
+        while recent.len() >= MAX_RECENT_HASHES {
+            recent.pop_front();
+        }
+        recent.push_back((digest, now));
+    }
+
+    pub fn remember_secret(&self, secret: &Secret) {
+        self.remember_secret_at(secret, Instant::now());
+    }
+
+    pub(crate) fn remember_secret_at(&self, secret: &Secret, now: Instant) {
+        self.record_hash_at(hash_text(secret.as_str()), now);
+    }
+
+    pub fn is_recent_secret(&self, text: &str) -> bool {
+        self.is_recent_secret_at(text, Instant::now())
+    }
+
+    pub(crate) fn is_recent_secret_at(&self, text: &str, now: Instant) -> bool {
+        let digest = hash_text(text);
+        let mut recent = self
+            .recent_hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        recent.retain(|(_, at)| now.saturating_duration_since(*at) < super::LIFETIME);
+        recent.iter().any(|(existing, _)| *existing == digest)
     }
 
     pub(crate) fn store_once(
@@ -111,6 +163,10 @@ impl PrivateVault {
         self.accepting
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.clear();
+        self.recent_hashes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
     }
 
     pub fn resume(&self) {
