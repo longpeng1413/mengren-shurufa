@@ -265,6 +265,9 @@ internal object Native {
     /** 识别出的一段文字上屏（Core 转繁体、记历史与统计），回一帧。 */
     external fun commitVoice(handle: Long, text: String): String?
 
+    /** 只读语音校准（Core 词库校准与转繁体，不写本地历史、统计与自学习追踪）。 */
+    external fun previewVoice(handle: Long, text: String): String?
+
     /** 按「语音识别」设置换识别方（[settings] 为 null 是没配）。 */
     external fun setVoice(handle: Long, settings: String?)
 

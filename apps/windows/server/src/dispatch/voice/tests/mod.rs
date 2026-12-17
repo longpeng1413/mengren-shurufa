@@ -1,4 +1,7 @@
 //! 模拟识别完成，走真实 Router 请求和回包。
+
+mod real_lm;
+
 use super::{Capture, Router};
 use qingjian_core::{Engine, Transcriber, TranscriptEvent};
 use qingjian_dictionary::Dictionary;

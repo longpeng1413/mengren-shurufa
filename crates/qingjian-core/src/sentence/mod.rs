@@ -42,7 +42,10 @@ pub use search_input::SearchInput;
 pub use sentence_word::SentenceWord;
 pub use span::{MAX_SPAN_CACHE_ENTRIES, SpanCache, SpanWord, kept_hits};
 pub(crate) use text_segment::is_han;
-pub use text_segment::{MAX_TEXT_WORD_CHARS, segment_text};
+pub use text_segment::{
+    MAX_TEXT_WORD_CHARS, score_han_clause, segment_clause_spans, segment_text,
+    splits_segmented_word, unigram_log_prob,
+};
 pub use user_ngram::UserNgram;
 pub use viterbi::{convert, convert_paths, convert_whole};
 

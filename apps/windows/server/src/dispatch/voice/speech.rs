@@ -29,23 +29,9 @@ pub(super) fn speech_level(levels: &[f32]) -> (f32, Duration) {
     )
 }
 
-/// 识别结果里有没有真正的文字：汉字、假名、完整的韩文音节、字母或数字。
-/// 模型自动判断语言时，噪音常被认成「ㄱ.」这类单独的韩文字母加标点，不能写进输入框。
+/// 识别结果里有没有真正的文字：转调 Core 共享判定，双端同口径拦截孤立标点与底噪符号。
 pub(super) fn meaningful(text: &str) -> bool {
-    text.chars().any(|c| {
-        c.is_ascii_alphanumeric()
-            || matches!(c as u32,
-                0x3040..=0x30FF            // 平假名、片假名
-                | 0x3400..=0x4DBF          // 汉字扩展 A
-                | 0x4E00..=0x9FFF          // 汉字
-                | 0xAC00..=0xD7A3          // 韩文音节
-                | 0xF900..=0xFAFF          // 兼容汉字
-                | 0xFF10..=0xFF19          // 全角数字
-                | 0xFF21..=0xFF3A
-                | 0xFF41..=0xFF5A          // 全角字母
-                | 0x20000..=0x323AF)       // 汉字扩展 B 以后
-            || (c.is_alphabetic() && !matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F))
-    })
+    qingjian_core::is_meaningful_voice_text(text)
 }
 
 /// 录音线程报的中途错误；还没松手线程就退了却没留原因（不该发生）时同样按中断处理。

@@ -617,9 +617,9 @@ impl Router {
                         } else {
                             "voice_empty"
                         }));
-                    } else {
-                        let commit = self.engine.commit_voice(&text);
-                        if remote_cast {
+                    } else if remote_cast {
+                        let commit = self.engine.preview_voice(&text);
+                        if speech::meaningful(&commit) {
                             let ok = match &self.voice.cast_sender {
                                 Some(sender) => sender(&commit),
                                 None => cast::send_voice_cast(&commit),
@@ -632,6 +632,13 @@ impl Router {
                             if !ok {
                                 self.voice.notice(tr("voice_insert_failed"));
                             }
+                        } else {
+                            self.voice.notice(tr("voice_empty"));
+                        }
+                    } else {
+                        let commit = self.engine.commit_voice(&text);
+                        if !speech::meaningful(&commit) {
+                            self.voice.notice(tr("voice_empty"));
                         } else if self.voice.focus_matches(focus) {
                             tracing::debug!(
                                 ?session,

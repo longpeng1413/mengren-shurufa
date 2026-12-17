@@ -154,13 +154,15 @@ class VoiceInput(private val context: Context, private val engine: Engine, priva
             if (!casting) host.composeVoice("")
         } else if (casting) {
             val calibrated = host.calibrateVoice(text)
-            ClipboardSync.sendVoiceText(context, calibrated) { count ->
-                val msg = if (count > 0) {
-                    context.getString(R.string.voice_cast_sent)
-                } else {
-                    context.getString(R.string.voice_cast_no_peer)
+            if (calibrated.isNotBlank()) {
+                ClipboardSync.sendVoiceText(context, calibrated) { count ->
+                    val msg = if (count > 0) {
+                        context.getString(R.string.voice_cast_sent)
+                    } else {
+                        context.getString(R.string.voice_cast_no_peer)
+                    }
+                    host.toast(msg)
                 }
-                host.toast(msg)
             }
         } else {
             host.commitVoice(text)

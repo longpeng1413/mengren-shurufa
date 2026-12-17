@@ -89,8 +89,8 @@ impl Recognizer {
                 config.model.qwen3_asr.encoder = encoder.as_ptr();
                 config.model.qwen3_asr.decoder = decoder.as_ptr();
                 config.model.qwen3_asr.tokenizer = tokenizer.as_ptr();
-                config.model.qwen3_asr.max_total_len = 512;
-                config.model.qwen3_asr.max_new_tokens = 160;
+                config.model.qwen3_asr.max_total_len = QWEN3_MAX_TOTAL_LEN;
+                config.model.qwen3_asr.max_new_tokens = QWEN3_MAX_NEW_TOKENS;
                 config.model.qwen3_asr.temperature = 1e-6;
                 config.model.qwen3_asr.top_p = 0.8;
                 config.model.qwen3_asr.seed = 42;
@@ -253,6 +253,17 @@ fn path_string(path: &Path) -> Result<CString, OfflineError> {
 
 /// SenseVoice 的特征按 16 kHz 算；别的采样率的录音由库内部重采样。
 pub const SAMPLE_RATE: u32 = 16_000;
+
+/// Qwen3-ASR 桌面端支持 18s 长窗与热词；安卓端保守控内存防 OOM。
+#[cfg(target_os = "android")]
+const QWEN3_MAX_TOTAL_LEN: i32 = 512;
+#[cfg(not(target_os = "android"))]
+const QWEN3_MAX_TOTAL_LEN: i32 = 768;
+
+#[cfg(target_os = "android")]
+const QWEN3_MAX_NEW_TOKENS: i32 = 160;
+#[cfg(not(target_os = "android"))]
+const QWEN3_MAX_NEW_TOKENS: i32 = 256;
 
 #[cfg(test)]
 mod tests {

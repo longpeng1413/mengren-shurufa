@@ -29,6 +29,26 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_commitVoice<'lo
     })
 }
 
+/// 只读语音校准（不写本地输入历史、统计与自学习追踪，供远程直输电脑使用）。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_previewVoice<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    handle: jlong,
+    text: JString<'local>,
+) -> jstring {
+    crate::jni::jni_guard(|| {
+        let Ok(text) = env.get_string(&text).map(String::from) else {
+            return std::ptr::null_mut();
+        };
+        let calibrated =
+            with_session(handle, |session| session.preview_voice(&text)).unwrap_or_default();
+        env.new_string(calibrated)
+            .map(JString::into_raw)
+            .unwrap_or(std::ptr::null_mut())
+    })
+}
+
 /// Rust 侧的识别方能不能用。
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceAvailable<'local>(

@@ -86,4 +86,5 @@ pub use vietnamese::{
 pub use voice::{NoTranscriber, Transcriber, TranscriptEvent};
 pub use voice_calib::{
     NoVoiceLearner, VoiceCalibrationConfig, VoiceLearnedRule, VoiceLearner, VoiceLexicon,
+    is_meaningful_voice_text, is_valid_learned_rule,
 };

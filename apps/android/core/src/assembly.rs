@@ -86,6 +86,8 @@ pub fn assemble_translation(
 
 /// 带输入码的常用语挂成自定义短语（打这串码出这条）；常用语改了之后会话也走这里（[`crate::Session::reload_phrases`]）。
 pub(crate) fn load_phrases(engine: &mut Engine, user_dir: &Path) {
+    // Android `PhraseBook` 用 `insert(0, ...)` 把新加/晋升/语音校准条目排在头部，通知引擎按头部最新优先收集语音热词。
+    engine.set_voice_phrases_newest_first(true);
     if let Err(error) = engine.set_custom_phrases(PhraseBook::open(user_dir).custom_phrases()) {
         tracing::warn!(%error, "常用语的输入码挂不上");
     }

@@ -357,9 +357,9 @@ class Composer(private val engine: Engine, private val host: Host) {
         }
     }
 
-    /** 仅过引擎词库校准，不上屏到手机输入框（用于语音直输到电脑）。 */
+    /** 仅过引擎只读词库校准，不上屏到手机输入框、不污染本地历史统计与自学习追踪（用于语音直输到电脑）。 */
     fun calibrateVoice(text: String): String =
-        if (engine.ready) engine.commitVoice(text).commit.ifEmpty { text } else text
+        if (engine.ready) engine.previewVoice(text) else text
 
     fun select(index: Int) = apply(engine.select(index))
 

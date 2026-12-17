@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use qingjian_core::storage::{read_text_lossy, write_atomic_str};
-use qingjian_core::{VoiceLearner, VoiceLexicon};
+use qingjian_core::{VoiceLearner, VoiceLexicon, is_valid_learned_rule};
 
 use crate::error::LearningError;
 
@@ -17,8 +17,8 @@ pub const VOICE_LEXICON_FILE: &str = "voice-lexicon.txt";
 /// 语音改错自学习表文件名（放在用户数据目录根目录）。
 pub const VOICE_LEARNED_FILE: &str = "voice-learned.tsv";
 
-/// 同一个改错记录达到多少次后自动生效。
-pub const VOICE_LEARNED_THRESHOLD: u32 = 1;
+/// 同一个改错记录达到多少次后自动生效（与双端设置页「累计两次自动记住并生效」一致）。
+pub const VOICE_LEARNED_THRESHOLD: u32 = 2;
 
 /// 最多保留多少条自学习纠错记录。
 pub const MAX_VOICE_LEARNED_ENTRIES: usize = 2000;
@@ -111,15 +111,21 @@ pub fn voice_lexicon_counts(user_dir: &Path) -> (usize, usize) {
     (lex.hotwords.len(), lex.replacements.len())
 }
 
-/// 合并统计自定义短语（含跨设备同步短语）与本地 `voice-lexicon.txt` 中的 `(热词数, 规则数)`。
+/// 合并统计自定义短语（含跨设备同步短语）与本地 `voice-lexicon.txt` 中的 `(热词数, 规则数)`，
+/// 与 `Engine` 实际生效口径保持一致：无编码短语整条计入，带编码短语仅统计其中的显式 `=>` 纠错规则。
 pub fn count_voice_phrases(
     phrases: &[qingjian_core::CustomPhrase],
     user_dir: Option<&Path>,
 ) -> (usize, usize) {
     let mut lex = user_dir.map(load_voice_lexicon).unwrap_or_default();
     for phrase in phrases {
-        if phrase.enabled {
+        if !phrase.enabled {
+            continue;
+        }
+        if phrase.code.is_empty() {
             lex.extend_from_phrase_text(&phrase.text);
+        } else {
+            lex.extend_replacements_from_phrase_text(&phrase.text);
         }
     }
     (lex.hotwords.len(), lex.replacements.len())
@@ -225,7 +231,7 @@ impl VoiceCorrectionStore {
             text.push_str(&format!("{wrong} => {right}\n"));
             write_voice_lexicon_text(user_dir, &text)?;
         }
-        let _ = self.remove(wrong, right)?;
+        self.remove(wrong, right)?;
         Ok(())
     }
 
@@ -289,7 +295,7 @@ impl VoiceLearner for VoiceCorrectionStore {
     fn record_correction(&mut self, wrong: &str, right: &str) -> u32 {
         let wrong = wrong.trim();
         let right = right.trim();
-        if wrong.is_empty() || right.is_empty() || wrong == right {
+        if !is_valid_learned_rule(wrong, right) {
             return 0;
         }
         let today = current_unix_day();
@@ -390,24 +396,17 @@ fn parse_learned(source: &str) -> Vec<VoiceLearnedEntry> {
     entries
 }
 
-/// 清理历史误学脏规则：单字同声母误匹配、count==1 仅尾字不同误学、以及正反互相冲突的词条。
+/// 清理历史脏规则：先按质量门禁剔除单字/标点/虚词碎片，再仅在合法规则之间清理正反冲突条目
+/// （避免已被判为垃圾的反向规则误杀合法规则），同时保留 `count == 1` 的合法尾字单字改错以便凑齐 2 次后激活。
 fn sanitize_learned_entries(entries: Vec<VoiceLearnedEntry>) -> Vec<VoiceLearnedEntry> {
-    let mut kept = Vec::with_capacity(entries.len());
-    for entry in &entries {
-        let wrong_chars: Vec<char> = entry.wrong.chars().collect();
-        let right_chars: Vec<char> = entry.right.chars().collect();
-        if wrong_chars.len() <= 1 || right_chars.len() <= 1 {
-            continue;
-        }
-        // 仅尾字不同且只出现过 1 次（如 `不允许 -> 不允想`、`个功能 -> 个功你`）
-        if entry.count <= 1
-            && wrong_chars.len() == right_chars.len()
-            && wrong_chars[..wrong_chars.len() - 1] == right_chars[..right_chars.len() - 1]
-        {
-            continue;
-        }
-        // 存在反向规则且当前条次数不占优时丢弃
-        let has_stronger_reverse = entries.iter().any(|other| {
+    let valid: Vec<VoiceLearnedEntry> = entries
+        .into_iter()
+        .filter(|entry| is_valid_learned_rule(&entry.wrong, &entry.right))
+        .collect();
+    let mut kept = Vec::with_capacity(valid.len());
+    for entry in &valid {
+        // 仅在合法规则之间裁决正反冲突：存在更强或同权反向规则时丢弃当前条
+        let has_stronger_reverse = valid.iter().any(|other| {
             other.wrong == entry.right && other.right == entry.wrong && other.count >= entry.count
         });
         if has_stronger_reverse {
