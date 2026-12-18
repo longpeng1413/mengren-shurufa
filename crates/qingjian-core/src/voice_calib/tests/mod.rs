@@ -2,6 +2,7 @@
 
 mod calibration;
 mod hotwords;
+mod itn;
 mod learning;
 mod regressions;
 

@@ -33,6 +33,30 @@ pub(super) fn key_code(key: &Key) -> Option<KeyCode> {
         Key::Named(NamedKey::End) => KeyCode::End,
         Key::Named(NamedKey::Backspace) => KeyCode::Backspace,
         Key::Named(NamedKey::Delete) => KeyCode::Delete,
+        Key::Named(NamedKey::F1) => KeyCode::Function(1),
+        Key::Named(NamedKey::F2) => KeyCode::Function(2),
+        Key::Named(NamedKey::F3) => KeyCode::Function(3),
+        Key::Named(NamedKey::F4) => KeyCode::Function(4),
+        Key::Named(NamedKey::F5) => KeyCode::Function(5),
+        Key::Named(NamedKey::F6) => KeyCode::Function(6),
+        Key::Named(NamedKey::F7) => KeyCode::Function(7),
+        Key::Named(NamedKey::F8) => KeyCode::Function(8),
+        Key::Named(NamedKey::F9) => KeyCode::Function(9),
+        Key::Named(NamedKey::F10) => KeyCode::Function(10),
+        Key::Named(NamedKey::F11) => KeyCode::Function(11),
+        Key::Named(NamedKey::F12) => KeyCode::Function(12),
+        Key::Named(NamedKey::F13) => KeyCode::Function(13),
+        Key::Named(NamedKey::F14) => KeyCode::Function(14),
+        Key::Named(NamedKey::F15) => KeyCode::Function(15),
+        Key::Named(NamedKey::F16) => KeyCode::Function(16),
+        Key::Named(NamedKey::F17) => KeyCode::Function(17),
+        Key::Named(NamedKey::F18) => KeyCode::Function(18),
+        Key::Named(NamedKey::F19) => KeyCode::Function(19),
+        Key::Named(NamedKey::F20) => KeyCode::Function(20),
+        Key::Named(NamedKey::F21) => KeyCode::Function(21),
+        Key::Named(NamedKey::F22) => KeyCode::Function(22),
+        Key::Named(NamedKey::F23) => KeyCode::Function(23),
+        Key::Named(NamedKey::F24) => KeyCode::Function(24),
         Key::Character(text) => KeyCode::Character(text.to_string()),
         _ => return None,
     })
@@ -95,5 +119,18 @@ mod tests {
             event_key(&Key::Character("?".into()), &Key::Character("/".into())),
             Some(KeyCode::Character("/".into()))
         );
+    }
+
+    #[test]
+    fn function_keys_f1_through_f24_are_mapped() {
+        for (named, number) in [
+            (NamedKey::F1, 1),
+            (NamedKey::F11, 11),
+            (NamedKey::F12, 12),
+            (NamedKey::F24, 24),
+        ] {
+            let key = Key::Named(named);
+            assert_eq!(event_key(&key, &key), Some(KeyCode::Function(number)));
+        }
     }
 }

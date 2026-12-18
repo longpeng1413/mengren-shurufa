@@ -12,9 +12,9 @@ pub(super) use state::Translation;
 impl Router {
     pub(super) fn matches_translate_combo(&self, event: &KeyEvent) -> bool {
         let combo = self.config.translate_selection;
-        event
-            .character
-            .is_some_and(|c| c.eq_ignore_ascii_case(&combo.key))
+        combo
+            .char_key()
+            .is_some_and(|key| event.character.is_some_and(|c| c.eq_ignore_ascii_case(&key)))
             && event.modifiers.chord() == KeyModifiers::from(combo.modifiers)
     }
 

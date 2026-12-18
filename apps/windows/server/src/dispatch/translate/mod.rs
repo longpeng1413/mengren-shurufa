@@ -6,6 +6,7 @@ mod in_place;
 mod job;
 
 use qingjian_core::{Candidate, CandidateKind, CandidateList};
+use qingjian_platform::HotkeyKey;
 use qingjian_platform::protocol::{
     Frame, KeyEvent, KeyModifiers, KeyOutcome, ScreenRect, ServerMessage, SessionId,
 };
@@ -20,15 +21,21 @@ impl Router {
     /// 修饰键比物理组合（去掉 Caps / 中英模式两个状态位）。
     pub(super) fn matches_translate_combo(&self, event: &KeyEvent) -> bool {
         let combo = self.config.translate_selection;
-        event.character == Some(combo.key)
-            && event.modifiers.chord() == KeyModifiers::from(combo.modifiers)
+        let key_matches = match combo.key {
+            HotkeyKey::Char(ch) => event.character == Some(ch),
+            HotkeyKey::Function(number) => event.virtual_key == 0x6F + u32::from(number),
+        };
+        key_matches && event.modifiers.chord() == KeyModifiers::from(combo.modifiers)
     }
 
-    /// 翻译组快捷键：同上，比字符与物理修饰键。
+    /// 翻译组快捷键：同上，比主键与物理修饰键。
     pub(super) fn matches_translate_panel_combo(&self, event: &KeyEvent) -> bool {
         let combo = self.config.translate_panel;
-        event.character == Some(combo.key)
-            && event.modifiers.chord() == KeyModifiers::from(combo.modifiers)
+        let key_matches = match combo.key {
+            HotkeyKey::Char(ch) => event.character == Some(ch),
+            HotkeyKey::Function(number) => event.virtual_key == 0x6F + u32::from(number),
+        };
+        key_matches && event.modifiers.chord() == KeyModifiers::from(combo.modifiers)
     }
 
     /// DLL 回来的选区：非空且云服务开着就进入评审；否则回空帧让 DLL 清掉本地翻译态。

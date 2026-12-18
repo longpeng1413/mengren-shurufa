@@ -169,8 +169,15 @@ pub(crate) fn remember_secret(secret: &qingjian_clipboard_sync::private::Secret)
     }
 }
 
+/// 判断是否仍有修饰键或触发主键处于按下态：私密注入前必须全部松开，避免 `KeyUp` 穿插进输入流。
+fn trigger_or_modifier_held(trigger_vk: Option<u32>, mut is_down: impl FnMut(u32) -> bool) -> bool {
+    const MODIFIER_VKS: [u32; 5] = [0x10, 0x11, 0x12, 0x5B, 0x5C];
+    MODIFIER_VKS.iter().any(|vk| is_down(*vk))
+        || trigger_vk.filter(|vk| *vk != 0).is_some_and(&mut is_down)
+}
+
 /// 有私密内容时吞掉快捷键，即使输入失败也不退回普通粘贴。
-pub(crate) fn input() -> bool {
+pub(crate) fn input(trigger_vk: Option<u32>) -> bool {
     if INPUT_GATE.active() {
         return true;
     }
@@ -180,10 +187,10 @@ pub(crate) fn input() -> bool {
     if !vault.pending() {
         return false;
     }
-    input_at(None)
+    input_at(None, trigger_vk)
 }
 
-fn input_at(target: Option<isize>) -> bool {
+fn input_at(target: Option<isize>, trigger_vk: Option<u32>) -> bool {
     let Some(permit) = INPUT_GATE.acquire() else {
         return true;
     };
@@ -200,9 +207,7 @@ fn input_at(target: Option<isize>) -> bool {
         let _com = com::Com::new();
         let until = Instant::now() + Duration::from_secs(2);
         while unsafe { GetForegroundWindow() }.0 as isize != target
-            || [0x10, 0x11, 0x12, 0x5B, 0x5C]
-                .iter()
-                .any(|key| super::key_down(*key))
+            || trigger_or_modifier_held(trigger_vk, super::key_down)
         {
             if Instant::now() >= until || automation::generation() != generation || blocked() {
                 super::listener::notice("private.failed");
@@ -276,13 +281,13 @@ pub(crate) fn received(automatic: bool) {
 }
 
 pub(crate) fn input_target(target: isize) {
-    if !input_at(Some(target)) {
+    if !input_at(Some(target), None) {
         super::listener::notice("private.empty");
     }
 }
 
-pub(crate) fn input_current() {
-    if !input() {
+pub(crate) fn input_current(trigger_vk: Option<u32>) {
+    if !input(trigger_vk) {
         super::listener::notice("private.empty");
     }
 }
@@ -453,7 +458,24 @@ fn type_into(secret: &qingjian_clipboard_sync::private::Secret, replace: bool) -
 
 #[cfg(test)]
 mod tests {
-    use super::{heal_stale_lock_with, is_locked, lock, resume, suspend};
+    use super::{heal_stale_lock_with, is_locked, lock, resume, suspend, trigger_or_modifier_held};
+
+    #[test]
+    fn trigger_vk_and_modifiers_must_all_release_before_inject() {
+        // 裸 F11/F12 仍按住时必须等待其松开
+        assert!(trigger_or_modifier_held(Some(0x7A), |vk| vk == 0x7A));
+        assert!(trigger_or_modifier_held(Some(0x7B), |vk| vk == 0x7B));
+        assert!(!trigger_or_modifier_held(Some(0x7A), |_| false));
+        assert!(!trigger_or_modifier_held(Some(0x7B), |_| false));
+        // 任意修饰键按住时同样等待
+        for modifier in [0x10, 0x11, 0x12, 0x5B, 0x5C] {
+            assert!(trigger_or_modifier_held(None, |vk| vk == modifier));
+            assert!(trigger_or_modifier_held(Some(0x7B), |vk| vk == modifier));
+        }
+        // None / Some(0) 仅检查修饰键
+        assert!(!trigger_or_modifier_held(None, |vk| vk == 0x7B));
+        assert!(!trigger_or_modifier_held(Some(0), |vk| vk == 0));
+    }
 
     #[test]
     fn stale_lock_heals_only_when_not_suspended_and_session_unlocked() {

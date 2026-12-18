@@ -193,9 +193,10 @@ fn ending_composition_in_the_app_cancels_its_prediction() {
 }
 
 fn trigger(combo: KeyCombo) -> KeyEvent {
+    let ch = combo.char_key().unwrap();
     KeyEvent::new(
-        combo.key.to_ascii_uppercase() as u32,
-        Some(combo.key),
+        ch.to_ascii_uppercase() as u32,
+        Some(ch),
         combo.modifiers.into(),
     )
 }

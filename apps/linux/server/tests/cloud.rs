@@ -277,11 +277,8 @@ fn enable_capabilities(router: &mut Router) {
 /// 缺省的手动联想组合键（`[shortcut] predict`，Ctrl + Alt + J）。
 fn predict_combo_key() -> KeyEvent {
     let combo = RouterConfig::default().predict;
-    KeyEvent::new(
-        combo.key as u32,
-        Some(combo.key),
-        KeyModifiers::from(combo.modifiers),
-    )
+    let ch = combo.char_key().unwrap();
+    KeyEvent::new(ch as u32, Some(ch), KeyModifiers::from(combo.modifiers))
 }
 
 fn reply_with(responses: &Sender<Prediction>, sequence: u64, text: &str) {

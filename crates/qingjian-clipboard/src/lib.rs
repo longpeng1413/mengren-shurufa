@@ -23,5 +23,5 @@ pub use edge::{Edge, WorkArea};
 pub use error::ClipboardError;
 pub use item::ClipItem;
 pub use kind::{ClipFilter, ClipKind};
-pub use settings::{ClipSettings, Hotkey};
+pub use settings::{ClipSettings, Hotkey, HotkeyKey};
 pub use store::{ClipStore, ImageDecoder, StoreReplica};

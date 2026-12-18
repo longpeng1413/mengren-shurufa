@@ -2,6 +2,8 @@
 //! 另有全局快捷键的占用检查。
 
 use qingjian_platform::KeyCombo;
+use qingjian_platform::global_hotkey::{CLIPBOARD_LISTENER_CLASS, WM_APP_SUSPEND_HOTKEYS};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::UI::Input::Ime::{
     IME_CHOTKEY_IME_NONIME_TOGGLE, ImmGetHotKey, ImmSetHotKey, MOD_IGNORE_ALL_MODIFIER, MOD_LEFT,
     MOD_RIGHT,
@@ -9,10 +11,41 @@ use windows::Win32::UI::Input::Ime::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HKL, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
 };
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, HWND_MESSAGE, PostMessageW};
+use windows::core::PCWSTR;
 
 use crate::i18n::tr;
 
-/// 这个组合现在能注册成全局快捷键：试着注册一下马上放掉。系统保留的（Win + V）与别的程序占着的都注册不上。
+/// 通知后台剪贴板进程临时暂停（`true`）或恢复（`false`）全局热键，
+/// 防止用户在设置页录制已绑定的 `F11`/`F12` 等热键时被后台直接吞掉。
+pub fn set_clipboard_hotkeys_suspended(suspended: bool) {
+    let Ok(hwnd) = (unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            CLIPBOARD_LISTENER_CLASS,
+            PCWSTR::null(),
+        )
+    }) else {
+        return;
+    };
+    if hwnd.0.is_null() {
+        return;
+    }
+    let flag = usize::from(suspended);
+    if let Err(error) =
+        unsafe { PostMessageW(Some(hwnd), WM_APP_SUSPEND_HOTKEYS, WPARAM(flag), LPARAM(0)) }
+    {
+        tracing::debug!(
+            %error,
+            suspended,
+            "post clipboard hotkey suspend message failed"
+        );
+    }
+}
+
+/// 这个组合现在能注册成全局快捷键：试着注册一下马上放掉。系统保留的（Win + V）与别的程序占着的都注册不上；
+/// 无修饰键 F12 由 Windows 调试器保留但剪贴板与 server 端走低级键盘钩子捕获，直接视作可用。
 pub fn combo_available(combo: KeyCombo) -> bool {
     let Some((modifiers, key)) = qingjian_platform::global_hotkey::binding(
         combo.key,
@@ -23,11 +56,14 @@ pub fn combo_available(combo: KeyCombo) -> bool {
     ) else {
         return false;
     };
+    if qingjian_platform::global_hotkey::is_system_reserved_bare_f12(modifiers, key) {
+        return true;
+    }
     const PROBE_ID: i32 = 0x5157;
     let registered =
         unsafe { RegisterHotKey(None, PROBE_ID, modifiers | MOD_NOREPEAT, key) }.is_ok();
-    if registered {
-        let _ = unsafe { UnregisterHotKey(None, PROBE_ID) };
+    if registered && let Err(error) = unsafe { UnregisterHotKey(None, PROBE_ID) } {
+        tracing::debug!(%error, "unregister probe hotkey failed");
     }
     registered
 }
@@ -95,5 +131,16 @@ mod tests {
         }
         assert!(!is_ctrl_space(0x02, 0, HKL::default()));
         assert!(!is_ctrl_space(0x02, 0x20, HKL(std::ptr::dangling_mut())));
+    }
+
+    #[test]
+    fn bare_f12_is_treated_as_available_via_low_level_hook() {
+        let f12: KeyCombo = "f12".parse().unwrap();
+        assert!(combo_available(f12));
+    }
+
+    #[test]
+    fn suspend_notification_tolerates_missing_listener_window() {
+        set_clipboard_hotkeys_suspended(false);
     }
 }

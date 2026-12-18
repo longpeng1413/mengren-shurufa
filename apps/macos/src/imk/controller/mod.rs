@@ -357,14 +357,18 @@ impl QingjianInputController {
         // 翻译组快捷键（不在组句中）：打开符号面板停在翻译组
         let translate_panel = host::with(|h| h.translate_panel_keys).unwrap_or_default();
         if pressed == translate_panel.modifiers
-            && typed.as_deref().and_then(|t| t.chars().next()) == Some(translate_panel.key)
+            && translate_panel
+                .char_key()
+                .is_some_and(|key| typed.as_deref().and_then(|t| t.chars().next()) == Some(key))
             && host::with(|h| h.engine.composition().is_empty()).unwrap_or(false)
         {
             return self.open_translate_panel(client);
         }
         let combo = host::with(|h| h.translate_keys).unwrap_or_default();
         if pressed == combo.modifiers
-            && typed.as_deref().and_then(|t| t.chars().next()) == Some(combo.key)
+            && combo
+                .char_key()
+                .is_some_and(|key| typed.as_deref().and_then(|t| t.chars().next()) == Some(key))
             && !host::with(|h| !h.engine.composition().is_empty()).unwrap_or(false)
         {
             return self.translate_selection(client);
@@ -372,7 +376,9 @@ impl QingjianInputController {
         // 按需联想键（`[shortcut] predict`，缺省 ⌃⌥J）：组句中立刻请求一次，结果排在第一页最前面
         let predict = host::with(|h| h.predict_keys).unwrap_or_default();
         if pressed == predict.modifiers
-            && typed.as_deref().and_then(|t| t.chars().next()) == Some(predict.key)
+            && predict
+                .char_key()
+                .is_some_and(|key| typed.as_deref().and_then(|t| t.chars().next()) == Some(key))
             && host::with(|h| !h.engine.composition().is_empty() && h.engine.prediction_enabled())
                 .unwrap_or(false)
         {
@@ -384,7 +390,9 @@ impl QingjianInputController {
         // 英文模式一律半角，这时键照常交给应用
         if let Some(combo) = host::with(|h| h.punctuation_keys).flatten()
             && pressed == combo.modifiers
-            && typed.as_deref().and_then(|t| t.chars().next()) == Some(combo.key)
+            && combo
+                .char_key()
+                .is_some_and(|key| typed.as_deref().and_then(|t| t.chars().next()) == Some(key))
             && !modifiers::caps_lock_on()
         {
             host::with(|h| h.toggle_punctuation());

@@ -99,9 +99,9 @@ impl Router {
     /// 组句中按需联想的组合键（`[shortcut] predict`）。按字符匹配：`.` 的键码与 Delete 冲突。
     pub(super) fn matches_predict_combo(&self, event: &KeyEvent) -> bool {
         let combo = self.config.predict;
-        event
-            .character
-            .is_some_and(|c| c.eq_ignore_ascii_case(&combo.key))
+        combo
+            .char_key()
+            .is_some_and(|key| event.character.is_some_and(|c| c.eq_ignore_ascii_case(&key)))
             && event.modifiers.chord() == KeyModifiers::from(combo.modifiers)
     }
 

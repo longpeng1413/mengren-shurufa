@@ -218,7 +218,7 @@ fn parse_dotted_version(chars: &[char], start: usize) -> Option<(String, usize)>
         parts.push(seg);
         pos = next;
     }
-    if parts.len() >= 3 {
+    if parts.len() >= 3 && chars.get(pos) != Some(&'点') {
         Some((parts.join("."), pos))
     } else {
         None
@@ -232,15 +232,15 @@ fn parse_cn_segment(chars: &[char], start: usize) -> Option<(String, usize)> {
     let digit = |c: char| -> Option<u32> {
         match c {
             '零' | '〇' => Some(0),
-            '一' | '壹' => Some(1),
-            '二' | '两' | '贰' => Some(2),
-            '三' | '叁' => Some(3),
-            '四' | '肆' => Some(4),
-            '五' | '伍' => Some(5),
-            '六' | '陆' => Some(6),
-            '七' | '柒' => Some(7),
-            '八' | '捌' => Some(8),
-            '九' | '玖' => Some(9),
+            '一' => Some(1),
+            '二' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
             _ => None,
         }
     };
@@ -263,9 +263,62 @@ fn parse_cn_segment(chars: &[char], start: usize) -> Option<(String, usize)> {
             }
             return Some(((d1 * 10).to_string(), start + 2));
         }
-        return Some((d1.to_string(), start + 1));
+        // `0` 单独成段，绝不把「一点零点零一直」拼成 `01`
+        if d1 == 0 {
+            return Some(("0".to_owned(), start + 1));
+        }
+        // 支持逐位念出的两位及以上小写版本段（如「零点六点一零」->「0.6.10」），
+        // 严禁吞噬后续固定词中的「一」（如「一直」「一下」「一般」「一天」）
+        let mut end = start + 1;
+        let mut buf = d1.to_string();
+        while end < chars.len() && end - start < 4 {
+            let Some(next_d) = digit(chars[end]) else {
+                break;
+            };
+            if chars[end] == '一' && chars.get(end + 1).is_some_and(|&c| is_yi_phrase_follow(c)) {
+                break;
+            }
+            buf.push(char::from(b'0' + next_d as u8));
+            end += 1;
+        }
+        return Some((buf, end));
     }
     None
+}
+
+fn is_yi_phrase_follow(c: char) -> bool {
+    matches!(
+        c,
+        '直' | '下'
+            | '般'
+            | '起'
+            | '天'
+            | '年'
+            | '个'
+            | '点'
+            | '步'
+            | '次'
+            | '切'
+            | '致'
+            | '共'
+            | '旦'
+            | '边'
+            | '面'
+            | '会'
+            | '些'
+            | '样'
+            | '定'
+            | '块'
+            | '同'
+            | '路'
+            | '秒'
+            | '分'
+            | '小'
+            | '百'
+            | '千'
+            | '万'
+            | '亿'
+    )
 }
 
 #[cfg(test)]
@@ -286,6 +339,43 @@ mod tests {
             normalize_dotted_versions("下午三点半开会，我一点都不急"),
             "下午三点半开会，我一点都不急"
         );
+        // 缺陷 4 回归：尾随孤立「点」绝不误转版本号；版本尾段连读严禁吞噬固定词「一」与大写数字
+        assert_eq!(normalize_dotted_versions("一点二点三点"), "一点二点三点");
+        assert_eq!(normalize_dotted_versions("零点一点二点"), "零点一点二点");
+        assert_eq!(
+            normalize_dotted_versions("上午九点十点十一点都有空"),
+            "上午九点十点十一点都有空"
+        );
+        assert_eq!(
+            normalize_dotted_versions("下午三点四点五点都行"),
+            "下午三点四点五点都行"
+        );
+        assert_eq!(
+            normalize_dotted_versions("零点六点二一直很稳"),
+            "0.6.2一直很稳"
+        );
+        assert_eq!(
+            normalize_dotted_versions("零点六点二一下就好了"),
+            "0.6.2一下就好了"
+        );
+        assert_eq!(
+            normalize_dotted_versions("零点六点二一般不卡"),
+            "0.6.2一般不卡"
+        );
+        assert_eq!(
+            normalize_dotted_versions("一点零点零一直很好用"),
+            "1.0.0一直很好用"
+        );
+        assert_eq!(
+            normalize_dotted_versions("升级到零点六点一零一天了"),
+            "升级到0.6.10一天了"
+        );
+        assert_eq!(
+            normalize_dotted_versions("零点六点九陆陆续续更新"),
+            "0.6.9陆陆续续更新"
+        );
+        assert_eq!(normalize_dotted_versions("零点六点二一百人"), "0.6.2一百人");
+        assert_eq!(normalize_dotted_versions("零点六点二一万次"), "0.6.2一万次");
     }
 
     #[test]

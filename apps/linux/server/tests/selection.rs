@@ -70,7 +70,8 @@ fn key(router: &mut Router, character: char, modifiers: KeyModifiers) -> Value {
 fn start(router: &mut Router) -> u64 {
     // 缺省键按平台分（Linux 是 Alt+Shift+T），整个 workspace 在 macOS 上跑测试时是另一组
     let combo = RouterConfig::default().translate_selection;
-    key(router, combo.key, combo.modifiers.into())["RequestSelection"]["request"]
+    let ch = combo.char_key().unwrap();
+    key(router, ch, combo.modifiers.into())["RequestSelection"]["request"]
         .as_u64()
         .unwrap()
 }

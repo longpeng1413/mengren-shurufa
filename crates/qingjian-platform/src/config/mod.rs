@@ -72,7 +72,7 @@ pub use numpad_digit::NumpadDigit;
 pub use page_keys::PageKeys;
 pub use phrases::{export_phrases, import_phrases};
 pub use qingjian_ipc::{
-    Appearance, KeyCombo, LayoutMode, Modifiers, PreeditMode, SwitchKey, SwitchKeys,
+    Appearance, HotkeyKey, KeyCombo, LayoutMode, Modifiers, PreeditMode, SwitchKey, SwitchKeys,
     ThirdInputMethod,
 };
 pub use scheme::{Scheme, scheme_label, scheme_name};

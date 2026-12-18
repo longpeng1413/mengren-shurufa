@@ -98,9 +98,10 @@ fn up_with_pinyin_types_into_the_box_and_enter_commits_the_translation() {
 fn shortcut_opens_the_box_when_not_typing() {
     let (mut router, _) = translating_router();
     let combo = KeyCombo::TRANSLATE_PANEL_DEFAULT;
+    let ch = combo.char_key().unwrap();
     let event = KeyEvent::new(
-        combo.key.to_ascii_uppercase() as u32,
-        Some(combo.key),
+        ch.to_ascii_uppercase() as u32,
+        Some(ch),
         combo.modifiers.into(),
     );
     let (outcome, _, frame) = press(&mut router, event);
@@ -166,9 +167,10 @@ fn selection_translation_works_with_only_the_translation_channel() {
             submitted: submitted.clone(),
         })));
     let combo = KeyCombo::TRANSLATE_DEFAULT;
+    let ch = combo.char_key().unwrap();
     let event = KeyEvent::new(
-        combo.key.to_ascii_uppercase() as u32,
-        Some(combo.key),
+        ch.to_ascii_uppercase() as u32,
+        Some(ch),
         combo.modifiers.into(),
     );
     let request = match router.handle(ClientMessage::Key {

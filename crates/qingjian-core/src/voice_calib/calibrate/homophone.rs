@@ -91,8 +91,9 @@ pub(super) fn apply_homophone_hotwords(
     hotwords: &[HotwordEntry],
     pinyin: &CharPinyinMap,
     lm: &dyn LanguageModel,
-) -> String {
+) -> (String, Vec<(usize, usize)>) {
     let mut out = String::with_capacity(text.len());
+    let mut out_locked = Vec::with_capacity(locked_ranges.len());
     let mut byte_pos = 0;
     let mut lock_idx = 0;
 
@@ -104,7 +105,9 @@ pub(super) fn apply_homophone_hotwords(
             && byte_pos >= start
             && byte_pos < end
         {
+            let out_start = out.len();
             out.push_str(&text[byte_pos..end]);
+            out_locked.push((out_start, out.len()));
             byte_pos = end;
             continue;
         }
@@ -130,12 +133,11 @@ pub(super) fn apply_homophone_hotwords(
             clause_end += next_ch.len_utf8();
         }
         let clause = &text[byte_pos..clause_end];
-        let calibrated_clause = calibrate_han_clause(clause, hotwords, pinyin, lm);
-        out.push_str(&calibrated_clause);
+        calibrate_han_clause(clause, hotwords, pinyin, lm, &mut out, &mut out_locked);
         byte_pos = clause_end;
     }
 
-    out
+    (out, out_locked)
 }
 
 fn calibrate_han_clause(
@@ -143,11 +145,14 @@ fn calibrate_han_clause(
     hotwords: &[HotwordEntry],
     pinyin: &CharPinyinMap,
     lm: &dyn LanguageModel,
-) -> String {
+    out: &mut String,
+    out_locked: &mut Vec<(usize, usize)>,
+) {
     let chars: Vec<char> = clause.chars().collect();
     let n = chars.len();
     if n < MIN_HOTWORD_CHARS {
-        return clause.to_owned();
+        out.push_str(clause);
+        return;
     }
 
     let max_len = hotwords
@@ -157,7 +162,8 @@ fn calibrate_han_clause(
         .unwrap_or(0)
         .min(n);
     if max_len < MIN_HOTWORD_CHARS {
-        return clause.to_owned();
+        out.push_str(clause);
+        return;
     }
 
     let lm_available = !lm.is_empty();
@@ -170,7 +176,6 @@ fn calibrate_han_clause(
         (Vec::new(), 0.0)
     };
 
-    let mut out = String::with_capacity(clause.len());
     let mut i = 0;
     while i < n {
         let mut decision: Option<(MatchDecision<'_>, usize)> = None;
@@ -191,13 +196,17 @@ fn calibrate_han_clause(
         }
         match decision {
             Some((MatchDecision::KeepExact, len)) => {
+                let start = out.len();
                 for &ch in &chars[i..i + len] {
                     out.push(ch);
                 }
+                out_locked.push((start, out.len()));
                 i += len;
             }
             Some((MatchDecision::Replace(entry), len)) => {
+                let start = out.len();
                 out.push_str(&entry.text);
+                out_locked.push((start, out.len()));
                 i += len;
             }
             None => {
@@ -206,7 +215,6 @@ fn calibrate_han_clause(
             }
         }
     }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]

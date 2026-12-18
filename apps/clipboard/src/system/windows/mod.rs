@@ -2,6 +2,7 @@
 
 mod clipboard;
 mod files;
+mod hotkey;
 pub(crate) mod listener;
 pub(crate) use files::send_files;
 mod neon_strip;

@@ -17,7 +17,7 @@ Core 平台无关，各平台只做壳；下面的 crate 地图及上游 macOS/L
 - `crates/qingjian-learning`：用户侧落盘：词频 / 用户词 / 个人 n-gram / 敲错表（`FrequencyLearner`）、输入日志（`InputLog`）、输入统计（`UsageStats`）、词汇记录（`VocabularyBook`）。
 - `crates/qingjian-predict`：云联想 `CloudPredictor`（OpenAI 兼容接口）与释义兜底 `CloudGlossFiller`；`PredictConfig` 是 `[predict]` 分节。
 - `crates/qingjian-voice`：云端语音识别，实现 Core 的 `Transcriber`；现在是火山引擎豆包流式语音识别 `VolcengineTranscriber`（WebSocket + rustls，后台线程）。
-- `crates/qingjian-voice-offline`：本机离线语音识别，实现 Core 的 `Transcriber`：sherpa-onnx（运行时加载）跑 SenseVoice，含模型下载、校验、清理；安卓「语音识别」的「本机离线」选项用它。
+- `crates/qingjian-voice-offline`：本机离线语音识别，实现 Core 的 `Transcriber`：sherpa-onnx（运行时加载）跑 SenseVoice / Qwen3-ASR，含模型下载、校验、清理；安卓「语音识别」的「本机离线」选项用它。
 - `crates/qingjian-lm`：整句转换的 bigram 语言模型 `BigramModel`，另有读知意 `zh.ngram` 的 `TrigramModel` 与插值用的 `MixedModel`。
 - `crates/qingjian-neural`：本地神经模型推理，`hanzhang/`（含章字级 Transformer：`CharScorer` 打分、`P2c` 按拼音生成整句）与 `zhiyi/`（知意选词模型）。
 - `crates/qingjian-format`：`.qj` 数据容器（mmap 读、零拷贝视图、写入器、哈希索引）。
@@ -62,6 +62,17 @@ apps/macos/scripts/bundle.sh --install        # mac 壳装到 ~/Library/Input Me
 @docs/contributing.md
 
 交流用中文。
+
+## 语音识别防退化铁律（v0.6.10 实证定稿）
+
+离线语音与语音后处理链路的完整架构、实证参数与踩坑黑名单见 `docs/design/voice-pipeline.md`。以下 6 条红线严禁回退：
+
+1. **先对标再改动 + 必跑真实回归**：禁止拍脑袋调参；任何语音链路改动前须先确认基线，改动后必跑 `qingjian-voice-offline`、`voice_calib`、`voice_lexicon` 与 `real_lm`（真实 `dict.qj`/`lm.qj`）回归，涉及识别层再跑 `qwen3_asr_benchmark`。
+2. **自回归模型（Qwen3-ASR）长窗与停顿底线**：保持 `>= 7.0s` 起切、`>= 900ms` 句末真停顿、桌面 `18s` / 安卓 `12s` 长窗（对应 `max_total_len = 768/512`、`max_new_tokens = 256/160`）与 90 百分位抗脉冲静音裁剪（门限上限 `0.004`）；严禁退回 2.4s/320ms 碎切或 2.2s 阻塞抢跑预览；跨段标点衔接仅在 `CutKind::Forced` 降级强切伪句号，严禁在 `CutKind::Pause` 下误伤普通结句词（如 `了/的/可以`）或正常 `？/！`；未来若加“边说边出字”，必须走独立轻量模型的 Two-Pass 可选开关，不破坏主通路。
+3. **ASR Prompt 热词少而精 + 幻觉无热词重试兜底**：Prompt 上限 `16` 词，优先级固定为 `voice_lexicon` → 显式 `=>` 正词（含带码与无码）→ 无码纯语音热词（双端均最新优先）→ 过滤 LM 高频词后的自学习正词；带码普通打字短语与 `user-words.tsv` 严禁占 Prompt 槽；检出回声幻觉必须无热词重试挽回，严禁直接清空丢弃，且 `is_hotword_echo` 须结合去重计数与时长/前缀异常防误杀。
+4. **后处理纠错防误杀铁律**：显式正词与纯语音热词全量锁定金钟罩（并排除同词库 `wrong` 左侧冲突）、锁定区间统一排序合并、同音滑窗命中原热词整词跳过；多音字主读音门槛保持 `1/16 (6.25%)`（封死极低频次读音、保住常见双读音字）；`user-words.tsv` 须拉黑错词、滤虚词碎片、按权重截断并仅走低信任严格主读音 + 词边界 + LM 守门；`<= 3` 字自学习规则须过 `text_segment` 词边界守门。
+5. **规范顺序与自学习底线**：固定 `标点归一化 → 口语顺滑（开关）→ 版本号 ITN` 且不因空词库短路（保留 `...`/`..`/`...?`/`etc.,`，不吞句末标点与单句回答）；自学习生效阈值统一为 `2` 次（与双端设置页一致），重启保留 `count == 1` 观察条，停用字仅拦虚词碎片防误删实词，`erased_chars == 0` 绝不触发无退格误学。
+6. **双端一致性**：有效字符过滤统一走 `qingjian_core::is_meaningful_voice_text`；Android 远程语音直输走只读 `previewVoice`（严禁调 `commitVoice` 污染手机本地记录）；Android `PhraseBook` 头部新增顺序保持 `set_voice_phrases_newest_first(true)`，设置页 `count_voice_phrases` 与引擎口径一致。
 
 
 ## 猛人输入法发版边界

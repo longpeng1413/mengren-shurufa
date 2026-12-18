@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use super::PageKeys;
 use super::commit_key::{CommitKey, CommitKeys};
 use super::highlight_keys::HighlightKeys;
-use super::{KeyCombo, Modifiers, SwitchKeys};
+use super::{HotkeyKey, KeyCombo, Modifiers, SwitchKeys};
 
 /// 配置文件 `[shortcut]` 分节：前缀模式键（Core 的 [`ModeKeys`]）加壳层的修饰键组合。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +89,7 @@ impl Default for ShortcutConfig {
                 shift: true,
                 ..Modifiers::default()
             },
-            key: 't',
+            key: HotkeyKey::Char('t'),
         };
         #[cfg(any(windows, target_os = "macos"))]
         let translate_selection = KeyCombo::TRANSLATE_DEFAULT;
@@ -117,7 +117,7 @@ impl Default for ShortcutConfig {
                     shift: true,
                     command: false,
                 },
-                key: 'v',
+                key: HotkeyKey::Char('v'),
             },
             toggle_traditional: None,
             commit_candidate: CommitKey::SPACE,
@@ -165,7 +165,7 @@ mod tests {
         let config: ShortcutConfig =
             toml::from_str("toggle_punctuation = 'ctrl+.'\nextra_page_keys = ['[]', ',.', '-=']")
                 .unwrap();
-        assert_eq!(config.toggle_punctuation.unwrap().key, '.');
+        assert_eq!(config.toggle_punctuation.unwrap().key, HotkeyKey::Char('.'));
         for key in ['[', ',', '-'] {
             assert_eq!(config.extra_page_keys.step(key), Some(-1));
         }

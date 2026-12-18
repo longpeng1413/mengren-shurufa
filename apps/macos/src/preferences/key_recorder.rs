@@ -83,10 +83,7 @@ define_class!(
                     .and_then(|c| c.to_string().chars().next())
                     .filter(|c| c.is_ascii_alphanumeric())
                     .map(|c| {
-                        let combo = KeyCombo {
-                            modifiers,
-                            key: c.to_ascii_lowercase(),
-                        };
+                        let combo = KeyCombo::from_char(modifiers, c);
                         (combo.key_string(), combo.label())
                     })
             };

@@ -96,3 +96,16 @@ fn desktop_phrase_saves_keep_synced_group_and_timestamp() {
     assert!(!entry.deleted);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn recording_transitions_emit_suspend_and_resume_signals_cleanly() {
+    use super::recording_suspend_signal;
+
+    // 首次进入录制与切换录制项均发送暂停（刷新后台 15s 自动恢复超时）
+    assert_eq!(recording_suspend_signal(false, true), Some(true));
+    assert_eq!(recording_suspend_signal(true, true), Some(true));
+    // 退出/保存/失焦取消发送恢复
+    assert_eq!(recording_suspend_signal(true, false), Some(false));
+    // 非录制态切页/退出不发送多余通知
+    assert_eq!(recording_suspend_signal(false, false), None);
+}

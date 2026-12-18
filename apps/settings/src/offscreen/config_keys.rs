@@ -250,7 +250,7 @@ fn every_key_the_settings_app_writes_is_read_by_the_ime() {
 #[cfg(windows)]
 #[test]
 fn clipboard_process_reads_the_same_keys() {
-    use qingjian_clipboard::{ClipSettings, Edge, Hotkey};
+    use qingjian_clipboard::{ClipSettings, Edge, Hotkey, HotkeyKey as ClipHotkeyKey};
 
     let mut config = Config::default();
     let text = toml::to_string(&config).unwrap();
@@ -276,7 +276,7 @@ fn clipboard_process_reads_the_same_keys() {
                 shift: true,
                 alt: false,
                 win: false,
-                key: 'k',
+                key: ClipHotkeyKey::Char('k'),
             },
             history_limit: 500,
             paused: true,
@@ -300,4 +300,29 @@ fn clipboard_process_reads_the_same_keys() {
             language: config.general.ui_language.clone(),
         }
     );
+
+    // 裸功能键与单修饰键组合在 Config 与 ClipSettings 之间字节级往返一致
+    config.shortcut.clipboard = "f11".parse().unwrap();
+    config.shortcut.private_input = "f12".parse().unwrap();
+    config.shortcut.private_send = "alt+p".parse().unwrap();
+    let serialized = toml::to_string(&config).unwrap();
+    let roundtrip = ClipSettings::parse(&serialized).unwrap();
+    assert_eq!(
+        roundtrip.hotkey.key_string(),
+        config.shortcut.clipboard.key_string()
+    );
+    assert_eq!(
+        roundtrip.private_hotkey.key_string(),
+        config.shortcut.private_input.key_string()
+    );
+    assert_eq!(
+        roundtrip.private_send_hotkey.key_string(),
+        config.shortcut.private_send.key_string()
+    );
+    assert_eq!(roundtrip.hotkey.key, ClipHotkeyKey::Function(11));
+    assert!(!roundtrip.hotkey.has_modifiers());
+    assert_eq!(roundtrip.private_hotkey.key, ClipHotkeyKey::Function(12));
+    assert!(!roundtrip.private_hotkey.has_modifiers());
+    assert_eq!(roundtrip.private_send_hotkey.key, ClipHotkeyKey::Char('p'));
+    assert!(roundtrip.private_send_hotkey.alt && !roundtrip.private_send_hotkey.control);
 }

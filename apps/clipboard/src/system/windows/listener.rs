@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 
 use bamboo_slip::Waker;
 use qingjian_clipboard::{ClipSettings, Hotkey, WorkArea};
+use qingjian_platform::global_hotkey::{CLIPBOARD_LISTENER_CLASS, WM_APP_SUSPEND_HOTKEYS};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
@@ -23,7 +24,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GW_HWNDNEXT, GWL_EXSTYLE, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetTopWindow, GetWindow, GetWindowLongPtrW,
-    GetWindowThreadProcessId, HWND_MESSAGE, IsWindowVisible, MSG, RegisterClassW,
+    GetWindowThreadProcessId, HWND_MESSAGE, IsWindowVisible, KillTimer, MSG, RegisterClassW,
     RegisterWindowMessageW, SetTimer, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CLIPBOARDUPDATE, WM_COPYDATA, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WM_SETTINGCHANGE,
     WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -31,6 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use super::clipboard::{read_capture, set_owner};
+use super::hotkey::{
+    self, HookGuard, HookSlot, SUSPEND_TIMEOUT, SuspendAction, SuspendState, WM_APP_HOOK_HOTKEY,
+};
 use super::tray::{self, Choice};
 use crate::system::Signal;
 
@@ -46,6 +50,11 @@ const SEND_HOTKEY_ID: i32 = 3;
 const VOICE_CAST_MAGIC: usize = 0x514A_5643;
 
 const WATCH_TIMER: usize = 1;
+
+const SUSPEND_TIMER: usize = 2;
+
+/// 注册剪贴板监听与热键的隐藏消息窗口。
+static LISTENER_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 /// 托盘图标挂的窗口。
 static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -70,6 +79,12 @@ pub struct Watch {
 thread_local! {
     /// 窗口过程拿不到参数，监听线程自己的状态放这里。
     static WATCH: RefCell<Option<(Watch, Option<SystemTime>)>> = const { RefCell::new(None) };
+
+    /// 当前已通过 `RegisterHotKey` 注册的槽位 ID，重配与退出时精确注销。
+    static REGISTERED_HOTKEYS: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+
+    /// 设置页录制快捷键期间临时暂停全局热键的状态。
+    static SUSPEND_STATE: RefCell<SuspendState> = const { RefCell::new(SuspendState::new()) };
 }
 
 pub fn spawn_listener(watch: Watch, sender: Sender<Signal>, waker: Waker) {
@@ -96,9 +111,18 @@ fn modified(path: Option<&PathBuf>) -> Option<SystemTime> {
         .ok()
 }
 
+fn to_platform_key(key: qingjian_clipboard::HotkeyKey) -> qingjian_platform::HotkeyKey {
+    match key {
+        qingjian_clipboard::HotkeyKey::Char(ch) => qingjian_platform::HotkeyKey::Char(ch),
+        qingjian_clipboard::HotkeyKey::Function(number) => {
+            qingjian_platform::HotkeyKey::Function(number)
+        }
+    }
+}
+
 fn binding(hotkey: Hotkey) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     qingjian_platform::global_hotkey::binding(
-        hotkey.key,
+        to_platform_key(hotkey.key),
         hotkey.control,
         hotkey.shift,
         hotkey.alt,
@@ -114,33 +138,108 @@ fn virtual_key(hotkey: Hotkey) -> u32 {
     binding(hotkey).map_or(0, |(_, key)| key)
 }
 
-fn register_id(window: HWND, hotkey: Hotkey, id: i32) {
+fn register_id(window: HWND, hotkey: Hotkey, id: i32, hook_slots: &mut Vec<HookSlot>) {
     let Some((modifiers, key)) = binding(hotkey) else {
         notice("private.hotkey_taken");
         return;
     };
-    if let Err(error) = unsafe { RegisterHotKey(Some(window), id, modifiers | MOD_NOREPEAT, key) } {
-        tracing::warn!(%error, ?hotkey, "clipboard hotkey is taken");
-        notice("private.hotkey_taken");
+    if qingjian_platform::global_hotkey::is_system_reserved_bare_f12(modifiers, key) {
+        hook_slots.push(HookSlot {
+            id,
+            modifiers: modifiers.0,
+            vk: key,
+        });
+        return;
+    }
+    match unsafe { RegisterHotKey(Some(window), id, modifiers | MOD_NOREPEAT, key) } {
+        Ok(()) => REGISTERED_HOTKEYS.with_borrow_mut(|ids| ids.push(id)),
+        Err(error) => {
+            tracing::warn!(%error, ?hotkey, "clipboard hotkey is taken");
+            notice("private.hotkey_taken");
+        }
+    }
+}
+
+fn unregister_native_hotkeys(window: HWND) {
+    let ids = REGISTERED_HOTKEYS.with_borrow_mut(std::mem::take);
+    for id in ids {
+        if let Err(error) = unsafe { UnregisterHotKey(Some(window), id) } {
+            tracing::debug!(%error, id, "unregister clipboard hotkey failed");
+        }
     }
 }
 
 fn register_all(window: HWND, settings: &ClipSettings) {
-    for id in [HOTKEY_ID, PRIVATE_HOTKEY_ID, SEND_HOTKEY_ID] {
-        let _ = unsafe { UnregisterHotKey(Some(window), id) };
-    }
-    register_id(window, settings.hotkey, HOTKEY_ID);
+    unregister_native_hotkeys(window);
+    let mut hook_slots = Vec::new();
+    register_id(window, settings.hotkey, HOTKEY_ID, &mut hook_slots);
     if !equivalent(settings.private_hotkey, settings.hotkey) {
-        register_id(window, settings.private_hotkey, PRIVATE_HOTKEY_ID);
+        register_id(
+            window,
+            settings.private_hotkey,
+            PRIVATE_HOTKEY_ID,
+            &mut hook_slots,
+        );
     }
     if settings.sync_enabled
         && settings.private_send_mode != "off"
         && !equivalent(settings.private_send_hotkey, settings.hotkey)
         && !equivalent(settings.private_send_hotkey, settings.private_hotkey)
     {
-        register_id(window, settings.private_send_hotkey, SEND_HOTKEY_ID);
+        register_id(
+            window,
+            settings.private_send_hotkey,
+            SEND_HOTKEY_ID,
+            &mut hook_slots,
+        );
     } else if settings.sync_enabled && settings.private_send_mode != "off" {
         notice("private.hotkey_taken");
+    }
+    if !hotkey::sync(window, &hook_slots) {
+        notice("private.hotkey_taken");
+    }
+}
+
+fn listener_window(fallback: HWND) -> HWND {
+    let raw = LISTENER_WINDOW.load(Ordering::Relaxed);
+    if raw != 0 {
+        HWND(raw as *mut _)
+    } else {
+        fallback
+    }
+}
+
+fn apply_suspend_action(window: HWND, action: SuspendAction, reason: &'static str) {
+    let target = listener_window(window);
+    match action {
+        SuspendAction::SuspendAndArmTimer => {
+            unregister_native_hotkeys(target);
+            hotkey::uninstall();
+            unsafe {
+                SetTimer(
+                    Some(target),
+                    SUSPEND_TIMER,
+                    SUSPEND_TIMEOUT.as_millis() as u32,
+                    None,
+                );
+            }
+            tracing::info!(reason, "clipboard global hotkeys suspended");
+        }
+        SuspendAction::ResumeAndClearTimer => {
+            if let Err(error) = unsafe { KillTimer(Some(target), SUSPEND_TIMER) } {
+                tracing::debug!(%error, "kill clipboard hotkey suspend timer skipped");
+            }
+            let reregistered = check_config(target);
+            if !reregistered {
+                let current = WATCH
+                    .with_borrow(|state| state.as_ref().map(|(watch, _)| watch.settings.clone()));
+                if let Some(settings) = current {
+                    register_all(target, &settings);
+                }
+            }
+            tracing::info!(reason, "clipboard global hotkeys resumed");
+        }
+        SuspendAction::Noop => {}
     }
 }
 
@@ -168,8 +267,8 @@ fn send_private(manual: bool) {
     }
 }
 
-/// 配置文件变了就读：关了退出，快捷键换了重新注册，别的交给面板。
-fn check_config(window: HWND) {
+/// 配置文件变了就读：关了退出，快捷键换了重新注册，别的交给面板；返回是否已执行重新注册。
+fn check_config(window: HWND) -> bool {
     let changed = WATCH.with_borrow_mut(|state| {
         let (watch, stamp) = state.as_mut()?;
         let now = modified(watch.path.as_ref());
@@ -191,21 +290,29 @@ fn check_config(window: HWND) {
         Some((previous, next.clone()))
     });
     let Some((previous, next)) = changed else {
-        return;
+        return false;
     };
-    if previous.hotkey != next.hotkey
+    let hotkeys_changed = previous.hotkey != next.hotkey
         || previous.private_send_mode != next.private_send_mode
         || previous.sync_enabled != next.sync_enabled
         || previous.private_hotkey != next.private_hotkey
-        || previous.private_send_hotkey != next.private_send_hotkey
-    {
+        || previous.private_send_hotkey != next.private_send_hotkey;
+    let suspended = SUSPEND_STATE.with_borrow(SuspendState::is_suspended);
+    let reregistered = hotkeys_changed && !suspended;
+    if reregistered {
         register_all(window, &next);
     }
     send(Signal::Settings(next));
+    reregistered
 }
 
-/// 收掉托盘图标再退出，不然图标要等鼠标划过才消失。
+/// 收掉托盘图标并卸载兜底键盘钩子再退出，不然图标要等鼠标划过才消失。
 fn quit_now() -> ! {
+    let listener = HWND(LISTENER_WINDOW.load(Ordering::Relaxed) as *mut _);
+    if !listener.is_invalid() {
+        unregister_native_hotkeys(listener);
+    }
+    hotkey::uninstall();
     super::private::lock();
     let icon = HWND(TRAY_WINDOW.load(Ordering::Relaxed) as *mut _);
     if !icon.is_invalid() {
@@ -250,7 +357,9 @@ fn write_flag(window: HWND, key: &str, value: bool) {
         return;
     };
     match ClipSettings::write_flag(&path, key, value) {
-        Ok(()) => check_config(window),
+        Ok(()) => {
+            check_config(window);
+        }
         Err(error) => tracing::warn!(%error, key, "cannot write clipboard setting"),
     }
 }
@@ -311,9 +420,10 @@ fn turn_off() {
 }
 
 fn run(watch: Watch) -> windows::core::Result<()> {
+    let _hook_guard = HookGuard;
     unsafe {
         let instance = GetModuleHandleW(None)?;
-        let class = w!("QingjianClipboardListener");
+        let class = CLIPBOARD_LISTENER_CLASS;
         let description = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: instance.into(),
@@ -335,6 +445,7 @@ fn run(watch: Watch) -> windows::core::Result<()> {
             Some(instance.into()),
             None,
         )?;
+        LISTENER_WINDOW.store(window.0 as isize, Ordering::Relaxed);
         // 托盘要真窗口：纯消息窗口弹不了菜单。不显示
         let icon_window = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -467,31 +578,45 @@ unsafe extern "system" fn procedure(
                 LRESULT(0)
             }
             WM_TIMER => {
-                check_config(window);
-                LRESULT(0)
-            }
-            WM_HOTKEY => {
-                let shared = WATCH.with_borrow(|state| {
-                    state.as_ref().is_some_and(|(watch, _)| {
-                        equivalent(watch.settings.private_hotkey, watch.settings.hotkey)
-                    })
-                });
-                if wparam.0 == SEND_HOTKEY_ID as usize {
-                    send_private(true);
-                } else if wparam.0 == PRIVATE_HOTKEY_ID as usize {
-                    super::private::input_current();
-                } else if !shared || !super::private::input() {
-                    send(hotkey_signal());
+                match wparam.0 {
+                    WATCH_TIMER => {
+                        check_config(window);
+                    }
+                    SUSPEND_TIMER => {
+                        let action = SUSPEND_STATE.with_borrow_mut(SuspendState::on_timeout);
+                        apply_suspend_action(window, action, "timeout");
+                    }
+                    _ => {}
                 }
                 LRESULT(0)
             }
+            WM_APP_SUSPEND_HOTKEYS => {
+                let suspend = wparam.0 != 0;
+                let action = SUSPEND_STATE.with_borrow_mut(|state| state.on_request(suspend));
+                apply_suspend_action(
+                    window,
+                    action,
+                    if suspend {
+                        "recording_start"
+                    } else {
+                        "recording_end"
+                    },
+                );
+                LRESULT(0)
+            }
+            WM_HOTKEY | WM_APP_HOOK_HOTKEY => {
+                handle_hotkey(wparam.0);
+                LRESULT(0)
+            }
             0x02B1 => {
+                hotkey::reset_pressed();
                 if apply_wts_session_change(wparam.0, super::private::session_unlocked) {
                     send(Signal::Reconnect);
                 }
                 LRESULT(0)
             }
             0x0218 => {
+                hotkey::reset_pressed();
                 match wparam.0 {
                     4 => super::private::suspend(),
                     7 | 18 => {
@@ -506,6 +631,7 @@ unsafe extern "system" fn procedure(
                 LRESULT(1)
             }
             0x0011 | 0x0016 => {
+                hotkey::reset_pressed();
                 super::private::lock();
                 LRESULT(1)
             }
@@ -517,6 +643,28 @@ unsafe extern "system" fn procedure(
 /// 主题变动时重新读系统设置；消息里的字符串地址不可当作可信内存。
 fn setting_notification(wparam: WPARAM, lparam: LPARAM) -> bool {
     wparam.0 == 0 && lparam.0 as usize >= 0x10000 && (lparam.0 as *const u16).is_aligned()
+}
+
+/// 统一处理原生 `WM_HOTKEY` 与兜底低级钩子 `WM_APP_HOOK_HOTKEY` 的热键分流。
+fn handle_hotkey(id: usize) {
+    let (shared, panel_vk, private_vk) = WATCH.with_borrow(|state| {
+        state.as_ref().map_or((false, None, None), |(watch, _)| {
+            let panel = virtual_key(watch.settings.hotkey);
+            let private = virtual_key(watch.settings.private_hotkey);
+            (
+                equivalent(watch.settings.private_hotkey, watch.settings.hotkey),
+                (panel != 0).then_some(panel),
+                (private != 0).then_some(private),
+            )
+        })
+    });
+    if id == SEND_HOTKEY_ID as usize {
+        send_private(true);
+    } else if id == PRIVATE_HOTKEY_ID as usize {
+        super::private::input_current(private_vk);
+    } else if !shared || !super::private::input(panel_vk) {
+        send(hotkey_signal());
+    }
 }
 
 fn send(signal: Signal) {

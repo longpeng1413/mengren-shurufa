@@ -10,8 +10,8 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::core::{GUID, Result};
 
-use qingjian_ipc::KeyCombo;
 use qingjian_ipc::protocol::{KeyEvent, KeyModifiers};
+use qingjian_ipc::{HotkeyKey, KeyCombo};
 
 use crate::com::log::log;
 
@@ -298,12 +298,12 @@ pub(crate) fn unregister(keystroke: &ITfKeystrokeMgr, guid: &GUID, combo: KeyCom
     let _ = unsafe { keystroke.UnpreserveKey(guid, &key) };
 }
 
-/// 保留键命中时喂给 Server 的按键：Router 按字符 + 物理修饰键与配置比对。
+/// 保留键命中时喂给 Server 的按键：Router 按主键 + 物理修饰键与配置比对。
 pub(crate) fn key_event(combo: KeyCombo, english_mode: bool) -> KeyEvent {
     let m = combo.modifiers;
     KeyEvent::new(
         virtual_key(combo),
-        Some(combo.key),
+        combo.char_key(),
         KeyModifiers {
             ctrl: m.control,
             shift: m.shift,
@@ -330,10 +330,10 @@ pub(crate) fn unregister_punctuation(keystroke: &ITfKeystrokeMgr, combo: KeyComb
 }
 
 fn virtual_key(combo: KeyCombo) -> u32 {
-    if combo.key == '.' {
-        u32::from(VK_OEM_PERIOD.0)
-    } else {
-        combo.key.to_ascii_uppercase() as u32
+    match combo.key {
+        HotkeyKey::Char('.') => u32::from(VK_OEM_PERIOD.0),
+        HotkeyKey::Char(key) => key.to_ascii_uppercase() as u32,
+        HotkeyKey::Function(number) => 0x6F + u32::from(number),
     }
 }
 
@@ -350,6 +350,12 @@ mod tests {
         assert_eq!(key.uVKey, u32::from(VK_OEM_PERIOD.0));
         assert_eq!(key.uModifiers, TF_MOD_CONTROL | TF_MOD_SHIFT);
         assert_eq!(preserved_key("ctrl+t".parse().unwrap()).uVKey, b'T' as u32);
+        let f11 = preserved_key("ctrl+f11".parse().unwrap());
+        assert_eq!(f11.uVKey, 0x7A);
+        assert_eq!(f11.uModifiers, TF_MOD_CONTROL);
+        let f12 = preserved_key("f12".parse().unwrap());
+        assert_eq!(f12.uVKey, 0x7B);
+        assert_eq!(f12.uModifiers, 0);
     }
 
     #[test]

@@ -82,6 +82,6 @@ impl Settings {
             );
             self.write("shortcut", "commit_raw", defaults.commit_raw.key_string());
         }
-        self.recording = None;
+        self.set_recording(None);
     }
 }

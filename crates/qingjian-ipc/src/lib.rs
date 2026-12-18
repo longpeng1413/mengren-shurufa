@@ -23,7 +23,7 @@ pub use candidate::{
     PartOfSpeech, Sense, Translation, UnknownLanguage, UnknownPartOfSpeech, furigana,
 };
 pub use config::{
-    Appearance, KeyCombo, LayoutMode, Modifiers, PreeditMode, SwitchKey, SwitchKeys,
+    Appearance, HotkeyKey, KeyCombo, LayoutMode, Modifiers, PreeditMode, SwitchKey, SwitchKeys,
     ThirdInputMethod,
 };
 pub use marked::{MarkedKind, MarkedSegment};

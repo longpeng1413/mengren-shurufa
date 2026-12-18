@@ -1,7 +1,7 @@
 //! 录快捷键：哪几项能录、按下的键能不能用（缺修饰键、跟别的撞了），以及各平台给人看的写法。
 
 use bamboo_slip::{KeyCode, KeyPress};
-use qingjian_platform::{CommitKey, Config, KeyCombo, Modifiers};
+use qingjian_platform::{CommitKey, Config, HotkeyKey, KeyCombo, Modifiers};
 
 use crate::i18n::{tr, tr_args};
 use crate::support::Feature;
@@ -87,10 +87,10 @@ impl Shortcut {
     pub fn prompt(self) -> &'static str {
         match self {
             Self::Translation | Self::TranslationSecond => tr("shortcut.prompt_digit"),
-            Self::TranslateSelection
-            | Self::Predict
-            | Self::TranslatePanel
-            | Self::Voice
+            Self::TranslateSelection | Self::Predict | Self::TranslatePanel => {
+                tr("shortcut.prompt_combo")
+            }
+            Self::Voice
             | Self::Translator
             | Self::Clipboard
             | Self::PrivateInput
@@ -228,35 +228,40 @@ impl Shortcut {
             | Self::Clipboard
             | Self::PrivateInput
             | Self::PrivateSend => {
+                const MAX_FUNCTION_KEY: u8 = if cfg!(target_os = "macos") { 20 } else { 24 };
                 let key = match &press.key {
-                    KeyCode::Character(text) => single(text)
-                        .map(|key| {
-                            if ('！'..='～').contains(&key) {
-                                char::from_u32(u32::from(key) - 0xFEE0).unwrap_or(key)
-                            } else {
-                                key
-                            }
-                        })
-                        .filter(char::is_ascii_graphic),
-                    _ => None,
-                }
-                .ok_or(tr("shortcut.need_global"))?;
-                // 全局生效：只按一个修饰键的组合（Ctrl + V 这类）一占，所有程序里都用不了了
-                let held = [
-                    modifiers.control,
-                    modifiers.shift,
-                    modifiers.option,
-                    modifiers.command,
-                ];
-                if held.iter().filter(|on| **on).count() < 2 {
-                    return Err(tr("shortcut.need_two_modifiers").to_owned());
-                }
-                #[cfg(windows)]
-                let key = qingjian_platform::global_hotkey::recorded_key(key, modifiers.shift);
-                let combo = KeyCombo {
-                    modifiers,
-                    key: key.to_ascii_lowercase(),
+                    KeyCode::Function(number) if (1..=MAX_FUNCTION_KEY).contains(number) => {
+                        HotkeyKey::Function(*number)
+                    }
+                    KeyCode::Character(text) => {
+                        let ch = single(text)
+                            .map(|key| {
+                                if ('！'..='～').contains(&key) {
+                                    char::from_u32(u32::from(key) - 0xFEE0).unwrap_or(key)
+                                } else {
+                                    key
+                                }
+                            })
+                            .filter(char::is_ascii_graphic)
+                            .ok_or_else(|| tr("shortcut.need_global").to_owned())?;
+                        // 字符键至少需要一个修饰键，防止误锁普通打字键
+                        if modifiers.is_empty() {
+                            return Err(tr("shortcut.need_modifier").to_owned());
+                        }
+                        let normalized = HotkeyKey::Char(ch);
+                        #[cfg(windows)]
+                        let normalized = qingjian_platform::global_hotkey::recorded_key(
+                            normalized,
+                            modifiers.shift,
+                        );
+                        match normalized {
+                            HotkeyKey::Char(key) => HotkeyKey::char(key),
+                            HotkeyKey::Function(number) => HotkeyKey::Function(number),
+                        }
+                    }
+                    _ => return Err(tr("shortcut.need_global").to_owned()),
                 };
+                let combo = KeyCombo { modifiers, key };
                 for other in [
                     Self::TranslateSelection,
                     Self::Predict,
@@ -306,17 +311,13 @@ impl Shortcut {
                 if modifiers.is_empty() {
                     return Err(tr("shortcut.need_modifier").to_owned());
                 }
-                let combo = KeyCombo {
-                    modifiers,
-                    key: key.to_ascii_lowercase(),
-                };
-                if Feature::Clipboard.here()
-                    && (same_combo(config.shortcut.clipboard, combo)
-                        || same_combo(config.shortcut.private_input, combo)
-                        || same_combo(config.shortcut.private_send, combo))
-                {
-                    let other = Self::Clipboard.title();
-                    return Err(tr_args("shortcut.clash", &[("other", &other)]));
+                let combo = KeyCombo::from_char(modifiers, key);
+                if Feature::Clipboard.here() {
+                    for other in [Self::Clipboard, Self::PrivateInput, Self::PrivateSend] {
+                        if same_combo(other.combo(config), combo) {
+                            return Err(tr_args("shortcut.clash", &[("other", &other.title())]));
+                        }
+                    }
                 }
                 if Feature::Voice.here() {
                     for (other, configured) in [
@@ -424,7 +425,10 @@ fn digits(modifiers: Modifiers) -> String {
 }
 
 fn combo_label(combo: KeyCombo) -> String {
-    let key = combo.key.to_ascii_uppercase();
+    let key = combo.key.label();
+    if combo.modifiers.is_empty() {
+        return key;
+    }
     if cfg!(target_os = "macos") {
         format!("{}{key}", modifiers_label(combo.modifiers))
     } else {

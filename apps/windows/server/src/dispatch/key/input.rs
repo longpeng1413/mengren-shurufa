@@ -3,7 +3,7 @@
 use qingjian_core::candidate::arrows::{self, Arrow, ArrowAction, Focus};
 use qingjian_core::{CandidateKind, QUESTION_PREFIX, punctuation};
 use qingjian_platform::protocol::KeyEvent;
-use qingjian_platform::{CommitRoute, HighlightKeys, NumpadDigit};
+use qingjian_platform::{CommitRoute, HighlightKeys, HotkeyKey, NumpadDigit};
 
 use super::{Effect, codes, with_prefix};
 use crate::dispatch::Router;
@@ -25,7 +25,7 @@ impl Router {
             };
         }
         if self.config.toggle_traditional.is_some_and(|combo| {
-            event.virtual_key == combo.key.to_ascii_uppercase() as u32
+            event.virtual_key == combo_virtual_key(combo.key)
                 && event.modifiers.chord() == combo.modifiers.into()
         }) {
             self.toggle_traditional();
@@ -38,12 +38,7 @@ impl Router {
             return effect;
         }
         let combo = self.config.predict;
-        // 句号键是 VK_OEM_PERIOD；ASCII 0x2E 对应 Delete。
-        let key = if combo.key == '.' {
-            0xBE
-        } else {
-            combo.key.to_ascii_uppercase() as u32
-        };
+        let key = combo_virtual_key(combo.key);
         if self.composing()
             && self.config.cloud_enabled
             && self.engine.prediction_enabled()
@@ -627,5 +622,14 @@ impl Router {
         } else {
             self.move_highlight(delta);
         }
+    }
+}
+
+/// 快捷键主键到 Windows 虚拟键码（句号用 `VK_OEM_PERIOD`，避免与 `0x2E` Delete 冲突）。
+fn combo_virtual_key(key: HotkeyKey) -> u32 {
+    match key {
+        HotkeyKey::Char('.') => 0xBE,
+        HotkeyKey::Char(ch) => ch.to_ascii_uppercase() as u32,
+        HotkeyKey::Function(number) => 0x6F + u32::from(number),
     }
 }

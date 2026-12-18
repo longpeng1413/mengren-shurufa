@@ -58,7 +58,17 @@ impl Modifiers {
         command: false,
     };
 
-    pub fn is_empty(&self) -> bool {
+    /// 空修饰键集合（仅用于裸功能键 `F1`–`F24`）。
+    pub const fn empty() -> Self {
+        Self {
+            option: false,
+            shift: false,
+            control: false,
+            command: false,
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
         !(self.option || self.shift || self.control || self.command)
     }
 

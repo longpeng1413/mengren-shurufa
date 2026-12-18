@@ -15,6 +15,9 @@ pub enum KeyCode {
     Backspace,
     Delete,
 
+    /// 功能键 F1–F24，编号为 `1..=24`。
+    Function(u8),
+
     /// 产生字符的键（已按修饰键与键盘布局算好）。
     Character(String),
 }

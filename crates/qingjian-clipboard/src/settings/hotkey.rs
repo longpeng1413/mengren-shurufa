@@ -1,6 +1,10 @@
-//! [`Hotkey`]：呼出面板的组合键及其配置写法。
+//! [`Hotkey`]：呼出面板或私密操作的快捷键及其配置写法。
 
-/// 呼出面板的组合键。
+use std::fmt;
+
+use super::hotkey_key::HotkeyKey;
+
+/// 全局快捷键（修饰键 + 字符/功能键，或无修饰单功能键 `F1`–`F24`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hotkey {
     pub control: bool,
@@ -9,11 +13,11 @@ pub struct Hotkey {
 
     pub alt: bool,
 
-    /// Windows 键。
+    /// Windows 键（macOS 下为 Command 键）。
     pub win: bool,
 
-    /// 字母、数字或可打印 ASCII 符号（字母小写）。
-    pub key: char,
+    /// 主键：可打印 ASCII 字符（字母小写）或功能键 `F1`–`F24`。
+    pub key: HotkeyKey,
 }
 
 impl Hotkey {
@@ -24,7 +28,7 @@ impl Hotkey {
         shift: false,
         alt: true,
         win: false,
-        key: 'v',
+        key: HotkeyKey::Char('v'),
     };
 
     #[cfg(target_os = "macos")]
@@ -33,30 +37,60 @@ impl Hotkey {
         shift: true,
         alt: false,
         win: true,
-        key: 'v',
+        key: HotkeyKey::Char('v'),
     };
 
-    /// 配置的写法：`ctrl+alt+v`，修饰键也认 `control`、`option`、`cmd`、`win`，顺序随意；至少一个修饰键。
+    pub const fn has_modifiers(&self) -> bool {
+        self.control || self.shift || self.alt || self.win
+    }
+
+    /// 配置规范写法，与 `qingjian_ipc::KeyCombo::key_string` 字节级一致。
+    pub fn key_string(&self) -> String {
+        let mut parts = Vec::new();
+        if self.control {
+            parts.push("control");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        if self.alt {
+            parts.push("option");
+        }
+        if self.win {
+            parts.push("command");
+        }
+        if parts.is_empty() {
+            self.key.key_string()
+        } else {
+            format!("{}+{}", parts.join("+"), self.key.key_string())
+        }
+    }
+
+    /// 配置写法：`ctrl+alt+v`、`control+f11` 或裸功能键 `f12`；修饰键顺序随意，字符键至少一个修饰键。
     pub fn parse(text: &str) -> Option<Self> {
         let trimmed = text.trim();
-        let (modifiers, key) = if let Some(prefix) = trimmed.strip_suffix("++") {
+        if !trimmed.contains('+') {
+            let number = HotkeyKey::parse_function(trimmed)?;
+            return Some(Self {
+                control: false,
+                shift: false,
+                alt: false,
+                win: false,
+                key: HotkeyKey::Function(number),
+            });
+        }
+        let (modifiers, key_text) = if let Some(prefix) = trimmed.strip_suffix("++") {
             (prefix, "+")
         } else {
             trimmed.rsplit_once('+')?
         };
-        let mut chars = key.trim().chars();
-        let (Some(key), None) = (chars.next(), chars.next()) else {
-            return None;
-        };
-        if !key.is_ascii_graphic() {
-            return None;
-        }
+        let key = HotkeyKey::parse(key_text)?;
         let mut hotkey = Self {
             control: false,
             shift: false,
             alt: false,
             win: false,
-            key: key.to_ascii_lowercase(),
+            key,
         };
         for token in modifiers
             .split(['+', ' '])
@@ -70,6 +104,12 @@ impl Hotkey {
                 _ => return None,
             }
         }
-        (hotkey.control || hotkey.shift || hotkey.alt || hotkey.win).then_some(hotkey)
+        hotkey.has_modifiers().then_some(hotkey)
+    }
+}
+
+impl fmt::Display for Hotkey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.key_string())
     }
 }

@@ -7,6 +7,7 @@
 //! 4. 提供跨平台共享的有效识别文字判定 [`is_meaningful_voice_text`] 与语音自学习接口。
 
 mod calibrate;
+mod itn;
 mod lexicon;
 mod normalize;
 mod pinyin;

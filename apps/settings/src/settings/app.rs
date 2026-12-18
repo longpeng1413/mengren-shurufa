@@ -59,7 +59,7 @@ impl App for Settings {
                     self.commit(id);
                 }
                 self.page = page;
-                self.recording = None;
+                self.set_recording(None);
                 self.close_phrase();
                 self.remove_armed = None;
                 self.voice_remove_armed = false;
@@ -78,8 +78,8 @@ impl App for Settings {
                 }
             }
             Message::SystemCtrlSpace(on) => self.set_ctrl_space(on),
-            Message::Record(shortcut) => self.recording = Some(shortcut),
-            Message::StopRecording => self.recording = None,
+            Message::Record(shortcut) => self.set_recording(Some(shortcut)),
+            Message::StopRecording => self.set_recording(None),
             Message::Recorded(shortcut, press) => match shortcut.accept(&press, &self.config) {
                 Ok(value) if shortcut.taken(&value, &self.config) => {
                     self.notice = Some((shortcut.title(), tr("shortcut.hotkey_taken").to_owned()));
@@ -90,7 +90,7 @@ impl App for Settings {
                     if shortcut == crate::shortcut::Shortcut::Voice {
                         self.write("voice", "hotkey", "shortcut");
                     }
-                    self.recording = None;
+                    self.set_recording(None);
                 }
                 Err(reason) => self.notice = Some((shortcut.title(), reason)),
             },
@@ -389,7 +389,10 @@ impl App for Settings {
                     self.spotlight(hit.key);
                 }
             }
-            Message::Quit => return false,
+            Message::Quit => {
+                self.set_recording(None);
+                return false;
+            }
         }
         true
     }
@@ -469,8 +472,13 @@ impl App for Settings {
 
     /// 切回设置窗口时重扫输入方案：用户多半是刚在访达 / 资源管理器里往 `schemes/` 放了方案。
     fn set_active(&mut self, active: bool) {
-        if !active && self.relay_token_visible {
-            self.reset_field(FieldId::RelayToken);
+        if !active {
+            if self.recording.is_some() {
+                self.set_recording(None);
+            }
+            if self.relay_token_visible {
+                self.reset_field(FieldId::RelayToken);
+            }
         }
         if active {
             if let Ok(config) = qingjian_platform::Config::load(&self.path)

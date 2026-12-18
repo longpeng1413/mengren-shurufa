@@ -289,3 +289,43 @@ fn double_tap_right_ctrl_opens_the_translator() {
     shift(&mut s, 18_200, 18_250);
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn bare_f11_and_f12_shortcuts_fire_and_swallow_without_modifiers() {
+    let (work, rx) = channel();
+    let mut s = State {
+        work,
+        voice: VoiceHotkey::Shortcut,
+        hold: Duration::from_millis(400),
+        speak: combo("f11".parse().ok()),
+        translate: combo("f12".parse().ok()),
+        modifiers: 0,
+        pending: None,
+        held_voice: None,
+        swallowed: vec![],
+        mask: false,
+        double_ctrl: false,
+        double_shift: false,
+        tap_press: None,
+        last_tap: None,
+    };
+    let now = Instant::now();
+    // 裸 F12 打开翻译并吞掉按下与抬起，不补发修饰遮罩键
+    assert!(s.key(0x7B, true, false, now));
+    assert!(!s.mask);
+    assert!(s.key(0x7B, false, false, now));
+    assert!(matches!(rx.try_recv(), Ok(Work::OpenTranslator)));
+    // 按住 Ctrl 再按 F12 不命中裸 F12
+    assert!(!s.key(0xA2, true, false, now));
+    assert!(!s.key(0x7B, true, false, now));
+    assert!(!s.key(0x7B, false, false, now));
+    assert!(!s.key(0xA2, false, false, now));
+    assert!(rx.try_recv().is_err());
+    // 裸 F11 按下开始语音、连发吞掉不重复发、抬起结束语音
+    assert!(s.key(0x7A, true, false, now));
+    assert!(s.key(0x7A, true, false, now));
+    assert!(matches!(rx.try_recv(), Ok(Work::VoiceKey { down: true })));
+    assert!(rx.try_recv().is_err());
+    assert!(s.key(0x7A, false, false, now));
+    assert!(matches!(rx.try_recv(), Ok(Work::VoiceKey { down: false })));
+}

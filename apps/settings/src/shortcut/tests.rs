@@ -7,6 +7,10 @@ fn press(key: &str, held: Held) -> KeyPress {
     KeyPress::new(KeyCode::Character(key.to_owned()), held)
 }
 
+fn press_fn(number: u8, held: Held) -> KeyPress {
+    KeyPress::new(KeyCode::Function(number), held)
+}
+
 fn alt() -> Held {
     Held {
         alt: true,
@@ -122,39 +126,135 @@ fn commit_keys_take_space_enter_or_symbols_and_must_not_clash() {
 }
 
 #[test]
-fn clipboard_hotkey_needs_two_modifiers_and_must_not_clash() {
+fn global_hotkeys_accept_bare_function_keys_and_single_modifier_combos() {
     bamboo_slip_i18n::pin_locale("zh-Hans");
     let config = Config::default();
+    let ctrl = Held {
+        control: true,
+        ..Held::default()
+    };
     let ctrl_alt = Held {
         control: true,
         alt: true,
         ..Held::default()
     };
+    // 裸功能键 F11 / F12 全部全局快捷键直接放行
+    for shortcut in [
+        Shortcut::Clipboard,
+        Shortcut::PrivateInput,
+        Shortcut::PrivateSend,
+        Shortcut::Voice,
+        Shortcut::Translator,
+    ] {
+        assert_eq!(
+            shortcut.accept(&press_fn(11, Held::default()), &config),
+            Ok("f11".to_owned()),
+            "{shortcut:?}"
+        );
+        assert_eq!(
+            shortcut.accept(&press_fn(12, Held::default()), &config),
+            Ok("f12".to_owned()),
+            "{shortcut:?}"
+        );
+        assert_eq!(
+            shortcut.accept(&press_fn(11, ctrl), &config),
+            Ok("control+f11".to_owned()),
+            "{shortcut:?}"
+        );
+    }
+    // 单修饰键 + 字母/数字/符号放行；裸字母仍拒绝防锁死打字
+    assert_eq!(
+        Shortcut::PrivateSend.accept(&press("p", alt()), &config),
+        Ok("option+p".to_owned())
+    );
+    assert_eq!(
+        Shortcut::Clipboard.accept(&press("v", ctrl), &config),
+        Ok("control+v".to_owned())
+    );
     assert_eq!(
         Shortcut::Clipboard.accept(&press("K", ctrl_alt), &config),
         Ok("control+option+k".to_owned())
     );
-    for held in [
-        Held::default(),
-        Held {
-            control: true,
-            ..Held::default()
-        },
-        Held {
-            shift: true,
-            ..Held::default()
-        },
-    ] {
-        assert!(
-            Shortcut::Clipboard
-                .accept(&press("v", held), &config)
-                .is_err()
-        );
-    }
+    assert!(
+        Shortcut::Clipboard
+            .accept(&press("a", Held::default()), &config)
+            .is_err()
+    );
+    assert!(
+        Shortcut::PrivateSend
+            .accept(&press("v", Held::default()), &config)
+            .is_err()
+    );
     assert_eq!(
         Shortcut::Clipboard.accept(&press("j", ctrl_alt), &config),
         Err(format!("跟「{}」重复了", Shortcut::Predict.title()))
     );
+    // 裸 F12 在 Windows 上通过低级钩子捕获，不误报系统占用
+    assert!(!Shortcut::PrivateSend.taken("f12", &config));
+}
+
+#[test]
+fn combo_labels_omit_separator_for_bare_function_keys() {
+    let f11: KeyCombo = "f11".parse().unwrap();
+    let f12: KeyCombo = "f12".parse().unwrap();
+    let ctrl_f11: KeyCombo = "control+f11".parse().unwrap();
+    let alt_p: KeyCombo = "alt+p".parse().unwrap();
+    assert_eq!(combo_label(f11), "F11");
+    assert_eq!(combo_label(f12), "F12");
+    if cfg!(target_os = "macos") {
+        assert_eq!(combo_label(ctrl_f11), "⌃F11");
+        assert_eq!(combo_label(alt_p), "⌥P");
+    } else {
+        assert_eq!(combo_label(ctrl_f11), "Ctrl + F11");
+        assert_eq!(combo_label(alt_p), "Alt + P");
+    }
+}
+
+#[test]
+fn function_key_and_reverse_private_shortcut_conflicts_report_exact_title() {
+    bamboo_slip_i18n::pin_locale("zh-Hans");
+    let mut config = Config::default();
+    config.shortcut.private_input = "f11".parse().unwrap();
+    config.shortcut.private_send = "option+p".parse().unwrap();
+
+    // 私密发送不能与私密输入撞 F11
+    assert_eq!(
+        Shortcut::PrivateSend.accept(&press_fn(11, Held::default()), &config),
+        Err(format!("跟「{}」重复了", Shortcut::PrivateInput.title()))
+    );
+    // 剪贴板与私密输入允许共用 F11
+    assert_eq!(
+        Shortcut::Clipboard.accept(&press_fn(11, Held::default()), &config),
+        Ok("f11".to_owned())
+    );
+    // 反向查重：按需 AI 联想撞到私密发送（Alt+P）时，必须报「私密发送快捷键」而不是「呼出剪贴板」
+    if Feature::Clipboard.here() {
+        assert_eq!(
+            Shortcut::Predict.accept(&press("p", alt()), &config),
+            Err(format!("跟「{}」重复了", Shortcut::PrivateSend.title()))
+        );
+    }
+}
+
+#[test]
+fn prompts_match_each_shortcut_validation_rules() {
+    bamboo_slip_i18n::pin_locale("zh-Hans");
+    for combo_only in [
+        Shortcut::TranslateSelection,
+        Shortcut::Predict,
+        Shortcut::TranslatePanel,
+    ] {
+        assert_eq!(combo_only.prompt(), tr("shortcut.prompt_combo"));
+    }
+    for global in [
+        Shortcut::Clipboard,
+        Shortcut::PrivateInput,
+        Shortcut::PrivateSend,
+        Shortcut::Voice,
+        Shortcut::Translator,
+    ] {
+        assert_eq!(global.prompt(), tr("shortcut.prompt_global"));
+    }
 }
 
 #[test]
@@ -188,7 +288,7 @@ fn private_shortcuts_record_symbols_and_detect_physical_key_conflicts() {
         .accept(&press("?", held), &config)
         .unwrap();
     let combo = value.parse::<KeyCombo>().unwrap();
-    assert_eq!(combo.key, '?');
+    assert_eq!(combo.key, HotkeyKey::Char('?'));
     config.shortcut.private_input = combo;
     assert!(
         Shortcut::PrivateSend

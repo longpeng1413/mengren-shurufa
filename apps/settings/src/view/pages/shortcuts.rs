@@ -137,7 +137,7 @@ pub fn shortcuts(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, Rende
             ui,
             page,
             Shortcut::Translator,
-            tr("shortcut.need_two_modifiers"),
+            tr("shortcut.global_hint"),
             false,
         )?);
         rows.push(crate::view::parts::controls::toggle_info(

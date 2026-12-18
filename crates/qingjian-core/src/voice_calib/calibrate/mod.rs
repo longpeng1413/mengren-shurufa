@@ -1,7 +1,8 @@
-//! 语音识别结果两阶段防误杀校准：
-//! 1. 标点归一化 → 口语顺滑（开关）→ 版本号 ITN；
+//! 语音识别结果防误杀校准流水线：
+//! 1. 标点归一化 → 口语顺滑（开关）→ 多点版本号 ITN；
 //! 2. 阶段 A：显式正词全量金钟罩 + 显式替换 + 带词边界守门的自学习替换 + ASCII 专有词规范化 + 锁定区间排序合并；
-//! 3. 阶段 B（[`homophone`]）：同音热词滑动窗口 + 原句词边界护栏 + 整子句语言模型校验。
+//! 3. 阶段 B（[`homophone`]）：同音热词滑动窗口 + 原句词边界护栏 + 整子句语言模型校验 + 锁定区间同步维护；
+//! 4. 阶段 C（[`super::itn`]）：非锁定区间的工业级中文数字 ITN（逆文本正则化）。
 
 mod homophone;
 
@@ -11,6 +12,7 @@ use qingjian_dictionary::Dictionary;
 
 use crate::sentence::{LanguageModel, is_han, segment_clause_spans, splits_segmented_word};
 
+use super::itn::normalize_chinese_numbers;
 use super::lexicon::{MIN_HOTWORD_CHARS, VoiceLexicon};
 use super::normalize::{
     normalize_dotted_versions, normalize_punctuation, strip_colloquial_fillers,
@@ -84,10 +86,15 @@ pub fn calibrate_text(
         &blocked_wrongs,
         config.use_user_words,
     );
-    if hotwords.is_empty() {
-        return after_ascii;
-    }
-    apply_homophone_hotwords(&after_ascii, &locked_ranges, &hotwords, pinyin, lm)
+    let (after_homophone, mut final_locked_ranges) = if hotwords.is_empty() {
+        (after_ascii, locked_ranges)
+    } else {
+        apply_homophone_hotwords(&after_ascii, &locked_ranges, &hotwords, pinyin, lm)
+    };
+    normalize_locked_ranges(&mut final_locked_ranges, after_homophone.len());
+
+    // 阶段 C：仅对非锁定区间执行中文数字 ITN，阶段 A/B 锁定正词与替换结果天然免疫。
+    normalize_chinese_numbers(&after_homophone, &final_locked_ranges, lm)
 }
 
 fn collect_blocked_wrongs<'a>(

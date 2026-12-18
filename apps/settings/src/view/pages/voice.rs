@@ -88,7 +88,7 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
             ui,
             page,
             crate::shortcut::Shortcut::Voice,
-            tr("shortcut.need_two_modifiers"),
+            tr("shortcut.global_hint"),
             false,
         )?);
     }

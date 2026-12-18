@@ -246,7 +246,7 @@ system_text_replacements = true
 # enabled = true    # 是否启用
 
 [shortcut]
-# 呼出剪贴板面板（实验功能，要开着 [clipboard] enabled）；至少两个修饰键加字母、数字或句号。
+# 呼出剪贴板面板（实验功能，要开着 [clipboard] enabled）；支持单按 F1–F24，或至少一个修饰键加字母、数字、符号、功能键。
 # 缺省 Windows 是 "ctrl+alt+v"，macOS 是 "cmd+shift+v"
 # clipboard = "ctrl+alt+v"
 # Windows：切换当前模式的全 / 半角标点；空串禁用，可设为 "ctrl+." 或其他修饰键加字母、数字、句号

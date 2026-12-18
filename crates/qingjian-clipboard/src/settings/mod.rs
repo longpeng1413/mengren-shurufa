@@ -3,6 +3,7 @@
 
 mod file;
 mod hotkey;
+mod hotkey_key;
 
 use std::path::Path;
 
@@ -11,6 +12,7 @@ use crate::error::ClipboardError;
 use file::File;
 
 pub use hotkey::Hotkey;
+pub use hotkey_key::HotkeyKey;
 
 /// 缺省最多留多少条，手改配置时不能超出的范围。
 const DEFAULT_HISTORY_LIMIT: usize = 1000;
@@ -273,7 +275,7 @@ impl ClipSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipSettings, Edge, Hotkey};
+    use super::{ClipSettings, Edge, Hotkey, HotkeyKey};
 
     #[test]
     fn reads_what_the_settings_app_writes() {
@@ -290,7 +292,7 @@ mod tests {
                 shift: true,
                 alt: true,
                 win: false,
-                key: 'k',
+                key: HotkeyKey::Char('k'),
             }
         );
     }
@@ -298,10 +300,35 @@ mod tests {
     #[test]
     fn private_shortcuts_keep_symbols_and_plus_delimiters() {
         let settings = ClipSettings::parse("[shortcut]\nprivate_input = 'ctrl+shift+?'\nprivate_send = 'ctrl+alt++'\n[clipboard]\nprivate_send_mode = 'manual'\n").unwrap();
-        assert_eq!(settings.private_hotkey.key, '?');
+        assert_eq!(settings.private_hotkey.key, HotkeyKey::Char('?'));
         assert!(settings.private_hotkey.shift && settings.private_hotkey.control);
-        assert_eq!(settings.private_send_hotkey.key, '+');
+        assert_eq!(settings.private_send_hotkey.key, HotkeyKey::Char('+'));
         assert_eq!(settings.private_send_mode, "manual");
+    }
+
+    #[test]
+    fn private_shortcuts_accept_bare_and_modified_function_keys() {
+        let settings = ClipSettings::parse(
+            "[shortcut]\nclipboard = 'f11'\nprivate_input = 'F12'\nprivate_send = 'ctrl+f12'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            settings.hotkey,
+            Hotkey {
+                control: false,
+                shift: false,
+                alt: false,
+                win: false,
+                key: HotkeyKey::Function(11),
+            }
+        );
+        assert_eq!(settings.hotkey.key_string(), "f11");
+        assert_eq!(settings.private_hotkey.key, HotkeyKey::Function(12));
+        assert!(!settings.private_hotkey.has_modifiers());
+        assert_eq!(settings.private_hotkey.key_string(), "f12");
+        assert_eq!(settings.private_send_hotkey.key, HotkeyKey::Function(12));
+        assert!(settings.private_send_hotkey.control);
+        assert_eq!(settings.private_send_hotkey.key_string(), "control+f12");
     }
 
     #[test]
@@ -321,7 +348,7 @@ mod tests {
             "[general]\npage_size = 5\n[shortcut]\npredict = \"ctrl+alt+j\"\nclipboard = \"win+shift+.\"\n",
         )
         .unwrap();
-        assert_eq!(settings.hotkey.key, '.');
+        assert_eq!(settings.hotkey.key, HotkeyKey::Char('.'));
         assert!(settings.hotkey.win && settings.hotkey.shift);
     }
 
@@ -385,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn hotkey_needs_a_modifier_and_one_key() {
+    fn hotkey_needs_a_modifier_or_function_key() {
         let expected = if cfg!(target_os = "macos") {
             "cmd+shift+v"
         } else {
@@ -393,7 +420,16 @@ mod tests {
         };
         assert_eq!(Hotkey::parse(expected), Some(Hotkey::DEFAULT));
         assert!(Hotkey::parse("ctrl+-").is_some());
-        for bad in ["v", "ctrl+", "ctrl+vv", "hyper+v", "+v"] {
+        assert!(Hotkey::parse("alt+p").is_some());
+        assert!(Hotkey::parse("f1").is_some());
+        assert!(Hotkey::parse("f11").is_some());
+        assert!(Hotkey::parse("F12").is_some());
+        assert!(Hotkey::parse("F24").is_some());
+        assert!(Hotkey::parse("control+f11").is_some());
+        for bad in [
+            "v", "ctrl+", "ctrl+vv", "hyper+v", "+v", "f0", "f01", "f25", "+f12", "ctrl+f0",
+            "ctrl+f25",
+        ] {
             assert_eq!(Hotkey::parse(bad), None, "{bad}");
         }
     }

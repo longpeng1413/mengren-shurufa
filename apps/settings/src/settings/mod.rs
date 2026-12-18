@@ -243,6 +243,19 @@ impl Settings {
             ))
     }
 
+    /// 切换快捷键录制态，并在 Windows 上同步通知后台剪贴板暂停/恢复全局热键，
+    /// 避免录制已绑定的 `F11`/`F12` 时被后台吞键。
+    pub(super) fn set_recording(&mut self, next: Option<Shortcut>) {
+        let was_recording = self.recording.is_some();
+        self.recording = next;
+        if let Some(suspended) = recording_suspend_signal(was_recording, self.recording.is_some()) {
+            #[cfg(windows)]
+            crate::system::hotkey::set_clipboard_hotkeys_suspended(suspended);
+            #[cfg(not(windows))]
+            let _ = suspended;
+        }
+    }
+
     /// 字号框里显示的数：设置里写了用它，没写用主题的。
     pub fn size(&self, kind: SizeKind) -> f32 {
         let general = &self.config.general;
@@ -253,5 +266,25 @@ impl Settings {
         own.get()
             .or_else(|| self.theme(general.theme_id()).theme_size(name))
             .unwrap_or(13.0)
+    }
+}
+
+impl Drop for Settings {
+    fn drop(&mut self) {
+        if self.recording.is_some() {
+            self.set_recording(None);
+        }
+    }
+}
+
+/// 根据录制态迁移决定是否需要向剪贴板发送暂停（`Some(true)`）或恢复（`Some(false)`）通知。
+pub(super) const fn recording_suspend_signal(
+    was_recording: bool,
+    now_recording: bool,
+) -> Option<bool> {
+    match (was_recording, now_recording) {
+        (_, true) => Some(true),
+        (true, false) => Some(false),
+        (false, false) => None,
     }
 }
