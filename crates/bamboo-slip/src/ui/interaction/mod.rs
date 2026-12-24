@@ -24,6 +24,8 @@ pub struct Interaction<M> {
     /// key → 元素下标；同一帧 key 重复时只认第一个。
     index: HashMap<Key, usize>,
 
+    duplicate_keys: usize,
+
     /// 指针位置（根坐标像素）；离开窗口为 `None`。
     pointer: Option<(f32, f32)>,
 
@@ -70,6 +72,7 @@ impl<M> Interaction<M> {
         Self {
             elements: Vec::new(),
             index: HashMap::new(),
+            duplicate_keys: 0,
             pointer: None,
             hovered: Vec::new(),
             pressed: None,
@@ -128,6 +131,10 @@ impl<M> Interaction<M> {
         self.elements.iter().map(|element| element.key)
     }
 
+    pub fn duplicate_key_count(&self) -> usize {
+        self.duplicate_keys
+    }
+
     /// 元素上一帧在根坐标里的矩形（左、上、宽、高，像素）：弹出层定位、测试里找点击位置用。
     pub fn rect(&self, key: Key) -> Option<(f32, f32, f32, f32)> {
         self.element(key).map(Element::rect)
@@ -148,6 +155,7 @@ impl<M> Interaction<M> {
             .collect();
         self.elements.clear();
         self.index.clear();
+        self.duplicate_keys = 0;
         let mut by_node: HashMap<NodeId, usize> = HashMap::new();
         let located = scene.paint_order(root)?;
         let boxes: HashMap<NodeId, (f32, f32, f32, f32)> = located
@@ -165,6 +173,7 @@ impl<M> Interaction<M> {
                     entry.insert(position);
                 }
                 Entry::Occupied(_) => {
+                    self.duplicate_keys += 1;
                     tracing::warn!(?key, "同一帧里 key 重复，命中与状态只认第一个");
                 }
             }

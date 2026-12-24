@@ -78,11 +78,11 @@ pub(crate) fn apply(
     }
     shared.set_preedit(preedit);
     if let Some(InputContext {
-        before: Some(before),
-        ..
+        before, selected, ..
     }) = input
+        && (before.is_some() || selected.is_some())
     {
-        report_surrounding(engine, before);
+        report_surrounding(engine, before, selected);
     }
     report_caret(shared, engine, context, ec);
     Ok(())
@@ -98,14 +98,21 @@ pub(crate) fn report_privacy(engine: &SharedClient, private: bool) {
     }
 }
 
-/// 把光标前文送给 Server；引擎正被别处借着（罕见）就算了，Server 退回会话历史。
-fn report_surrounding(engine: &SharedClient, before: String) {
-    let chars = before.chars().count();
+fn report_surrounding(engine: &SharedClient, before: Option<String>, selected: Option<String>) {
     if let Ok(mut guard) = engine.try_borrow_mut()
         && let Some(client) = guard.as_mut()
     {
-        match client.surrounding(before) {
-            Ok(()) => super::log::log(format_args!("送光标前文 {chars} 字")),
+        let selected = client.supports_v10().then_some(selected).flatten();
+        if before.is_none() && selected.is_none() {
+            return;
+        }
+        let text = before.unwrap_or_default();
+        let chars = text.chars().count();
+        let selected_chars = selected.as_deref().map_or(0, |s| s.chars().count());
+        match client.surrounding(text, selected) {
+            Ok(()) => super::log::log(format_args!(
+                "送光标前文 {chars} 字，选区 {selected_chars} 字"
+            )),
             Err(error) => super::log::log(format_args!("送光标前文失败: {error}")),
         }
     }

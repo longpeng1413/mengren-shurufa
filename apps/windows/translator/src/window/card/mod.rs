@@ -48,7 +48,7 @@ pub(super) const CARD_COMMAND: u32 = windows::Win32::UI::WindowsAndMessaging::WM
 pub(super) const CARD_CLOSE: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 21;
 
 pub(super) const CARD_RESIZE: u32 = CARD_CLOSE + 2;
-pub(super) const CARD_ENGAGE: u32 = CARD_CLOSE + 3;
+pub(super) const CARD_ENGAGE: u32 = CARD_CLOSE + 4;
 
 /// 边框四周多宽算拖边框、标题一栏多高算拖动（96 DPI 下的像素）。
 const EDGE: i32 = 6;
@@ -86,7 +86,6 @@ fn request_resize(hwnd: HWND, manual: bool) {
     };
 }
 
-/// 正在拖卡片边框。
 pub(super) fn sizing() -> bool {
     SIZING.get()
 }
@@ -254,7 +253,7 @@ impl Card {
         }
     }
 
-    /// 用户动了卡片（拖边框、移动、点按钮）：按用户定的大小排，悬停卡片也不再因鼠标走开而收起。
+    /// 用户已主动交互：不再因鼠标移开自动收起悬停卡片。
     pub(super) fn engage(&mut self) {
         self.hover = false;
     }
@@ -273,7 +272,6 @@ impl Card {
         }
     }
 
-    /// 划词翻译刚打开：后台读词表。
     pub(super) fn preload(&mut self) {
         self.words.preload();
     }

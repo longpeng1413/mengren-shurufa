@@ -11,6 +11,7 @@ mod paste;
 pub(crate) mod private;
 mod source;
 mod tray;
+pub(crate) mod voice_asr;
 
 pub(crate) use clipboard::publish_file;
 pub use clipboard::write_payload;

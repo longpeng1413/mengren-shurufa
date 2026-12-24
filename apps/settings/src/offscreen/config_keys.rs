@@ -209,6 +209,11 @@ fn every_key_the_settings_app_writes_is_read_by_the_ime() {
         (FieldId::BaseUrl, "https://example.com/v1"),
         (FieldId::Model, "test-model"),
         (FieldId::ApiKey, "sk-test"),
+        (FieldId::VoiceGeminiModel, "gemini-3.8-flash"),
+        (
+            FieldId::VoiceGeminiBaseUrl,
+            "https://proxy.example.com/gemini",
+        ),
     ] {
         harness.apply(vec![
             Message::Edit(id, Edit::Text(TextInput::Insert(text.to_owned()))),
@@ -325,4 +330,150 @@ fn clipboard_process_reads_the_same_keys() {
     assert!(!roundtrip.private_hotkey.has_modifiers());
     assert_eq!(roundtrip.private_send_hotkey.key, ClipHotkeyKey::Char('p'));
     assert!(roundtrip.private_send_hotkey.alt && !roundtrip.private_send_hotkey.control);
+}
+
+#[test]
+fn all_pages_render_without_duplicate_keys() {
+    use crate::library::Entry;
+    use crate::phrase_editor::PhraseKind;
+    use qingjian_core::CustomPhrase;
+    use qingjian_platform::{
+        PROVIDER_GOOGLE, PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE,
+    };
+
+    let dir =
+        std::env::temp_dir().join(format!("qingjian-settings-dup-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    let _ = std::fs::remove_file(&path);
+    let mut settings = Settings::load(path.clone());
+    let mut text = TextPainter::new(FontLibrary::system("zh-CN").unwrap());
+    settings.setup(&mut text);
+    let mut harness = Harness {
+        settings,
+        interaction: Interaction::new(),
+        text,
+        path,
+        problems: BTreeMap::new(),
+        checked: BTreeMap::new(),
+    };
+
+    let mut failures = Vec::new();
+    let mut check = |label: &str, harness: &mut Harness| {
+        harness.frame();
+        let count = harness.interaction.duplicate_key_count();
+        assert_eq!(count, Ui::new(&harness.interaction).duplicate_key_count());
+        if count > 0 {
+            failures.push(format!("{label}: duplicate_key_count = {count}"));
+        }
+    };
+
+    for page in PageId::ALL {
+        harness.settings.page = page;
+        check(&format!("default/{page:?}"), &mut harness);
+    }
+
+    harness.settings.page = PageId::Voice;
+    for (provider, hotkey) in [
+        (PROVIDER_NONE, "right_alt"),
+        (PROVIDER_OFFLINE, "right_alt"),
+        (PROVIDER_OFFLINE, "shortcut"),
+        (PROVIDER_VOLCENGINE, "shortcut"),
+        (PROVIDER_GOOGLE, "shortcut"),
+    ] {
+        harness.settings.config.voice.provider = provider.to_owned();
+        harness.settings.config.voice.hotkey = hotkey.to_owned();
+        harness.settings.config.voice.api_key =
+            (provider == PROVIDER_VOLCENGINE).then(|| "sk-test-key".to_owned());
+        harness.settings.config.voice.gemini_api_key =
+            (provider == PROVIDER_GOOGLE).then(|| "AIza-test-key".to_owned());
+        check(&format!("voice/{provider}/{hotkey}"), &mut harness);
+    }
+
+    harness.settings.page = PageId::Shortcuts;
+    harness.settings.config.shortcut.translator = Some("ctrl+alt+f".parse().unwrap());
+    check("shortcuts/translator-on", &mut harness);
+    harness.settings.config.shortcut.translator = None;
+    check("shortcuts/translator-off", &mut harness);
+
+    harness.settings.page = PageId::Phrases;
+    harness.settings.config.custom_phrases = vec![
+        CustomPhrase::new("", "语音热词一"),
+        CustomPhrase::new("", "语音热词二"),
+        CustomPhrase::new("", "错词一 => 正词一"),
+        CustomPhrase::new("", "错词二 => 正词二"),
+        CustomPhrase::new("mr", "猛人输入法"),
+        CustomPhrase::new("mr", "猛人"),
+    ];
+    check("phrases/list", &mut harness);
+    harness.settings.update(Message::OpenPhrase(None));
+    check("phrases/dialog-normal", &mut harness);
+    harness
+        .settings
+        .update(Message::SetPhraseKind(PhraseKind::VoiceReplace));
+    check("phrases/dialog-replace", &mut harness);
+    harness.settings.update(Message::ClosePhrase);
+
+    harness.settings.library.dictionaries.push(Entry {
+        stem: "dup-dict-a".to_owned(),
+        name: "同名词库".to_owned(),
+        entries: 100,
+        license: "MIT".to_owned(),
+        broken: false,
+    });
+    harness.settings.library.code_words.push(Entry {
+        stem: "dup-dict-a".to_owned(),
+        name: "同名词库".to_owned(),
+        entries: 200,
+        license: "MIT".to_owned(),
+        broken: false,
+    });
+    harness.settings.page = PageId::Dictionaries;
+    check("dictionaries/same-name", &mut harness);
+
+    harness.settings.library.bundled_codes.push(Entry {
+        stem: "stroke".to_owned(),
+        name: "笔画".to_owned(),
+        entries: 100,
+        license: String::new(),
+        broken: false,
+    });
+    harness.settings.library.codes.push(Entry {
+        stem: "custom-stroke".to_owned(),
+        name: "笔画".to_owned(),
+        entries: 100,
+        license: String::new(),
+        broken: false,
+    });
+    harness.settings.page = PageId::Input;
+    harness.settings.config.aux_code.enabled = true;
+    check("input/same-code-name", &mut harness);
+
+    harness.settings.page = PageId::Experimental;
+    harness.settings.config.clipboard.enabled = true;
+    harness.settings.config.clipboard.sync_enabled = true;
+    harness.settings.config.clipboard.relay_enabled = true;
+    harness.settings.config.clipboard.private_receive = true;
+    harness.settings.config.clipboard.excluded_apps =
+        vec!["Keepass.exe".to_owned(), "1Password.exe".to_owned()];
+    check("experimental/all-enabled", &mut harness);
+
+    harness.settings.page = PageId::Cloud;
+    harness.settings.config.predict.enabled = true;
+    check("cloud/enabled", &mut harness);
+
+    harness.settings.page = PageId::Stats;
+    harness.settings.stats_cloud = true;
+    check("stats/cloud", &mut harness);
+
+    harness.settings.page = PageId::About;
+    harness.settings.sources_open = true;
+    check("about/sources-open", &mut harness);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        failures.is_empty(),
+        "发现重复 key：\n{}",
+        failures.join("\n")
+    );
 }

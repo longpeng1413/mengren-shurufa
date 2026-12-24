@@ -465,3 +465,74 @@ fn choices_generalize_by_reading_key() {
     // 与撤销无关的记录还在：意义 / 上面（两条键）/ 该
     assert_eq!(learner.choice_count(), 4);
 }
+
+#[test]
+fn async_rendered_flush_round_trips_all_tables_and_tracks_mtime() {
+    let dir = std::env::temp_dir().join(format!("qingjian-async-render-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("user.tsv");
+
+    let mut learner = FrequencyLearner::from_path(&path).unwrap();
+    learner.record(&candidate("猛人"));
+    learner.record(&candidate("猛人"));
+    learner.learn_word(
+        "猛人输入",
+        &["meng".into(), "ren".into(), "shu".into(), "ru".into()],
+    );
+    learner.learn_english("MengRen");
+    learner.record_transition(Context::START, "猛人", 1);
+    learner.record_transition(Context::after("猛人"), "输入", 2);
+    learner.record_choice("mr", "mengren", "猛人");
+    learner.demote("mr", "默认");
+    learner.record_typo("mneg", "meng");
+
+    let pause = crate::persist::pause_worker_for_test();
+    learner.flush();
+    assert!(!learner.has_unsaved());
+    let ngram_path = FrequencyLearner::ngram_path(&path);
+    assert!(crate::is_path_pending(&path));
+    assert!(crate::is_path_pending(&ngram_path));
+    assert!(!path.exists());
+    assert!(!ngram_path.exists());
+    drop(pause);
+
+    learner.flush_blocking();
+    assert!(!crate::is_path_pending(&path));
+    assert!(!crate::is_path_pending(&ngram_path));
+    for tracked in [
+        &path,
+        &FrequencyLearner::days_path(&path),
+        &FrequencyLearner::words_path(&path),
+        &FrequencyLearner::english_path(&path),
+        &FrequencyLearner::english_days_path(&path),
+        &ngram_path,
+        &FrequencyLearner::choices_path(&path),
+        &FrequencyLearner::demoted_path(&path),
+        &FrequencyLearner::typos_path(&path),
+        &FrequencyLearner::typos_days_path(&path),
+    ] {
+        let disk_mtime = std::fs::metadata(tracked).unwrap().modified().unwrap();
+        assert_eq!(
+            crate::last_written_mtime(tracked),
+            Some(disk_mtime),
+            "mtime mismatch for {}",
+            tracked.display()
+        );
+    }
+
+    let reloaded = FrequencyLearner::from_path(&path).unwrap();
+    assert_eq!(reloaded.weight("猛人"), 2);
+    assert_eq!(reloaded.word_count(), 1);
+    assert_eq!(
+        reloaded.user_english().unwrap().get("mengren"),
+        Some("MengRen")
+    );
+    assert_eq!(reloaded.user_ngram().unwrap().pair(Some("猛人"), "输入"), 2);
+    assert_eq!(reloaded.choice_weight("mr", "猛人"), 1);
+    assert_eq!(reloaded.choice_weight("mengren", "猛人"), 1);
+    assert_eq!(reloaded.demotion("mr", "默认"), 1);
+    assert_eq!(reloaded.typo_count("mneg", "meng"), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

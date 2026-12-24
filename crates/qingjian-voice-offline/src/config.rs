@@ -1,5 +1,3 @@
-//! 离线识别要用的：模型在哪、引擎库在哪、用几个线程。
-
 use std::path::PathBuf;
 
 use crate::{OfflineError, OfflineModelKind, SpeechModel, library};
@@ -11,12 +9,10 @@ pub struct OfflineConfig {
     /// 引擎库所在目录；`None` 时按库名交给系统找（安卓的库在 APK 里，按名字找即可）。
     pub library_dir: Option<PathBuf>,
 
-    /// 解码线程数。
     pub threads: i32,
 }
 
 impl OfflineConfig {
-    /// 手机端上限 4 线程；桌面端 Qwen3-ASR / FireRed2 解锁至 4~8 线程加速解码。
     pub fn new(model: SpeechModel, library_dir: Option<PathBuf>) -> Self {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let threads = default_threads(model.kind(), cores);
@@ -36,9 +32,12 @@ impl OfflineConfig {
     }
 }
 
-fn default_threads(kind: OfflineModelKind, cores: usize) -> i32 {
-    if cfg!(target_os = "android") {
-        return cores.clamp(1, 4) as i32;
+fn default_threads_for(kind: OfflineModelKind, cores: usize, is_android: bool) -> i32 {
+    if is_android {
+        return match kind {
+            OfflineModelKind::SenseVoice => cores.clamp(1, 2) as i32,
+            OfflineModelKind::Qwen3Asr0_6B => cores.clamp(1, 3) as i32,
+        };
     }
     match kind {
         OfflineModelKind::SenseVoice => cores.clamp(1, 4) as i32,
@@ -46,9 +45,13 @@ fn default_threads(kind: OfflineModelKind, cores: usize) -> i32 {
     }
 }
 
+fn default_threads(kind: OfflineModelKind, cores: usize) -> i32 {
+    default_threads_for(kind, cores, cfg!(target_os = "android"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::default_threads;
+    use super::{default_threads, default_threads_for};
     use crate::OfflineModelKind;
 
     #[test]
@@ -62,5 +65,45 @@ mod tests {
         assert_eq!(default_threads(OfflineModelKind::Qwen3Asr0_6B, 12), 6);
         assert_eq!(default_threads(OfflineModelKind::Qwen3Asr0_6B, 8), 4);
         assert_eq!(default_threads(OfflineModelKind::Qwen3Asr0_6B, 2), 2);
+    }
+
+    #[test]
+    fn thread_mapping_caps_android_threads_by_model() {
+        assert_eq!(
+            default_threads_for(OfflineModelKind::SenseVoice, 8, true),
+            2
+        );
+        assert_eq!(
+            default_threads_for(OfflineModelKind::SenseVoice, 1, true),
+            1
+        );
+        assert_eq!(
+            default_threads_for(OfflineModelKind::Qwen3Asr0_6B, 8, true),
+            3
+        );
+        assert_eq!(
+            default_threads_for(OfflineModelKind::Qwen3Asr0_6B, 2, true),
+            2
+        );
+        assert_eq!(
+            default_threads_for(OfflineModelKind::SenseVoice, 20, false),
+            4
+        );
+        assert_eq!(
+            default_threads_for(OfflineModelKind::Qwen3Asr0_6B, 20, false),
+            8
+        );
+        assert_eq!(
+            default_threads_for(OfflineModelKind::Qwen3Asr0_6B, 12, false),
+            6
+        );
+        assert_eq!(
+            default_threads_for(OfflineModelKind::Qwen3Asr0_6B, 8, false),
+            4
+        );
+        assert_eq!(
+            default_threads_for(OfflineModelKind::Qwen3Asr0_6B, 2, false),
+            2
+        );
     }
 }

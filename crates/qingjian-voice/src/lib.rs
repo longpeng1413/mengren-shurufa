@@ -8,9 +8,17 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::wildcard_imports)
 )]
 
+pub mod audio;
+mod cancel;
 mod error;
+pub mod gemini;
 mod tls;
 pub mod volcengine;
 
+pub use audio::{
+    MAX_PCM16_SAMPLES, PCM16_DPCM_DEFLATE_MAGIC, decode_audio_pcm16, decode_pcm16_dpcm_deflate,
+    encode_audio_16k_lossless, encode_pcm16_dpcm_deflate,
+};
 pub use error::VoiceError;
+pub use gemini::{GeminiConfig, GeminiTranscriber, GeminiTranscriptionMode};
 pub use volcengine::{VolcengineConfig, VolcengineTranscriber};

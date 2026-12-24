@@ -32,6 +32,8 @@ internal object Native {
     /** 日志接到 logcat 并写进 [logDir]，见 [AppLog]。 */
     external fun initLogging(logDir: String)
 
+    external fun initVoiceBenchLog(dir: String)
+
     external fun setVerboseLog(on: Boolean)
 
     /** [level]：0 错误、1 警告、2 信息、其余调试。 */
@@ -153,6 +155,12 @@ internal object Native {
 
     /** 将本机语音文字直输到当前在线的已配对设备，返回送达台数。 */
     external fun clipboardSyncVoiceSend(text: String): Int
+
+    external fun clipboardSyncSeedFlickSymbols(userDir: String, snapshotJson: String): String?
+
+    external fun clipboardSyncUpdateFlickSymbols(userDir: String, snapshotJson: String): Boolean
+
+    external fun clipboardSyncSyncFlickSymbolsNow(): String?
 
     /** 等下一个同步事件（JSON），超时回 null。 */
     external fun clipboardSyncPoll(timeoutMillis: Int): String?
@@ -279,6 +287,8 @@ internal object Native {
 
     /** 后台轻量触发离线模型静默预热（已加载或未配置时零开销返回）。 */
     external fun voiceWarmup()
+
+    external fun voiceTrimMemory(urgent: Boolean, minIdleMs: Long): Boolean
 
     /** Rust 侧识别开始一段；之后交的录音是 [sampleRate] 的单声道 16 位 PCM。 */
     external fun voiceStart(handle: Long, sampleRate: Int)

@@ -34,15 +34,14 @@ pub fn run() -> Result<()> {
                     let mut pid = 0;
                     GetWindowThreadProcessId(hwnd, Some(&mut pid));
                     let _ = AllowSetForegroundWindow(pid);
-                    // 带原文时总是显示并翻译；只按快捷键时在前台就收起；后台预起时已经在跑就什么都不做
                     match (&text, card) {
-                        (Some(text), Some((x, y, hover))) => {
-                            incoming::forward_card(hwnd, x, y, hover, text)
+                        (Some(text), Some((x, y, trigger))) => {
+                            incoming::forward_card(hwnd, x, y, trigger, text)
                         }
                         (Some(text), None) => incoming::forward(hwnd, text),
                         // Server 点了图标却没读到文字：卡片上说明
-                        (None, Some((x, y, hover))) => {
-                            incoming::forward_card(hwnd, x, y, hover, "")
+                        (None, Some((x, y, trigger))) => {
+                            incoming::forward_card(hwnd, x, y, trigger, "")
                         }
                         (None, _) if background => {}
                         (None, _) => {
@@ -81,13 +80,26 @@ pub fn run() -> Result<()> {
             .and_then(|p| Config::load(&p).ok())
             .unwrap_or_default();
         bamboo_slip_i18n::set_locale(cfg.general.ui_locale());
-        // 只弹卡片或后台预起时不开主窗口
         let visible = card.is_none() && !background;
         let mut win = Window::new(cfg, visible)?;
         match (text, card) {
-            (Some(text), Some((x, y, hover))) => win.show_card(x, y, text, hover),
+            (Some(text), Some((x, y, trigger))) => {
+                win.show_card(incoming::CardRequest {
+                    x,
+                    y,
+                    text,
+                    trigger,
+                });
+            }
             (Some(text), None) => win.receive(text),
-            (None, Some((x, y, hover))) => win.show_card(x, y, String::new(), hover),
+            (None, Some((x, y, trigger))) => {
+                win.show_card(incoming::CardRequest {
+                    x,
+                    y,
+                    text: String::new(),
+                    trigger,
+                });
+            }
             (None, None) => {}
         }
         let mut msg = MSG::default();

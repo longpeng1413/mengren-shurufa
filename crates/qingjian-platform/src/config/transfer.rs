@@ -12,12 +12,12 @@ const LOCAL: &[(&str, &str)] = &[
     ("predict", "api_key"),
     ("predict.question", "api_key"),
     ("voice", "api_key"),
+    ("voice", "gemini_api_key"),
     ("predict.youdao", "secret"),
     ("status_bar", "x"),
     ("status_bar", "y"),
 ];
 
-/// 自定义短语的表名。
 const PHRASES: &str = "custom_phrases";
 
 /// 把配置文件的内容变成导出文件：注释与写法照旧，去掉短语、密钥与状态条位置。

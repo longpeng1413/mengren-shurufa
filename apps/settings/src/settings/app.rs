@@ -76,6 +76,9 @@ impl App for Settings {
                 if page == PageId::Vocabulary {
                     self.open_vocabulary();
                 }
+                if page == PageId::Voice {
+                    self.refresh_voice_stats();
+                }
             }
             Message::SystemCtrlSpace(on) => self.set_ctrl_space(on),
             Message::Record(shortcut) => self.set_recording(Some(shortcut)),
@@ -312,11 +315,21 @@ impl App for Settings {
                 }
                 Err(error) => self.notice = Some(("voice", error)),
             },
+            Message::VoiceClearGeminiKey => match self.clear_voice_gemini_key() {
+                Ok(()) => {
+                    self.reset_field(FieldId::VoiceGeminiApiKey);
+                    self.notice = Some(("voice", tr("voice.key_cleared").to_owned()));
+                }
+                Err(error) => self.notice = Some(("voice", error)),
+            },
             Message::Set(section, key, value) => {
                 self.menu = None;
                 self.write(section, key, value);
                 if section == "voice" && key == "offline_model" {
                     self.voice_download.clear_finished();
+                }
+                if section == "voice" && key == "gemini_model" {
+                    self.reset_field(FieldId::VoiceGeminiModel);
                 }
             }
             Message::SetList(section, key, values) => self.write_list(section, key, &values),
@@ -357,6 +370,9 @@ impl App for Settings {
                     self.notice = action.run(&self.path).map(|text| (action.slot(), text));
                     if let Ok(config) = qingjian_platform::Config::load(&self.path) {
                         self.config = config;
+                    }
+                    if matches!(action, Action::ClearVoiceLearned | Action::OpenVoiceLearned) {
+                        self.refresh_voice_stats();
                     }
                 }
             }

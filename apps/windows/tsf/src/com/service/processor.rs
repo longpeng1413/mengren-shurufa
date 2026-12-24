@@ -126,6 +126,8 @@ impl ITfTextInputProcessor_Impl for TextService_Impl {
             }
             self.remove_lang_bar_item();
             self.poll_timer.borrow_mut().take();
+            self.key_tap.reset();
+            self.mode_sync.set(super::mode::ModeSyncState::Synced);
             // 切走输入法时敲了一半的拼音原样落定，再关会话。
             self.commit_pending();
             self.input_settings.set(None);

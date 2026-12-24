@@ -281,9 +281,8 @@ fn learning_data_persists_to_user_dir() {
         session: SESSION,
         event: digit(position as u32 + 1),
     });
-    // 关会话时在工人线程非阻塞入队后台持久化；读盘断言前等待队列栅栏完成写盘。
     router.handle(ClientMessage::CloseSession { session: SESSION });
-    qingjian_learning::flush_blocking();
+    drop(router);
 
     let user = std::fs::read_to_string(user_dir.join("user.tsv")).expect("user.tsv 应已写出");
     assert!(user.contains("你好"), "user.tsv 里应记了「你好」：{user}");

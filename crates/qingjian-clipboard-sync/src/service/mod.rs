@@ -7,6 +7,7 @@ mod tests;
 pub(crate) mod command;
 mod event;
 pub mod files;
+pub mod flick_symbols;
 mod hello;
 mod link;
 mod local_ip;
@@ -22,14 +23,30 @@ mod scan;
 mod sender;
 mod session;
 pub(crate) mod state;
+pub mod voice_asr;
+pub mod voice_bench;
 mod worker;
 
 pub use event::SyncEvent;
+pub use flick_symbols::{
+    FLICK_SYMBOLS_FILE_NAME, FlickSymbolsSnapshot, FlickSymbolsSyncSummary,
+    MAX_FLICK_SYMBOLS_BYTES, reconcile_flick_symbols_file,
+};
 pub use link::{PeerState, PeerStatus};
 pub use options::SyncOptions;
 pub use received_item::ReceivedItem;
-pub use sender::{PrivateSender, VoiceTextSender};
+pub use sender::{PrivateSender, VoiceAsrClient, VoiceTextSender};
 pub use state::Nearby;
+pub use voice_asr::{
+    MAX_VOICE_ASR_AUDIO_BYTES, VoiceAsrEncoding, VoiceAsrError, VoiceAsrHandler, VoiceAsrHeader,
+    VoiceAsrMeasured, VoiceAsrOp, VoiceAsrRequest, VoiceAsrResponse, VoiceAsrServerTiming,
+    VoiceAsrTransportMeta,
+};
+pub use voice_bench::{
+    KEEP_BENCH_RECORDS_AFTER_TRIM, MAX_BENCH_BYTES, MAX_BENCH_RECORDS,
+    TARGET_BENCH_BYTES_AFTER_TRIM, TRIM_CHECK_EVERY_WRITES, VOICE_BENCH_FILE_NAME,
+    VoiceBenchRecord, VoiceRouteKind,
+};
 
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -111,6 +128,7 @@ impl SyncService {
             events,
         ));
         let stop = shared.stop.clone();
+        *lock(&shared.flick_symbols) = flick_symbols::load_state(&options.directory);
         *lock(&shared.files) = files::Policy::load(options.directory);
         shared.sessions.sync_peers(&shared);
         if options.relay.enabled {
@@ -185,6 +203,17 @@ impl SyncService {
 
     pub fn voice_text_sender(&self) -> VoiceTextSender {
         VoiceTextSender(std::sync::Arc::downgrade(&self.shared))
+    }
+
+    pub fn set_voice_asr_handler(&self, handler: Option<VoiceAsrHandler>) {
+        *lock(&self.shared.voice_asr_handler) = handler;
+        self.shared
+            .sessions
+            .broadcast(&self.shared, || session::PeerCmd::RefreshMetadata);
+    }
+
+    pub fn voice_asr_client(&self) -> VoiceAsrClient {
+        VoiceAsrClient(std::sync::Arc::downgrade(&self.shared))
     }
 
     /// 将本地语音识别结果直输到当前在线的已配对设备，不进入剪贴板历史；返回成功送达设备数。
@@ -275,6 +304,7 @@ impl SyncService {
     /// 解除配对。只影响本机名单，对方再连会被拒。
     pub fn unpair(&self, device_id: &str) -> Result<(), SyncError> {
         self.select_file_peer(device_id, false)?;
+        lock(&self.shared.peer_caps).remove(device_id);
         let result = lock(&self.shared.book).remove(device_id);
         self.shared.sessions.sync_peers(&self.shared);
         self.shared.private_vault.clear();

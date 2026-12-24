@@ -161,16 +161,14 @@ impl Router {
                 ]
             })
             .unwrap_or_default();
-        let voice_lexicon_mtimes = dirs
+        let voice_lexicon_mtime = dirs
             .user_root
             .as_deref()
-            .map(|dir| {
-                [
-                    mtime(&qingjian_learning::voice_lexicon_path(dir)),
-                    mtime(&qingjian_learning::voice_learned_path(dir)),
-                ]
-            })
-            .unwrap_or_default();
+            .and_then(|dir| mtime(&qingjian_learning::voice_lexicon_path(dir)));
+        let voice_learned_mtime = dirs
+            .user_root
+            .as_deref()
+            .and_then(|dir| mtime(&qingjian_learning::voice_learned_path(dir)));
         let updates = dirs.user_root.as_deref().map(|dir| {
             qingjian_update::Checker::new(dir.join(UPDATE_STATE_FILE), env!("CARGO_PKG_VERSION"))
         });
@@ -183,7 +181,8 @@ impl Router {
             code_word_files,
             last_mtime,
             phrase_mtimes,
-            voice_lexicon_mtimes,
+            voice_lexicon_mtime,
+            voice_learned_mtime,
             applied_predict: config.predict.clone(),
             applied_dictionaries: config.dictionaries.clone(),
             applied_aux_code: config.aux_code.clone(),
@@ -227,18 +226,29 @@ impl Router {
             return;
         };
         if let Some(dir) = reload.dirs.user_root.as_deref() {
-            let voice_files = [
-                mtime(&qingjian_learning::voice_lexicon_path(dir)),
-                mtime(&qingjian_learning::voice_learned_path(dir)),
-            ];
-            if voice_files != reload.voice_lexicon_mtimes {
-                reload.voice_lexicon_mtimes = voice_files;
+            let lexicon_mtime = mtime(&qingjian_learning::voice_lexicon_path(dir));
+            if lexicon_mtime != reload.voice_lexicon_mtime {
+                reload.voice_lexicon_mtime = lexicon_mtime;
                 self.engine
                     .set_voice_lexicon(qingjian_learning::load_voice_lexicon(dir));
-                self.engine.set_voice_learner(Box::new(
-                    qingjian_learning::VoiceCorrectionStore::open(dir),
-                ));
-                tracing::info!("语音专属词库与自学习表已热加载");
+                tracing::info!("语音专属词库已热加载");
+            }
+            let learned_path = qingjian_learning::voice_learned_path(dir);
+            let learned_mtime = mtime(&learned_path);
+            if learned_mtime != reload.voice_learned_mtime
+                && !qingjian_learning::is_path_pending(&learned_path)
+            {
+                if learned_mtime.is_some()
+                    && learned_mtime == qingjian_learning::last_written_mtime(&learned_path)
+                {
+                    reload.voice_learned_mtime = learned_mtime;
+                } else {
+                    reload.voice_learned_mtime = learned_mtime;
+                    self.engine.set_voice_learner(Box::new(
+                        qingjian_learning::VoiceCorrectionStore::open_without_flush(dir),
+                    ));
+                    tracing::info!("语音自学习表已热加载");
+                }
             }
         }
         let Some(reload) = &mut self.reload else {

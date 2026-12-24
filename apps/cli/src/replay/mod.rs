@@ -82,7 +82,7 @@ pub fn run(
                 report.prediction_pending = true;
             }
             InputLogEntry::Commit(commit) => {
-                // 2026-09-12 以前的日志里壳每次回车 / 失焦都记一条空的原样上屏，不算数
+                // 早期日志里壳每次回车 / 失焦会记空原样上屏，不算数
                 if commit.keys.is_empty() && commit.text.is_empty() {
                     // 那一条对应的是一次回车 / 失焦：上文链照样断，只是不计数
                     report.empty += 1;

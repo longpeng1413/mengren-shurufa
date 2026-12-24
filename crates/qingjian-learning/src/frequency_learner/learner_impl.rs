@@ -302,57 +302,144 @@ impl Learner for FrequencyLearner {
             return;
         }
         self.tick();
+        let now = self.today.get();
+        let half_life = self.half_life_days;
         if self.dirty {
-            let (main, days) = self.render_counts();
+            self.prune_cold_counts(now);
+            let rows: Vec<(String, Decay)> =
+                self.counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
             let days_path = Self::days_path(&path);
-            crate::persist::write_atomic_async(path.clone(), main);
-            crate::persist::write_atomic_async(days_path, days);
+            let write_path = path.clone();
+            crate::persist::run_coalesced_async(
+                path.clone(),
+                Box::new(move || {
+                    let (main, days) = Self::format_counts(rows, now, half_life);
+                    crate::persist::write_atomic_tracked(&write_path, &main);
+                    crate::persist::write_atomic_tracked(&days_path, &days);
+                }),
+            );
             self.dirty = false;
             self.pending_async = true;
         }
         if self.words_dirty {
             let words_path = Self::words_path(&path);
-            let content = self.render_words();
-            crate::persist::write_atomic_async(words_path, content);
+            let rows: Vec<(String, String)> = self
+                .words
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let write_path = words_path.clone();
+            crate::persist::run_coalesced_async(
+                words_path,
+                Box::new(move || {
+                    let content = Self::format_words(&rows);
+                    crate::persist::write_atomic_tracked(&write_path, &content);
+                }),
+            );
             self.words_dirty = false;
             self.pending_async = true;
         }
         if self.english_dirty {
+            self.prune_cold_english(now);
             let english_path = Self::english_path(&path);
             let days_path = Self::english_days_path(&english_path);
-            let (main, days) = self.render_english();
-            crate::persist::write_atomic_async(english_path, main);
-            crate::persist::write_atomic_async(days_path, days);
+            let rows: Vec<(String, String, Decay)> = self
+                .english
+                .iter()
+                .map(|(code, (word, entry))| (code.clone(), word.clone(), *entry))
+                .collect();
+            let write_path = english_path.clone();
+            crate::persist::run_coalesced_async(
+                english_path,
+                Box::new(move || {
+                    let (main, days) = Self::format_english(rows, now, half_life);
+                    crate::persist::write_atomic_tracked(&write_path, &main);
+                    crate::persist::write_atomic_tracked(&days_path, &days);
+                }),
+            );
             self.english_dirty = false;
             self.pending_async = true;
         }
         if self.ngram_dirty {
             let ngram_path = Self::ngram_path(&path);
-            let content = self.render_ngram();
-            crate::persist::write_atomic_async(ngram_path, content);
+            let ngram = self.ngram.clone();
+            let write_path = ngram_path.clone();
+            crate::persist::run_coalesced_async(
+                ngram_path,
+                Box::new(move || {
+                    let content = Self::format_ngram(&ngram);
+                    crate::persist::write_atomic_tracked(&write_path, &content);
+                }),
+            );
             self.ngram_dirty = false;
             self.pending_async = true;
         }
         if self.choices_dirty {
             let choices_path = Self::choices_path(&path);
-            let content = self.render_choices();
-            crate::persist::write_atomic_async(choices_path, content);
+            let rows: Vec<(String, String, u32)> = self
+                .choices
+                .iter()
+                .flat_map(|(input, texts)| {
+                    texts
+                        .iter()
+                        .map(move |(text, count)| (input.clone(), text.clone(), *count))
+                })
+                .collect();
+            let write_path = choices_path.clone();
+            crate::persist::run_coalesced_async(
+                choices_path,
+                Box::new(move || {
+                    let content = Self::format_choices(rows);
+                    crate::persist::write_atomic_tracked(&write_path, &content);
+                }),
+            );
             self.choices_dirty = false;
             self.pending_async = true;
         }
         if self.demoted_dirty {
             let demoted_path = Self::demoted_path(&path);
-            let content = self.render_demoted();
-            crate::persist::write_atomic_async(demoted_path, content);
+            let rows: Vec<(String, String, u32)> = self
+                .demoted
+                .iter()
+                .flat_map(|(input, texts)| {
+                    texts
+                        .iter()
+                        .map(move |(text, count)| (input.clone(), text.clone(), *count))
+                })
+                .collect();
+            let write_path = demoted_path.clone();
+            crate::persist::run_coalesced_async(
+                demoted_path,
+                Box::new(move || {
+                    let content = Self::format_demoted(rows);
+                    crate::persist::write_atomic_tracked(&write_path, &content);
+                }),
+            );
             self.demoted_dirty = false;
             self.pending_async = true;
         }
         if self.typos_dirty {
+            self.prune_cold_typos(now);
             let typos_path = Self::typos_path(&path);
             let days_path = Self::typos_days_path(&typos_path);
-            let (main, days) = self.render_typos();
-            crate::persist::write_atomic_async(typos_path, main);
-            crate::persist::write_atomic_async(days_path, days);
+            let rows: Vec<(String, String, Decay)> = self
+                .typos
+                .iter()
+                .flat_map(|(typed, intended)| {
+                    intended
+                        .iter()
+                        .map(move |(syllable, entry)| (typed.clone(), syllable.clone(), *entry))
+                })
+                .collect();
+            let write_path = typos_path.clone();
+            crate::persist::run_coalesced_async(
+                typos_path,
+                Box::new(move || {
+                    let (main, days) = Self::format_typos(rows, now, half_life);
+                    crate::persist::write_atomic_tracked(&write_path, &main);
+                    crate::persist::write_atomic_tracked(&days_path, &days);
+                }),
+            );
             self.typos_dirty = false;
             self.pending_async = true;
         }

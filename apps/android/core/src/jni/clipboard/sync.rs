@@ -12,7 +12,8 @@ use ::jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring};
 use qingjian_clipboard_sync::default_name::default_device_name;
 use qingjian_clipboard_sync::discovery::Found;
 use qingjian_clipboard_sync::{
-    Identity, PeerStatus, RecordKind, Replica, SyncEvent, SyncOptions, SyncService,
+    FlickSymbolsSnapshot, Identity, PeerStatus, RecordKind, Replica, SyncEvent, SyncOptions,
+    SyncService, reconcile_flick_symbols_file,
 };
 use serde_json::json;
 
@@ -178,6 +179,12 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncPr
 
 pub(super) fn running() -> MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn voice_asr_client() -> Option<qingjian_clipboard_sync::VoiceAsrClient> {
+    running()
+        .as_ref()
+        .map(|running| running.service.voice_asr_client())
 }
 
 fn to_java(env: &JNIEnv, text: &str) -> jstring {
@@ -457,9 +464,133 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncVo
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncSeedFlickSymbols<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    user_dir: JString<'local>,
+    snapshot_json: JString<'local>,
+) -> jstring {
+    crate::jni::jni_guard(|| {
+        let (Ok(user_dir), Ok(snapshot_json)) = (
+            env.get_string(&user_dir).map(String::from),
+            env.get_string(&snapshot_json).map(String::from),
+        ) else {
+            return std::ptr::null_mut();
+        };
+        let result = catch_unwind(|| {
+            let local: FlickSymbolsSnapshot = serde_json::from_str(&snapshot_json).ok()?;
+            let sync_dir = Path::new(&user_dir).join("clipboard-sync");
+            match reconcile_flick_symbols_file(&sync_dir, &local) {
+                Ok(reconciled) if reconciled.updated_at_ms > local.updated_at_ms => {
+                    serde_json::to_string(&reconciled).ok()
+                }
+                Ok(_) => None,
+                Err(error) => {
+                    tracing::warn!(%error, "cannot seed flick symbols");
+                    None
+                }
+            }
+        });
+        match result {
+            Ok(Some(json)) => to_java(&env, &json),
+            _ => std::ptr::null_mut(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncUpdateFlickSymbols<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    user_dir: JString<'local>,
+    snapshot_json: JString<'local>,
+) -> jboolean {
+    crate::jni::jni_guard(|| {
+        let (Ok(user_dir), Ok(snapshot_json)) = (
+            env.get_string(&user_dir).map(String::from),
+            env.get_string(&snapshot_json).map(String::from),
+        ) else {
+            return JNI_FALSE;
+        };
+        let updated = catch_unwind(|| {
+            let Ok(snapshot) = serde_json::from_str::<FlickSymbolsSnapshot>(&snapshot_json) else {
+                return false;
+            };
+            let guard = running();
+            if let Some(running) = guard.as_ref() {
+                match running.service.update_flick_symbols(snapshot) {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot update flick symbols");
+                        false
+                    }
+                }
+            } else {
+                let sync_dir = Path::new(&user_dir).join("clipboard-sync");
+                match reconcile_flick_symbols_file(&sync_dir, &snapshot) {
+                    Ok(reconciled) => reconciled.updated_at_ms == snapshot.updated_at_ms,
+                    Err(error) => {
+                        tracing::warn!(%error, "cannot persist offline flick symbols");
+                        false
+                    }
+                }
+            }
+        })
+        .unwrap_or(false);
+        if updated { JNI_TRUE } else { JNI_FALSE }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncSyncFlickSymbolsNow<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _this: JObject<'local>,
+) -> jstring {
+    crate::jni::jni_guard(|| {
+        let result = catch_unwind(|| {
+            let guard = running();
+            let service = &guard.as_ref()?.service;
+            let summary = service.sync_flick_symbols_now();
+            let snapshot = service.flick_symbols_snapshot();
+            Some(
+                json!({
+                    "total_peers": summary.total_peers,
+                    "synced_peers": summary.synced_peers,
+                    "unsupported_peers": summary.unsupported_peers,
+                    "offline_peers": summary.offline_peers,
+                    "updated_local": summary.updated_local,
+                    "snapshot": {
+                        "updated_at_ms": snapshot.updated_at_ms,
+                        "overrides": snapshot.overrides,
+                    },
+                })
+                .to_string(),
+            )
+        });
+        match result {
+            Ok(Some(json)) => to_java(&env, &json),
+            _ => std::ptr::null_mut(),
+        }
+    })
+}
+
 fn event_json(event: SyncEvent, reader: Option<&HistoryReplica>) -> serde_json::Value {
     match event {
         SyncEvent::PhrasesReceived { count } => json!({"type":"phrases", "count":count}),
+        SyncEvent::FlickSymbolsReceived { snapshot } => {
+            json!({
+                "type": "flick_symbols",
+                "updated_at_ms": snapshot.updated_at_ms,
+                "overrides": snapshot.overrides,
+            })
+        }
         SyncEvent::VoiceTextReceived { text, .. } => json!({"type":"voice_text", "text": text}),
         SyncEvent::FileReceived {
             path,
@@ -684,8 +815,10 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_clipboardSyncUn
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::event_json;
-    use qingjian_clipboard_sync::SyncEvent;
+    use qingjian_clipboard_sync::{FlickSymbolsSnapshot, SyncEvent};
 
     #[test]
     fn voice_text_received_event_json_includes_text_payload() {
@@ -698,5 +831,25 @@ mod tests {
         );
         assert_eq!(payload["type"], "voice_text");
         assert_eq!(payload["text"], "电脑直输手机文字");
+    }
+
+    #[test]
+    fn flick_symbols_received_event_json_includes_snapshot_payload() {
+        let mut overrides = BTreeMap::new();
+        overrides.insert("a".to_owned(), "@".to_owned());
+        overrides.insert("q".to_owned(), "💡".to_owned());
+        let payload = event_json(
+            SyncEvent::FlickSymbolsReceived {
+                snapshot: FlickSymbolsSnapshot {
+                    updated_at_ms: 1_700_000_000_000,
+                    overrides,
+                },
+            },
+            None,
+        );
+        assert_eq!(payload["type"], "flick_symbols");
+        assert_eq!(payload["updated_at_ms"], 1_700_000_000_000i64);
+        assert_eq!(payload["overrides"]["a"], "@");
+        assert_eq!(payload["overrides"]["q"], "💡");
     }
 }

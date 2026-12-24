@@ -83,7 +83,8 @@ pub use template::TEMPLATE;
 pub use transfer::{export_settings, import_settings};
 pub use update::{UpdateChannel, UpdateConfig};
 pub use voice::{
-    DEFAULT_RESOURCE_ID, OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE, PROVIDER_NONE,
+    DEFAULT_GEMINI_API_KEY_ENV, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, DEFAULT_RESOURCE_ID,
+    OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE, PROVIDER_GOOGLE, PROVIDER_NONE,
     PROVIDER_OFFLINE, PROVIDER_VOLCENGINE, VoiceConfig, VoiceHotkey,
 };
 
@@ -278,6 +279,9 @@ impl Config {
         if let Some(key) = config.voice.resolve_api_key() {
             register(&key);
         }
+        if let Some(key) = config.voice.resolve_gemini_api_key() {
+            register(&key);
+        }
         // 界面语言同理：输入法进程里的候选菜单、提示与设置程序都按这一项
         bamboo_slip_i18n::set_locale(config.general.ui_locale());
         Ok(config)
@@ -375,9 +379,7 @@ fn legacy_appearance(document: &DocumentMut) -> Option<Appearance> {
     Appearance::from_key(value.trim())
 }
 
-/// 写 `appearance` 或 `theme` 时顺手迁移旧写法（2026-09-18 之前外观写在 `theme` 里，旧值是 `old`）：
-/// 外观补写到 `appearance`（写的是 `theme` 时它还没有，不补就丢了），`theme` 还是外观词就换成内置主题，
-/// 两行注释换成模板里的，免得手改配置的人看到「外观」注释下面是 `theme`。迁过之后 `theme` 不再是外观词，不会再迁。
+/// 将旧版写在 `theme` 中的外观词迁移到 `appearance`，并重置 `theme` 为默认主题。
 fn migrate_legacy_theme(document: &mut DocumentMut, old: Appearance) {
     let Some(general) = document
         .get_mut("general")

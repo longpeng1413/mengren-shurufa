@@ -438,6 +438,19 @@ impl Engine {
         self.remember_commit(LastCommit::plain(&raw));
         self.punctuation.note_committed(&raw);
         self.note_text(&raw);
+        if !self.private {
+            let trimmed = raw.trim();
+            let len = trimmed.chars().count();
+            if (2..=12).contains(&len) && trimmed.chars().any(|c| c.is_ascii_alphabetic()) {
+                self.maybe_learn_voice_correction(trimmed);
+            } else if let Some(trace) = &mut self.voice_trace {
+                if trace.is_expired() {
+                    self.voice_trace = None;
+                } else {
+                    trace.clear_replaced_selection();
+                }
+            }
+        }
         self.chain.reset();
         if lead {
             format!("{held} {raw}")

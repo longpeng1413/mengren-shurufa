@@ -1,11 +1,11 @@
 //! 语音活动电平、静音过滤与识别结果有效性判断。
 
 use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use qingjian_platform::windows_text::tr;
 
-use super::Active;
+use super::runtime::{Active, CaptureStartup, CaptureStatus};
 
 /// 录音线程大约每 20 ms 报一次整段原始峰值（见 `audio::POLL_INTERVAL`）。
 pub(super) const LEVEL_BLOCK: Duration = Duration::from_millis(20);
@@ -34,14 +34,34 @@ pub(super) fn meaningful(text: &str) -> bool {
     qingjian_core::is_meaningful_voice_text(text)
 }
 
-/// 录音线程报的中途错误；还没松手线程就退了却没留原因（不该发生）时同样按中断处理。
-pub(super) fn capture_failure(active: &Active) -> Option<String> {
-    match active.capture.failure.as_ref()?.try_recv() {
-        Ok(Err(message)) => Some(message),
-        // 线程退出就会关掉这个通道；松手前就断开说明线程意外结束
-        Err(TryRecvError::Disconnected) if active.finished_at.is_none() => {
-            Some(tr("mic_lost").to_owned())
+pub(super) fn poll_capture_status(active: &mut Active, now: Instant) -> Option<String> {
+    let receiver = active.capture.status.as_ref()?;
+    loop {
+        match receiver.try_recv() {
+            Ok(CaptureStatus::Started) => {
+                active.startup = CaptureStartup::Ready;
+            }
+            Ok(CaptureStatus::Failed(message)) => {
+                return Some(message);
+            }
+            Err(TryRecvError::Empty) => {
+                if let CaptureStartup::Starting { deadline } = active.startup
+                    && active.finished_at.is_none()
+                    && now >= deadline
+                {
+                    return Some(tr("mic_timeout").to_owned());
+                }
+                return None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                if active.finished_at.is_some() {
+                    return None;
+                }
+                return Some(match active.startup {
+                    CaptureStartup::Starting { .. } => tr("mic").to_owned(),
+                    CaptureStartup::Ready => tr("mic_lost").to_owned(),
+                });
+            }
         }
-        _ => None,
     }
 }

@@ -108,3 +108,47 @@ fn panicked_worker_job_releases_fence_and_worker_can_write_again() {
         .recv_timeout(Duration::from_secs(3))
         .expect("continued after panic");
 }
+
+#[test]
+fn pending_status_and_last_written_mtime_track_queue_lifecycle() {
+    let temp = crate::persist::tests::TempDir::new("mtime-track");
+    let path = temp.0.join("tracked.tsv");
+    let queue = PersistQueue::spawn();
+    assert!(!queue.is_path_pending(&path));
+    assert!(queue.last_written_mtime(&path).is_none());
+
+    let pause = queue.pause_for_test();
+    queue.enqueue(path.clone(), FileJob::AtomicWrite("v1\n".to_owned()));
+    assert!(queue.is_path_pending(&path));
+    assert!(queue.last_written_mtime(&path).is_none());
+    drop(pause);
+
+    queue.flush_blocking();
+    assert!(!queue.is_path_pending(&path));
+    let disk_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(queue.last_written_mtime(&path), Some(disk_mtime));
+
+    let (entered, executing) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let write_path = path.clone();
+    queue.enqueue(
+        path.clone(),
+        FileJob::Custom(Box::new(move || {
+            entered.send(()).expect("in flight");
+            blocked
+                .recv_timeout(Duration::from_secs(3))
+                .expect("release");
+            std::fs::write(&write_path, "v2\n").expect("write v2");
+        })),
+    );
+    executing
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker executing");
+    assert!(queue.is_path_pending(&path));
+    release.send(()).expect("release");
+
+    queue.flush_blocking();
+    assert!(!queue.is_path_pending(&path));
+    let updated_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(queue.last_written_mtime(&path), Some(updated_mtime));
+}

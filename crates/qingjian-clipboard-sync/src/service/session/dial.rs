@@ -3,12 +3,13 @@
 use std::net::{SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
+use super::super::flick_symbols::FlickSyncPeerOutcome;
 use super::super::state::Shared;
 use super::super::{LAN_CONNECT_TIMEOUT, PERSISTENT_IO_TIMEOUT, device_id_of, lock};
 use super::client::pull_missing_from_peer;
 use super::{
-    ActiveConn, FRAME_PING, FRAME_PONG, Transport, lan_address, send_full_sync, send_metadata,
-    send_phrases,
+    ActiveConn, FRAME_PING, FRAME_PONG, Transport, lan_address, nearby_lan_address,
+    send_flick_symbols, send_full_sync, send_metadata, send_phrases,
 };
 use crate::channel::{Opening, connect_mode};
 use crate::error::SyncError;
@@ -58,14 +59,25 @@ pub(super) fn open_persistent_fast(
     shared: &Shared,
     peer: &Peer,
 ) -> Result<ActiveConn, (SyncError, bool)> {
-    let lan = lan_address(shared, peer);
+    let relay_ready =
+        lock(&shared.relay).enabled && lock(&shared.relay_peers).contains(&peer.device_id);
+    let known_relay = lock(&shared.routes)
+        .get(&peer.device_id)
+        .copied()
+        .unwrap_or(false);
+    let lan = if let Some(addr) = nearby_lan_address(shared, peer) {
+        Some(addr)
+    } else if known_relay && relay_ready {
+        None
+    } else {
+        lan_address(shared, peer)
+    };
     let mut lan_handshake_rejected = false;
     let channel = if let Some(addr) = lan {
         match dial_lan_persistent(shared, peer, addr) {
             Ok(channel) => Some(channel),
             Err(SyncError::NotPaired) => return Err((SyncError::NotPaired, false)),
             Err(err) => {
-                // 只有明确收到协议/握手错误才视为旧协议拒连；网络 EOF / ConnectionReset 等断线一律继续走中转与快重连
                 if matches!(err, SyncError::Protocol(_) | SyncError::Handshake) {
                     lan_handshake_rejected = true;
                 }
@@ -92,24 +104,34 @@ pub(super) fn open_persistent_fast(
     Ok(ActiveConn::new(channel))
 }
 
-/// 完成新连接上的元数据协商、全量同步、首次拉取与短语对账。
-pub(super) fn finish_persistent_handshake(
+pub(super) fn open_persistent_voice_asr_fast(
     shared: &Shared,
     peer: &Peer,
-    conn: &mut ActiveConn,
-) -> Result<(), (SyncError, bool)> {
+) -> Result<(ActiveConn, u32), (SyncError, bool)> {
+    let mut conn = open_persistent_fast(shared, peer)?;
     let relay = conn.channel.is_relay();
     let started = Instant::now();
-    let capabilities = send_metadata(shared, conn).map_err(|err| {
+    let capabilities = send_metadata(shared, &mut conn).map_err(|err| {
         let rejected = matches!(err, SyncError::Protocol(_) | SyncError::Handshake);
         (err, rejected)
     })?;
-    conn.phrases_v2 = capabilities & crate::service::metadata::CAP_PHRASES_V2 != 0;
+    conn.apply_capabilities(capabilities);
     let rtt = (started.elapsed().as_millis() as u32).clamp(1, 9999);
+    lock(&shared.routes).insert(peer.device_id.clone(), relay);
+    shared.record_link(&peer.device_id, true);
+    Ok((conn, rtt))
+}
+
+pub(super) fn finish_persistent_post_metadata(
+    shared: &Shared,
+    peer: &Peer,
+    conn: &mut ActiveConn,
+    rtt: u32,
+) -> Result<FlickSyncPeerOutcome, (SyncError, bool)> {
+    let relay = conn.channel.is_relay();
     if let Err(err) = send_full_sync(shared, conn) {
         return Err((err, false));
     }
-    // 探测对端是否支持 FRAME_PULL_REQ（旧版仅返回 1 字节 FRAME_PONG，不发送新帧以免断连）
     conn.channel
         .send(&[FRAME_PING])
         .map_err(|err| (err, false))?;
@@ -143,17 +165,41 @@ pub(super) fn finish_persistent_handshake(
         }
     }
     send_phrases(shared, conn).map_err(|err| (err, false))?;
+    let flick_outcome =
+        send_flick_symbols(shared, &peer.device_id, conn, true).map_err(|err| (err, false))?;
     lock(&shared.routes).insert(peer.device_id.clone(), relay);
     shared.record_link(&peer.device_id, true);
     shared.record_metrics(&peer.device_id, Some(rtt), true);
-    Ok(())
+    Ok(flick_outcome)
+}
+
+pub(super) fn finish_persistent_handshake(
+    shared: &Shared,
+    peer: &Peer,
+    conn: &mut ActiveConn,
+) -> Result<(), (SyncError, bool)> {
+    let started = Instant::now();
+    let capabilities = send_metadata(shared, conn).map_err(|err| {
+        let rejected = matches!(err, SyncError::Protocol(_) | SyncError::Handshake);
+        (err, rejected)
+    })?;
+    conn.apply_capabilities(capabilities);
+    let rtt = (started.elapsed().as_millis() as u32).clamp(1, 9999);
+    finish_persistent_post_metadata(shared, peer, conn, rtt).map(|_| ())
+}
+
+pub(super) fn try_connect_persistent_with_flick(
+    shared: &Shared,
+    peer: &Peer,
+) -> Result<(ActiveConn, FlickSyncPeerOutcome), (SyncError, bool)> {
+    let (mut conn, rtt) = open_persistent_voice_asr_fast(shared, peer)?;
+    let flick_outcome = finish_persistent_post_metadata(shared, peer, &mut conn, rtt)?;
+    Ok((conn, flick_outcome))
 }
 
 pub(super) fn try_connect_persistent(
     shared: &Shared,
     peer: &Peer,
 ) -> Result<ActiveConn, (SyncError, bool)> {
-    let mut conn = open_persistent_fast(shared, peer)?;
-    finish_persistent_handshake(shared, peer, &mut conn)?;
-    Ok(conn)
+    try_connect_persistent_with_flick(shared, peer).map(|(conn, _)| conn)
 }

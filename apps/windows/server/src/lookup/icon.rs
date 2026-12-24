@@ -40,7 +40,6 @@ pub(super) const MSG_DOWN: u32 = WM_APP + 1;
 /// 钩子转来的左键松开，参数同 [`MSG_DOWN`]。
 pub(super) const MSG_UP: u32 = WM_APP + 2;
 
-/// 收起图标。
 pub(super) const MSG_HIDE: u32 = WM_APP + 3;
 
 /// 悬停取词方式变了：`wParam` 是编码，见 `hover_code`。
@@ -61,7 +60,9 @@ const FILL: COLORREF = COLORREF(0x00a4_c971);
 const INK: COLORREF = COLORREF(0x001f_1f1f);
 
 /// 翻译窗口程序主窗口的类名：还没起就先在后台起好，点图标时卡片弹得快。
-const TRANSLATOR_CLASS: windows::core::PCWSTR = w!("Mengren.Translator.Window");
+pub(super) const TRANSLATOR_CLASS: windows::core::PCWSTR = w!("Mengren.Translator.Window");
+
+pub(super) const CARD_CLASS: windows::core::PCWSTR = w!("Mengren.Translator.Card");
 
 /// 这些顶层窗口上的拖动不是选文字、悬停也不取词：桌面、任务栏，以及翻译窗口、卡片自己。
 const SKIPPED: [&str; 6] = [
@@ -165,56 +166,53 @@ pub(super) fn spawn() {
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    qingjian_platform::ffi::guard(LRESULT(0), || {
-        match msg {
-            MSG_DOWN => {
-                let (x, y) = unpack(l.0);
-                if !VISIBLE.load(Ordering::Acquire) || !contains(hwnd, x, y) {
-                    hide(hwnd);
-                    with_state(|state| state.down(x, y, w.0 as u32));
-                }
-                LRESULT(0)
-            }
-            MSG_UP => {
-                let (x, y) = unpack(l.0);
-                if with_state(|state| state.up(x, y)).unwrap_or(false) {
-                    show(hwnd, x, y);
-                    with_state(State::prewarm);
-                }
-                LRESULT(0)
-            }
-            MSG_HOVER => {
-                with_state(|state| state.hover(hwnd, w.0));
-                LRESULT(0)
-            }
-            WM_TIMER if w.0 == HOVER_TIMER => {
-                with_state(|state| {
-                    if watch::tick(&mut state.dwell) {
-                        state.prewarm();
-                    }
-                });
-                LRESULT(0)
-            }
-            MSG_HIDE | WM_TIMER => {
+    qingjian_platform::ffi::guard(LRESULT(0), || match msg {
+        MSG_DOWN => {
+            let (x, y) = unpack(l.0);
+            if !VISIBLE.load(Ordering::Acquire) || !contains(hwnd, x, y) {
                 hide(hwnd);
-                LRESULT(0)
+                with_state(|state| state.down(x, y, w.0 as u32));
             }
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            // 鼠标停在图标上就重新计时
-            WM_MOUSEMOVE => {
-                unsafe { SetTimer(Some(hwnd), TIMER, LIFETIME, None) };
-                LRESULT(0)
-            }
-            WM_LBUTTONUP => {
-                click(hwnd);
-                LRESULT(0)
-            }
-            WM_PAINT => {
-                with_state(|state| state.paint(hwnd));
-                LRESULT(0)
-            }
-            _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+            LRESULT(0)
         }
+        MSG_UP => {
+            let (x, y) = unpack(l.0);
+            if with_state(|state| state.up(x, y)).unwrap_or(false) {
+                show(hwnd, x, y);
+                with_state(State::prewarm);
+            }
+            LRESULT(0)
+        }
+        MSG_HOVER => {
+            with_state(|state| state.hover(hwnd, w.0));
+            LRESULT(0)
+        }
+        WM_TIMER if w.0 == HOVER_TIMER => {
+            with_state(|state| {
+                if watch::tick(&mut state.dwell) {
+                    state.prewarm();
+                }
+            });
+            LRESULT(0)
+        }
+        MSG_HIDE | WM_TIMER => {
+            hide(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_MOUSEMOVE => {
+            unsafe { SetTimer(Some(hwnd), TIMER, LIFETIME, None) };
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            click(hwnd);
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            with_state(|state| state.paint(hwnd));
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
     })
 }
 
@@ -226,7 +224,6 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> Option<T> {
 }
 
 impl State {
-    /// 换悬停方式：开着就开采样定时器并预起翻译窗口程序。
     fn hover(&mut self, hwnd: HWND, code: usize) {
         let mode = hover_mode(code);
         if mode == self.dwell.mode() {
@@ -367,7 +364,6 @@ fn show(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-/// 鼠标指针此刻是不是系统的 I 形文字光标。
 fn text_cursor() -> bool {
     let mut info = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,
@@ -418,7 +414,6 @@ fn contains(hwnd: HWND, x: i32, y: i32) -> bool {
     (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y)
 }
 
-/// 屏幕点下的顶层窗口。
 pub(super) fn root_at(x: i32, y: i32) -> HWND {
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }
 }

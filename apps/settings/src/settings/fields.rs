@@ -28,7 +28,9 @@ impl Settings {
             FieldId::YoudaoAppKey => predict.youdao.app_key.clone(),
             FieldId::YoudaoSecret | FieldId::RelayToken => String::new(),
             FieldId::RelayUrl => self.config.clipboard.relay_url.clone(),
-            FieldId::VoiceApiKey => String::new(), // 密钥框总是空的，不显示已存的密钥
+            FieldId::VoiceApiKey | FieldId::VoiceGeminiApiKey => String::new(),
+            FieldId::VoiceGeminiModel => self.config.voice.gemini_model.clone(),
+            FieldId::VoiceGeminiBaseUrl => self.config.voice.gemini_base_url.clone(),
             FieldId::VocabularySearch => String::new(),
             FieldId::PhraseCode
             | FieldId::PhraseWeight
@@ -111,6 +113,24 @@ impl Settings {
                 self.notice = Some(("voice", tr("cloud.bad_key").to_owned()));
             }
             FieldId::VoiceApiKey => match self.save_voice_key(&text) {
+                Ok(()) => self.notice = Some(("voice", tr("voice.key_saved").to_owned())),
+                Err(error) => self.notice = Some(("voice", error)),
+            },
+            FieldId::VoiceGeminiModel => {
+                if !text.is_empty() && text != self.config.voice.gemini_model {
+                    self.write("voice", "gemini_model", text);
+                }
+            }
+            FieldId::VoiceGeminiBaseUrl => {
+                if text != self.config.voice.gemini_base_url {
+                    self.write("voice", "gemini_base_url", text);
+                }
+            }
+            FieldId::VoiceGeminiApiKey if text.is_empty() => {}
+            FieldId::VoiceGeminiApiKey if text.chars().any(|c| !c.is_ascii_graphic()) => {
+                self.notice = Some(("voice", tr("cloud.bad_key").to_owned()));
+            }
+            FieldId::VoiceGeminiApiKey => match self.save_voice_gemini_key(&text) {
                 Ok(()) => self.notice = Some(("voice", tr("voice.key_saved").to_owned())),
                 Err(error) => self.notice = Some(("voice", error)),
             },

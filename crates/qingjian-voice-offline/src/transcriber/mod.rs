@@ -5,6 +5,8 @@ mod running;
 mod segmenter;
 mod session;
 
+pub(crate) use session::transcribe_blocking;
+
 use std::ffi::CString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

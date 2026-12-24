@@ -9,12 +9,15 @@ use qingjian_core::{Transcriber, TranscriptEvent};
 
 use super::VolcengineConfig;
 use super::command::Command;
+use super::hotwords::HotwordCorpus;
 use super::running::Running;
 use super::stream;
 use crate::VoiceError;
 
 pub struct VolcengineTranscriber {
     config: VolcengineConfig,
+
+    corpus: Option<HotwordCorpus>,
 
     current: Option<Running>,
 }
@@ -23,6 +26,7 @@ impl VolcengineTranscriber {
     pub fn new(config: VolcengineConfig) -> Self {
         Self {
             config,
+            corpus: None,
             current: None,
         }
     }
@@ -43,6 +47,7 @@ impl Transcriber for VolcengineTranscriber {
         let cancelled = Arc::new(AtomicBool::new(false));
         let finished = Arc::new(AtomicBool::new(false));
         let config = self.config.clone();
+        let corpus = self.corpus.clone();
         let flag = Arc::clone(&cancelled);
         let done = Arc::clone(&finished);
         let spawned = thread::Builder::new()
@@ -52,6 +57,7 @@ impl Transcriber for VolcengineTranscriber {
                     super::file::run(
                         config,
                         sample_rate,
+                        corpus,
                         command_receiver,
                         event_sender,
                         flag,
@@ -61,6 +67,7 @@ impl Transcriber for VolcengineTranscriber {
                     stream::run(
                         config,
                         sample_rate,
+                        corpus,
                         command_receiver,
                         event_sender,
                         flag,
@@ -120,6 +127,10 @@ impl Transcriber for VolcengineTranscriber {
             }
         }
     }
+
+    fn set_hotwords(&mut self, hotwords: &[String]) {
+        self.corpus = HotwordCorpus::from_raw(hotwords);
+    }
 }
 
 impl Drop for VolcengineTranscriber {
@@ -145,7 +156,6 @@ mod tests {
         let mut transcriber = VolcengineTranscriber::new(VolcengineConfig::new("k", "r"));
         transcriber.current = Some(running);
 
-        // 不消费接收端，连续喂入远超容量的帧，绝不阻塞且只保留有界帧数
         for _ in 0..1000 {
             transcriber.feed(&[1i16; 320]);
         }
@@ -169,5 +179,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("expected fast error for zero sample rate");
+    }
+
+    #[test]
+    fn set_hotwords_updates_and_clears_corpus() {
+        let mut transcriber = VolcengineTranscriber::new(VolcengineConfig::new("k", "r"));
+        assert!(transcriber.corpus.is_none());
+
+        transcriber.set_hotwords(&["猛人输入法".to_owned(), "Qwen3-ASR".to_owned()]);
+        let corpus = transcriber.corpus.as_ref().unwrap();
+        assert!(corpus.as_context_json().contains("猛人输入法"));
+        assert!(corpus.as_context_json().contains("Qwen3-ASR"));
+
+        transcriber.set_hotwords(&[]);
+        assert!(transcriber.corpus.is_none());
     }
 }

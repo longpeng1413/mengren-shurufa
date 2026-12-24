@@ -12,14 +12,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::card::{CARD_CLOSE, CARD_COMMAND, CARD_ENGAGE, CARD_RESIZE};
 use super::speech::{MM_MCINOTIFY, Outcome, VOICE_IN};
-use super::{CARD_IN, EVENTS, SOURCE, STATUS, TEXT_IN, TOGGLE, Window, incoming};
+use super::{
+    CARD_CANCEL_HOVER, CARD_IN, EVENTS, SOURCE, STATUS, TEXT_IN, TOGGLE, Window, incoming,
+};
 
 impl Window {
     pub(super) fn events(&mut self) {
         while let Some((msg, param, extra)) = EVENTS.with_borrow_mut(VecDeque::pop_front) {
             match msg {
                 WM_TIMER => {
-                    // 划词翻译开着时常驻，随时弹卡片；卡片开着时也不退
+                    self.sync_lookup_config(false);
                     if self
                         .hidden
                         .is_some_and(|at| at.elapsed() >= Duration::from_secs(600))
@@ -82,13 +84,17 @@ impl Window {
                     }
                 }
                 CARD_IN => {
-                    if let Some((x, y, text, hover)) = incoming::take_card() {
-                        self.show_card(x, y, text, hover);
+                    if let Some(request) = incoming::take_card() {
+                        self.show_card(request);
                     }
                 }
+                CARD_CANCEL_HOVER => self.cancel_hover_card(param as u32, extra != 0),
                 CARD_COMMAND => self.card_command(param),
                 CARD_CLOSE => self.close_card(),
-                CARD_ENGAGE => self.card.borrow_mut().engage(),
+                CARD_ENGAGE => {
+                    self.hover_state.on_engaged();
+                    self.card.borrow_mut().engage();
+                }
                 CARD_RESIZE => self.card.borrow_mut().resize_visible(param == 0),
                 TOGGLE => unsafe {
                     if param == 1 {

@@ -311,27 +311,35 @@ impl FrequencyLearner {
         self.counts.is_empty()
     }
 
-    pub(super) fn render_counts(&mut self) -> (String, String) {
-        let now = self.today.get();
-        let half_life = self.half_life_days;
-        // 衰减只影响排序权重，记录不清；真要清等冷了一年（`COLD_DAYS`），文件与内存一起
+    pub(super) fn prune_cold_counts(&mut self, now: u64) {
         self.counts
             .retain(|_, entry| now.saturating_sub(entry.last_used) <= decay::COLD_DAYS);
-        let mut rows: Vec<(&String, &Decay)> = self.counts.iter().collect();
+    }
+
+    pub(super) fn format_counts(
+        mut rows: Vec<(String, Decay)>,
+        now: u64,
+        half_life: f64,
+    ) -> (String, String) {
         rows.sort_by(|a, b| {
             b.1.effective(now, half_life)
                 .cmp(&a.1.effective(now, half_life))
-                .then_with(|| a.0.cmp(b.0))
+                .then_with(|| a.0.cmp(&b.0))
         });
         let mut main = String::from("# 青简用户词频：词\\t选择次数\n");
-        for (text, entry) in rows {
-            let _ = writeln!(main, "{text}\t{}", entry.count);
-        }
         let mut days = String::from("# 青简用户词频最近使用日：词\\t天数（unix 天）\n");
-        for (text, entry) in &self.counts {
+        for (text, entry) in &rows {
+            let _ = writeln!(main, "{text}\t{}", entry.count);
             let _ = writeln!(days, "{text}\t{}", entry.last_used);
         }
         (main, days)
+    }
+
+    pub(super) fn render_counts(&mut self) -> (String, String) {
+        let now = self.today.get();
+        self.prune_cold_counts(now);
+        let rows: Vec<(String, Decay)> = self.counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        Self::format_counts(rows, now, self.half_life_days)
     }
 
     pub fn save_to(&mut self, path: impl AsRef<Path>) -> Result<(), LearningError> {

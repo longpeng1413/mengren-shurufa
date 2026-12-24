@@ -237,3 +237,24 @@ fn meaningful_voice_text_blocks_noise_and_orphan_punctuation() {
     assert_eq!(engine.preview_voice("ㄱ."), "");
     assert_eq!(engine.commit_voice("。"), "");
 }
+
+#[test]
+fn regression_learned_ascii_rule_enforces_word_boundaries_case_insensitively() {
+    let mut learner = MemoryVoiceLearner::default();
+    for _ in 0..2 {
+        learner.record_correction("Cloud", "Claude");
+    }
+    let engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    assert_eq!(engine.preview_voice("打开iCloud同步"), "打开iCloud同步");
+    assert_eq!(
+        engine.preview_voice("配置Cloudflare节点"),
+        "配置Cloudflare节点"
+    );
+    assert_eq!(
+        engine.preview_voice("用cloud写代码，再开Cloud，不动iCloud和Cloudflare"),
+        "用Claude写代码，再开Claude，不动iCloud和Cloudflare"
+    );
+}

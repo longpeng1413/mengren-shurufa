@@ -3,6 +3,7 @@ package app.qingjian.inputmethod.keyboard.layout
 
 object FlickSymbols {
     const val PREFIX = "flick_symbol_"
+    const val KEY_UPDATED_AT = "flick_symbols_updated_at"
     const val LETTERS = "qwertyuiopasdfghjklzxcvbnm"
 
     fun valid(value: String): Boolean = value.isNotEmpty() &&

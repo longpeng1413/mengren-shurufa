@@ -22,11 +22,11 @@ pub use fuzzy::{mismatch_count, tolerance};
 pub use kind::PredictionKind;
 pub use policy::PredictionPolicy;
 pub use predictor::{NoPredictor, Predictor};
+pub use qingjian_ipc::SurroundingText;
 pub use question::restates_question;
 pub use request::PredictionRequest;
 pub use response::Prediction;
 pub use script::translation_target;
-pub use qingjian_ipc::SurroundingText;
 
 use super::{
     Engine, MIN_PREDICTION_LETTERS, PREDICTION_CANDIDATE_HINTS, is_raw, query,

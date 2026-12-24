@@ -28,6 +28,13 @@ pub use identity::Identity;
 pub use peers::{Peer, PeerBook};
 pub use record::{Record, RecordKind, Stamp};
 pub use service::{
-    Nearby, PeerState, PeerStatus, PhraseSource, ReceivedItem, SyncEvent, SyncOptions, SyncService,
+    FLICK_SYMBOLS_FILE_NAME, FlickSymbolsSnapshot, FlickSymbolsSyncSummary,
+    KEEP_BENCH_RECORDS_AFTER_TRIM, MAX_BENCH_BYTES, MAX_BENCH_RECORDS, MAX_FLICK_SYMBOLS_BYTES,
+    MAX_VOICE_ASR_AUDIO_BYTES, Nearby, PeerState, PeerStatus, PhraseSource, ReceivedItem,
+    SyncEvent, SyncOptions, SyncService, TARGET_BENCH_BYTES_AFTER_TRIM, TRIM_CHECK_EVERY_WRITES,
+    VOICE_BENCH_FILE_NAME, VoiceAsrClient, VoiceAsrEncoding, VoiceAsrError, VoiceAsrHandler,
+    VoiceAsrHeader, VoiceAsrMeasured, VoiceAsrOp, VoiceAsrRequest, VoiceAsrResponse,
+    VoiceAsrServerTiming, VoiceAsrTransportMeta, VoiceBenchRecord, VoiceRouteKind,
+    reconcile_flick_symbols_file,
 };
 pub use sync::Replica;

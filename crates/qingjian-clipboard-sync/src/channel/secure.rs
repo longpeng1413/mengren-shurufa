@@ -73,6 +73,10 @@ impl<S: Read + Write> SecureChannel<S> {
         &self.remote
     }
 
+    pub(crate) fn stream(&self) -> &S {
+        &self.stream
+    }
+
     pub fn send(&mut self, message: &[u8]) -> Result<(), SyncError> {
         self.send_parts(&[message])
     }

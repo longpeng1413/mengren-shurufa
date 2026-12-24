@@ -12,12 +12,19 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 
 pub(in crate::service) const CAP_PHRASES_V2: u32 = 1;
+pub(in crate::service) const CAP_VOICE_ASR: u32 = 2;
+pub(in crate::service) const CAP_VOICE_ASR_DPCM_DEFLATE: u32 = 4;
+pub(in crate::service) const CAP_FLICK_SYMBOLS: u32 = 8;
 
 pub(in crate::service) fn local_hello(shared: &Shared) -> Result<Vec<u8>, SyncError> {
+    let mut capabilities = CAP_PHRASES_V2 | CAP_FLICK_SYMBOLS;
+    if lock(&shared.voice_asr_handler).is_some() {
+        capabilities |= CAP_VOICE_ASR | CAP_VOICE_ASR_DPCM_DEFLATE;
+    }
     let own = DeviceHello {
         version: 1,
         name: shared.name.clone(),
-        capabilities: CAP_PHRASES_V2,
+        capabilities,
     };
     if !own.valid() {
         return Err(SyncError::Protocol("invalid local device name".into()));
@@ -34,6 +41,7 @@ pub(in crate::service) fn apply_remote_hello(
     if !remote.valid() {
         return Err(SyncError::Protocol("invalid remote device name".into()));
     }
+    lock(&shared.peer_caps).insert(device_id_of(remote_key), remote.capabilities);
     // 只更新仍在名单中的已认证公钥；发现广播或中转路由信息不能改配对显示名。
     let changed = lock(&shared.book).rename(remote_key, &remote.name)?;
     if changed {

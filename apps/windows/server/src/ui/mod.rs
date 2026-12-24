@@ -261,64 +261,68 @@ impl StatusSink for UiHandle {
 
     fn open_download(&self) {
         let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-        let opened = std::process::Command::new("explorer")
-            .arg(qingjian_update::DOWNLOAD_URL)
-            .spawn();
-        if let Err(error) = opened {
-            tracing::warn!(%error, "打开下载页失败");
-        }
+        spawn_detached("qingjian-open-download", || {
+            let opened = std::process::Command::new("explorer")
+                .arg(qingjian_update::DOWNLOAD_URL)
+                .spawn();
+            if let Err(error) = opened {
+                tracing::warn!(%error, "打开下载页失败");
+            }
+        });
     }
 }
 
-/// 起与本 exe 同目录的设置程序。
+fn spawn_detached(name: &str, task: impl FnOnce() + Send + 'static) {
+    if let Err(error) = thread::Builder::new().name(name.to_owned()).spawn(task) {
+        tracing::warn!(%error, thread = name, "cannot spawn background launcher thread");
+    }
+}
+
 pub(crate) fn open_settings() {
     launch_sibling("qingjian-settings.exe");
 }
 
-/// 起与本 exe 同目录的程序。设置程序已开时由新实例把它带到前台，得先把前台权让出去。
 fn launch_sibling(name: &str) {
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    let exe = std::env::current_exe().map(|exe| exe.with_file_name(name));
-    let spawned = exe.and_then(|exe| std::process::Command::new(exe).spawn());
-    if let Err(error) = spawned {
-        tracing::warn!(%error, name, "打开设置程序失败");
-    }
+    let name = name.to_owned();
+    spawn_detached("qingjian-launch-sibling", move || {
+        let exe = std::env::current_exe().map(|exe| exe.with_file_name(&name));
+        let spawned = exe.and_then(|exe| std::process::Command::new(exe).spawn());
+        if let Err(error) = spawned {
+            tracing::warn!(%error, name, "打开程序失败");
+        }
+    });
 }
 
-/// 起翻译窗口并把选中的文字交给它，见 [`launch_translator`]。
 fn launch_translator_with(text: String) {
     launch_translator(&[], Some(text));
 }
 
-/// 起翻译窗口程序：带文字时走 `--stdin`（经管道传，不放命令行：命令行别的进程看得见）。
-/// 窗口已开时新实例把文字转给它后退出。写管道放后台线程，不卡调用方。
-/// 划词翻译的词典卡片加 `--card x,y`，预先起好进程加 `--background`。
 pub fn launch_translator(args: &[String], text: Option<String>) {
     use std::io::Write;
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    let exe = std::env::current_exe().map(|exe| exe.with_file_name("qingjian-translator.exe"));
-    let spawned = exe.and_then(|exe| {
-        let mut command = std::process::Command::new(exe);
-        command.args(args);
-        if text.is_some() {
-            command.arg("--stdin").stdin(std::process::Stdio::piped());
-        }
-        command.spawn()
-    });
-    match spawned {
-        Ok(mut child) => {
-            if let (Some(text), Some(mut stdin)) = (text, child.stdin.take()) {
-                let _ = std::thread::Builder::new()
-                    .name("qingjian-translator-text".to_owned())
-                    .spawn(move || {
-                        if let Err(error) = stdin.write_all(text.as_bytes()) {
-                            tracing::warn!(%error, "cannot pass the selection to the translator");
-                        }
-                    });
+    let args = args.to_vec();
+    spawn_detached("qingjian-launch-translator", move || {
+        let exe = std::env::current_exe().map(|exe| exe.with_file_name("qingjian-translator.exe"));
+        let spawned = exe.and_then(|exe| {
+            let mut command = std::process::Command::new(exe);
+            command.args(&args);
+            if text.is_some() {
+                command.arg("--stdin").stdin(std::process::Stdio::piped());
             }
+            command.spawn()
+        });
+        match spawned {
+            Ok(mut child) => {
+                if let (Some(text), Some(mut stdin)) = (text, child.stdin.take())
+                    && let Err(error) = stdin.write_all(text.as_bytes())
+                {
+                    tracing::warn!(%error, "cannot pass the selection to the translator");
+                }
+            }
+            Err(error) => tracing::warn!(%error, "cannot start the translator"),
         }
-        Err(error) => tracing::warn!(%error, "cannot start the translator"),
-    }
+    });
 }
 
 /// 本进程 exe 的模块句柄（注册窗口类 / 建窗口用）。

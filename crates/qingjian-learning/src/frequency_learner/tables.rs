@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use foldhash::HashMap;
+use qingjian_core::sentence::UserNgram;
 #[cfg(test)]
 use qingjian_core::storage::write_atomic_str;
 use qingjian_dictionary::{Dictionary, WordList};
@@ -71,16 +72,9 @@ impl FrequencyLearner {
             self.english_list = None;
             return;
         }
-        let entries = self
-            .english
-            .iter()
-            .map(|(code, (word, entry))| {
-                (
-                    code.as_str(),
-                    word.as_str(),
-                    self.effective(entry).max(1),
-                )
-            });
+        let entries = self.english.iter().map(|(code, (word, entry))| {
+            (code.as_str(), word.as_str(), self.effective(entry).max(1))
+        });
         match WordList::from_entries(entries) {
             Ok(list) => self.english_list = Some(list),
             Err(error) => tracing::warn!(%error, "个人英文词表重建失败"),
@@ -92,32 +86,44 @@ impl FrequencyLearner {
         self.english.len()
     }
 
-    pub(super) fn render_english(&mut self) -> (String, String) {
-        let now = self.today.get();
-        let half_life = self.half_life_days;
-        // 衰减只影响排序权重，记录不清；真要清等冷了一年
+    pub(super) fn prune_cold_english(&mut self, now: u64) {
         let before = self.english.len();
         self.english
             .retain(|_, (_, entry)| now.saturating_sub(entry.last_used) <= decay::COLD_DAYS);
         if self.english.len() != before {
             self.rebuild_english();
         }
-        let mut rows: Vec<(&String, &(String, Decay))> = self.english.iter().collect();
+    }
+
+    pub(super) fn format_english(
+        mut rows: Vec<(String, String, Decay)>,
+        now: u64,
+        half_life: f64,
+    ) -> (String, String) {
         rows.sort_by(|a, b| {
-            b.1.1
-                .effective(now, half_life)
-                .cmp(&a.1.1.effective(now, half_life))
-                .then_with(|| a.1.0.cmp(&b.1.0))
+            b.2.effective(now, half_life)
+                .cmp(&a.2.effective(now, half_life))
+                .then_with(|| a.1.cmp(&b.1))
         });
         let mut main = String::from("# 青简个人英文词：词\\t次数\n");
-        for (_, (word, entry)) in rows {
-            let _ = writeln!(main, "{word}\t{}", entry.count);
-        }
         let mut days = String::from("# 青简个人英文词最近使用日：词\\t天数（unix 天）\n");
-        for (code, (_, entry)) in &self.english {
+        for (code, word, entry) in &rows {
+            let _ = writeln!(main, "{word}\t{}", entry.count);
             let _ = writeln!(days, "{code}\t{}", entry.last_used);
         }
         (main, days)
+    }
+
+    #[cfg(test)]
+    pub(super) fn render_english(&mut self) -> (String, String) {
+        let now = self.today.get();
+        self.prune_cold_english(now);
+        let rows: Vec<(String, String, Decay)> = self
+            .english
+            .iter()
+            .map(|(code, (word, entry))| (code.clone(), word.clone(), *entry))
+            .collect();
+        Self::format_english(rows, now, self.half_life_days)
     }
 
     #[cfg(test)]
@@ -155,16 +161,11 @@ impl FrequencyLearner {
         skipped
     }
 
-    pub(super) fn render_choices(&self) -> String {
-        let mut rows: Vec<(&String, &String, &u32)> = self
-            .choices
-            .iter()
-            .flat_map(|(input, texts)| texts.iter().map(move |(text, count)| (input, text, count)))
-            .collect();
+    pub(super) fn format_choices(mut rows: Vec<(String, String, u32)>) -> String {
         rows.sort_by(|a, b| {
-            a.0.cmp(b.0)
-                .then_with(|| b.2.cmp(a.2))
-                .then_with(|| a.1.cmp(b.1))
+            a.0.cmp(&b.0)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.1.cmp(&b.1))
         });
         let mut out = String::from("# 青简按输入串记的选择：输入串\t词\t次数\n");
         for (input, text, count) in rows {
@@ -221,38 +222,29 @@ impl FrequencyLearner {
         }
     }
 
-    pub(super) fn render_typos(&mut self) -> (String, String) {
-        let now = self.today.get();
-        let half_life = self.half_life_days;
-        // 衰减只影响排序权重，记录不清；真要清等冷了一年
+    pub(super) fn prune_cold_typos(&mut self, now: u64) {
         for intended in self.typos.values_mut() {
             intended.retain(|_, entry| now.saturating_sub(entry.last_used) <= decay::COLD_DAYS);
         }
         self.typos.retain(|_, intended| !intended.is_empty());
-        let mut rows: Vec<(&String, &String, &Decay)> = self
-            .typos
-            .iter()
-            .flat_map(|(typed, intended)| {
-                intended
-                    .iter()
-                    .map(move |(syllable, entry)| (typed, syllable, entry))
-            })
-            .collect();
+    }
+
+    pub(super) fn format_typos(
+        mut rows: Vec<(String, String, Decay)>,
+        now: u64,
+        half_life: f64,
+    ) -> (String, String) {
         rows.sort_by(|a, b| {
             b.2.effective(now, half_life)
                 .cmp(&a.2.effective(now, half_life))
-                .then_with(|| a.0.cmp(b.0))
-                .then_with(|| a.1.cmp(b.1))
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
         });
         let mut main = String::from("# 青简个人敲错表：敲的\t要的\t次数\n");
-        for (typed, intended, entry) in rows {
-            let _ = writeln!(main, "{typed}\t{intended}\t{}", entry.count);
-        }
         let mut days = String::from("# 青简个人敲错表最近使用日：敲的\t要的\t天数（unix 天）\n");
-        for (typed, intended) in &self.typos {
-            for (syllable, entry) in intended {
-                let _ = writeln!(days, "{typed}\t{syllable}\t{}", entry.last_used);
-            }
+        for (typed, intended, entry) in &rows {
+            let _ = writeln!(main, "{typed}\t{intended}\t{}", entry.count);
+            let _ = writeln!(days, "{typed}\t{intended}\t{}", entry.last_used);
         }
         (main, days)
     }
@@ -293,9 +285,9 @@ impl FrequencyLearner {
         self.ngram.transition_count()
     }
 
-    pub(super) fn render_ngram(&self) -> String {
+    pub(super) fn format_ngram(ngram: &UserNgram) -> String {
         let mut out = String::from("# 青简个人 n-gram：前词\t后词\t次数，句首用 <s>\n");
-        out.push_str(&self.ngram.to_tsv());
+        out.push_str(&ngram.to_tsv());
         out
     }
 
@@ -339,9 +331,9 @@ impl FrequencyLearner {
         self.words.len()
     }
 
-    pub(super) fn render_words(&self) -> String {
+    pub(super) fn format_words(rows: &[(String, String)]) -> String {
         let mut out = String::from("# 青简用户词：词\\t拼音\\t词频，与主词库同格式\n");
-        for (text, pinyin) in &self.words {
+        for (text, pinyin) in rows {
             let _ = writeln!(out, "{text}\t{pinyin}\t{USER_WORD_FREQUENCY}");
         }
         out

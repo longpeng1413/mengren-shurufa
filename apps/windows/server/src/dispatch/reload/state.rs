@@ -69,7 +69,8 @@ impl DataDirs {
 /// 热加载状态。
 pub(crate) struct ConfigReload {
     pub(super) phrase_mtimes: [Option<SystemTime>; 3],
-    pub(super) voice_lexicon_mtimes: [Option<SystemTime>; 2],
+    pub(super) voice_lexicon_mtime: Option<SystemTime>,
+    pub(super) voice_learned_mtime: Option<SystemTime>,
     /// `config.toml` 路径。
     pub(super) config_path: PathBuf,
 

@@ -70,6 +70,10 @@ impl<'a, M> Ui<'a, M> {
         self.interaction.state(key)
     }
 
+    pub fn duplicate_key_count(&self) -> usize {
+        self.interaction.duplicate_key_count()
+    }
+
     /// 见 [`Interaction::captured`]。
     pub(crate) fn captured(&self, key: Key) -> bool {
         self.interaction.captured(key)

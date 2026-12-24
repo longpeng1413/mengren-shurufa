@@ -6,6 +6,7 @@ import android.os.Handler
 import app.qingjian.inputmethod.core.AppLog
 import app.qingjian.inputmethod.core.Engine
 import app.qingjian.inputmethod.core.store.ClipboardStore
+import app.qingjian.inputmethod.keyboard.layout.FlickSymbols
 import app.qingjian.inputmethod.settings.GameKeyboard
 import app.qingjian.inputmethod.settings.Settings
 import app.qingjian.inputmethod.voice.VoiceConfig
@@ -119,6 +120,7 @@ internal class ServiceExternalSync(
             key == Settings.KEY_LANGUAGE ||
                 key == Settings.KEY_PARTNER ||
                 key == GameKeyboard.KEY_SEEN ||
-                key?.startsWith(GameKeyboard.KEY_POSITION_PREFIX) == true
+                key?.startsWith(GameKeyboard.KEY_POSITION_PREFIX) == true ||
+                key == FlickSymbols.KEY_UPDATED_AT
     }
 }

@@ -152,9 +152,6 @@ fn stats(
         stats.cloud = cloud;
     }
     runner.rebuild(SCALE, SIZE, Instant::now())?;
-    let cell = |local: &str, column: usize, row: usize| {
-        Key::ROOT.child((Key::ROOT.child(local), column, row))
-    };
     let bar = |local: &str, hour: usize| Key::ROOT.child((Key::ROOT.child(local), hour));
     for (tab, days, hours) in [
         ("输入", "input-days", "input-hours"),
@@ -162,7 +159,12 @@ fn stats(
     ] {
         runner.app_mut().stats_cloud = tab == "云服务";
         runner.rebuild(SCALE, SIZE, Instant::now())?;
-        hover(runner, cell(days, 50, 2))?;
+        let map = Key::ROOT.child(days);
+        reveal(runner, map)?;
+        let rect = runner.interaction().rect(map).ok_or("找不到热力图元素")?;
+        let (x, y) =
+            bamboo_slip::Heatmap::cell_center(rect, SCALE, 53, 7, 50, 2).ok_or("热力图格子越界")?;
+        runner.handle(&Event::PointerMoved { x, y });
         runner.rebuild(SCALE, SIZE, Instant::now())?;
         shot(runner, &format!("统计·{tab}（样例数据）：悬停一格"))?;
         reveal(runner, bar(hours, 10))?;
@@ -235,4 +237,37 @@ fn click(runner: &mut Runner<Settings>, key: Key) -> Result<(), Box<dyn std::err
     runner.handle(&Event::PointerUp);
     runner.rebuild(SCALE, SIZE, Instant::now())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn offscreen_snapshot_renders_all_pages_including_stats() {
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "qingjian-settings-snapshot-{}",
+            uuid::Uuid::new_v4()
+        )));
+        super::run(None, &dir.0).unwrap();
+        let pngs: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "png"))
+            .collect();
+        assert!(pngs.len() >= 30, "expected >= 30 PNGs, got {}", pngs.len());
+        for path in &pngs {
+            let bytes = std::fs::metadata(path).unwrap().len();
+            assert!(bytes > 0, "empty PNG: {}", path.display());
+        }
+    }
 }

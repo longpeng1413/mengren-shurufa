@@ -180,8 +180,7 @@ fn decode_while_writing(bytes: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
 
 #[test]
 fn image_decode_runs_before_the_write_transaction() {
-    let path =
-        std::env::temp_dir().join(format!("qj-clip-store-decode-{}.db", std::process::id()));
+    let path = std::env::temp_dir().join(format!("qj-clip-store-decode-{}.db", std::process::id()));
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }

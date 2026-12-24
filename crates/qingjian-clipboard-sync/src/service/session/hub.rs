@@ -138,6 +138,43 @@ impl SessionHub {
         Some(rx)
     }
 
+    pub fn try_send_voice_asr(
+        &self,
+        shared: &Arc<Shared>,
+        device_id: &str,
+        req: super::super::voice_asr::VoiceAsrRequest,
+    ) -> Option<
+        Receiver<
+            Result<
+                super::super::voice_asr::VoiceAsrMeasured,
+                super::super::voice_asr::VoiceAsrError,
+            >,
+        >,
+    > {
+        self.sync_peers(shared);
+        let (tx, rx) = channel();
+        let map = lock(&self.peers);
+        let handle = map.get(device_id)?;
+        handle.tx.send(PeerCmd::VoiceAsr { req, reply: tx }).ok()?;
+        Some(rx)
+    }
+
+    pub fn try_sync_flick_symbols(
+        &self,
+        shared: &Arc<Shared>,
+        device_id: &str,
+    ) -> Option<Receiver<super::super::flick_symbols::FlickSyncPeerOutcome>> {
+        self.sync_peers(shared);
+        let (tx, rx) = channel();
+        let map = lock(&self.peers);
+        let handle = map.get(device_id)?;
+        handle
+            .tx
+            .send(PeerCmd::SyncFlickSymbols { reply: tx })
+            .ok()?;
+        Some(rx)
+    }
+
     #[cfg(test)]
     pub fn reset_all(&self) {
         self.stop_all();

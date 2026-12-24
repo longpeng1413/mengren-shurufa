@@ -1,5 +1,8 @@
 //! 后台线程送来的事：复制、配置变化、呼出快捷键，以及同步服务的事件。
 
+#[cfg(windows)]
+use std::time::Instant;
+
 use bamboo_slip::{TextEdit, WindowCommand};
 use qingjian_clipboard::ClipFilter;
 use qingjian_clipboard_sync::{ReceivedItem, SyncEvent};
@@ -29,6 +32,13 @@ impl ClipboardApp {
             Signal::Sync(event) => self.handle_sync(event),
             #[cfg(windows)]
             Signal::Reconnect => {
+                if !self.try_reconnect_at(Instant::now()) {
+                    return;
+                }
+                #[cfg(test)]
+                {
+                    self.reconnect_count += 1;
+                }
                 if let Some(service) = self.link.service() {
                     tracing::info!("System unlocked or resumed, reconnecting sync peers");
                     service.reconnect_all();
@@ -151,6 +161,7 @@ impl ClipboardApp {
     fn handle_sync(&mut self, event: SyncEvent) {
         match event {
             SyncEvent::PhrasesReceived { .. } => self.reload_phrases(),
+            SyncEvent::FlickSymbolsReceived { .. } => {}
             SyncEvent::VoiceTextReceived { peer, text } => {
                 #[cfg(windows)]
                 {
@@ -261,5 +272,17 @@ impl ClipboardApp {
             formats,
         };
         std::thread::spawn(move || system::write_payload(&payload));
+    }
+
+    #[cfg(windows)]
+    pub(super) fn try_reconnect_at(&mut self, now: Instant) -> bool {
+        if self
+            .last_reconnect_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < super::RECONNECT_DEBOUNCE)
+        {
+            return false;
+        }
+        self.last_reconnect_at = Some(now);
+        true
     }
 }

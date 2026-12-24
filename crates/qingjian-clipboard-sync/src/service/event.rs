@@ -15,6 +15,9 @@ pub enum SyncEvent {
     PhrasesReceived {
         count: usize,
     },
+    FlickSymbolsReceived {
+        snapshot: super::flick_symbols::FlickSymbolsSnapshot,
+    },
     /// 远端设备发来的实时语音直输文字（不写入剪贴板历史）。
     VoiceTextReceived {
         peer: String,

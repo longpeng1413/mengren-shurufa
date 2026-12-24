@@ -4,9 +4,9 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use bamboo_slip::Waker;
 use qingjian_clipboard::{ClipSettings, Hotkey, WorkArea};
@@ -64,6 +64,11 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 /// 多久看一次配置文件。
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+
+const RECONNECT_DEBOUNCE_MS: u64 = 2000;
+
+static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+static LAST_RECONNECT_MS: AtomicU64 = AtomicU64::new(0);
 
 /// 配置文件与它现在的样子。
 pub struct Watch {
@@ -611,11 +616,14 @@ unsafe extern "system" fn procedure(
             0x02B1 => {
                 hotkey::reset_pressed();
                 if apply_wts_session_change(wparam.0, super::private::session_unlocked) {
-                    send(Signal::Reconnect);
+                    send_reconnect_debounced();
                 }
                 LRESULT(0)
             }
             0x0218 => {
+                if !is_tray_window(window) {
+                    return LRESULT(1);
+                }
                 hotkey::reset_pressed();
                 match wparam.0 {
                     4 => super::private::suspend(),
@@ -624,7 +632,7 @@ unsafe extern "system" fn procedure(
                             super::private::lock();
                         }
                         super::private::resume();
-                        send(Signal::Reconnect);
+                        send_reconnect_debounced();
                     }
                     _ => {}
                 }
@@ -673,6 +681,35 @@ fn send(signal: Signal) {
     {
         waker.wake();
     }
+}
+
+fn monotonic_millis() -> u64 {
+    let origin = *MONOTONIC_ORIGIN.get_or_init(Instant::now);
+    origin.elapsed().as_millis().min(u64::MAX as u128 - 1) as u64 + 1
+}
+
+fn should_emit_reconnect(last_ms: &AtomicU64, now_ms: u64) -> bool {
+    let mut prev = last_ms.load(Ordering::Relaxed);
+    loop {
+        if prev != 0 && now_ms.saturating_sub(prev) < RECONNECT_DEBOUNCE_MS {
+            return false;
+        }
+        match last_ms.compare_exchange_weak(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
+fn send_reconnect_debounced() {
+    if should_emit_reconnect(&LAST_RECONNECT_MS, monotonic_millis()) {
+        send(Signal::Reconnect);
+    }
+}
+
+fn is_tray_window(window: HWND) -> bool {
+    let tray = TRAY_WINDOW.load(Ordering::Relaxed);
+    tray != 0 && window.0 as isize == tray
 }
 
 pub(crate) fn notice(key: &'static str) {
@@ -754,7 +791,13 @@ fn apply_wts_session_change(event: usize, mut is_session_unlocked: impl FnMut() 
 
 #[cfg(test)]
 mod tests {
-    use super::apply_wts_session_change;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::Win32::Foundation::HWND;
+
+    use super::{
+        RECONNECT_DEBOUNCE_MS, TRAY_WINDOW, apply_wts_session_change, is_tray_window,
+        should_emit_reconnect,
+    };
     use crate::system::windows::private;
 
     #[test]
@@ -789,5 +832,35 @@ mod tests {
             );
         }
         private::lock();
+    }
+
+    #[test]
+    fn reconnect_debounce_merges_same_millisecond_and_within_window() {
+        let last_ms = AtomicU64::new(0);
+        assert!(should_emit_reconnect(&last_ms, 10_000));
+        assert!(!should_emit_reconnect(&last_ms, 10_000));
+        assert!(!should_emit_reconnect(
+            &last_ms,
+            10_000 + RECONNECT_DEBOUNCE_MS - 1,
+        ));
+        assert!(should_emit_reconnect(
+            &last_ms,
+            10_000 + RECONNECT_DEBOUNCE_MS,
+        ));
+        assert!(!should_emit_reconnect(
+            &last_ms,
+            10_000 + RECONNECT_DEBOUNCE_MS + 500,
+        ));
+    }
+
+    #[test]
+    fn power_broadcast_matches_only_tray_window() {
+        let _guard = private::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = TRAY_WINDOW.swap(0x2000, Ordering::SeqCst);
+        assert!(is_tray_window(HWND(0x2000 as *mut _)));
+        assert!(!is_tray_window(HWND(0x1000 as *mut _)));
+        TRAY_WINDOW.store(prev, Ordering::SeqCst);
     }
 }

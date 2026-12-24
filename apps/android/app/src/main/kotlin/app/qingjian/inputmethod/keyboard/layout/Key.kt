@@ -55,7 +55,15 @@ sealed class Key(val label: String, val weight: Float = 1f) {
      * 直接上屏的标点、数字、符号。[punct] 不为空的是中文键盘的标点键：上屏前交 Core 按设置转全角或保持半角
      * （键上印的 [text] 只是样子，见 [KeyboardLayout.punct]）。
      */
-    class Text(val text: String, weight: Float = 1f, val punct: Char? = null) : Key(text, weight)
+    class Text(
+        val text: String,
+        weight: Float = 1f,
+        val punct: Char? = null,
+        val hint: String = "",
+        val hintPunct: Char? = null,
+    ) : Key(text, weight) {
+        override val choices: List<String> get() = if (hint.isEmpty()) emptyList() else listOf(hint)
+    }
 
     data object Shift : Key("", 1.5f)
 

@@ -30,7 +30,7 @@ pub use error::LearningError;
 pub use frequency_learner::FrequencyLearner;
 pub use input_log::InputLog;
 pub use panel_usage::{PANEL_USAGE_FILE, PanelUsage};
-pub use persist::{flush_blocking, write_atomic_async};
+pub use persist::{flush_blocking, is_path_pending, last_written_mtime, write_atomic_async};
 pub use phrase_book::{
     DEFAULT_GROUP, MAX_CODE_CHARS, PHRASE_BOOK_FILE, Phrase, PhraseBook, VOICE_CALIB_GROUP,
 };

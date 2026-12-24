@@ -61,6 +61,11 @@ impl KeyTap {
         self.pressed.set(None);
     }
 
+    pub(crate) fn reset(&self) {
+        self.pressed.set(None);
+        self.pending_shift.set(None);
+    }
+
     /// Shift 单击进入待定；400 ms 内第二次返回 true（双击），第一下不立即切模式。
     pub(crate) fn double_shift(&self, enabled: bool) -> bool {
         if !enabled {
@@ -197,5 +202,19 @@ mod tests {
         assert!(tap.key_up(VK_SHIFT_LEFT, keys));
         tap.key_down(VK_SHIFT_LEFT, repeat, keys);
         assert!(!tap.key_up(VK_SHIFT_LEFT, keys));
+    }
+
+    #[test]
+    fn reset_clears_pressed_and_pending_shift() {
+        let tap = KeyTap::default();
+        let keys = only(SwitchKey::Shift);
+        tap.key_down(VK_SHIFT_LEFT, DOWN, keys);
+        assert!(!tap.double_shift(true));
+        assert!(tap.has_pending_shift());
+
+        tap.reset();
+        assert!(!tap.has_pending_shift());
+        assert!(!tap.key_up(VK_SHIFT_LEFT, keys));
+        assert!(!tap.take_pending_shift());
     }
 }

@@ -346,6 +346,7 @@ fn manual_context_refresh_tracks_new_sequence_and_stops_after_the_result() {
     router.handle(ClientMessage::Surrounding {
         session: SESSION,
         text: "我需要".into(),
+        selected: None,
     });
     assert!(cloud.submitted.lock().unwrap().is_empty());
     press(&mut router, trigger(KeyCombo::PREDICT_DEFAULT));
@@ -354,6 +355,7 @@ fn manual_context_refresh_tracks_new_sequence_and_stops_after_the_result() {
     router.handle(ClientMessage::Surrounding {
         session: SESSION,
         text: "我还需要".into(),
+        selected: None,
     });
     let new = cloud.sequence.load(Ordering::Relaxed);
     assert_ne!(old, new);
@@ -372,6 +374,7 @@ fn manual_context_refresh_tracks_new_sequence_and_stops_after_the_result() {
     router.handle(ClientMessage::Surrounding {
         session: SESSION,
         text: "新前文".into(),
+        selected: None,
     });
     assert_eq!(cloud.submitted.lock().unwrap().len(), 2);
     type_letters(&mut router, "zhe");

@@ -329,3 +329,146 @@ fn bare_f11_and_f12_shortcuts_fire_and_swallow_without_modifiers() {
     assert!(s.key(0x7A, false, false, now));
     assert!(matches!(rx.try_recv(), Ok(Work::VoiceKey { down: false })));
 }
+
+#[test]
+fn lost_ctrl_alt_keyup_does_not_swallow_plain_f_into_translator() {
+    let (work, rx) = channel();
+    let mut s = State {
+        work,
+        voice: VoiceHotkey::RightAlt,
+        hold: Duration::from_millis(400),
+        speak: None,
+        translate: Some((3, 70)),
+        modifiers: 0,
+        pending: None,
+        held_voice: None,
+        swallowed: vec![],
+        mask: false,
+        double_ctrl: false,
+        double_shift: false,
+        tap_press: None,
+        last_tap: None,
+    };
+    let now = Instant::now();
+    assert!(!s.key_with_actual(0xA2, true, false, now, 0, false));
+    assert!(!s.key_with_actual(0xA5, true, false, now, physical_bit(0xA2), false));
+    assert_eq!(s.modifiers, physical_bit(0xA2) | physical_bit(0xA5));
+    assert!(!s.key_with_actual(70, true, false, now, 0, false));
+    assert_eq!(s.modifiers, 0);
+    assert!(s.swallowed.is_empty());
+    assert!(rx.try_recv().is_err());
+    assert!(!s.key_with_actual(70, false, false, now, 0, true));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn lost_swallowed_keyup_does_not_block_next_fresh_f_press() {
+    let (work, rx) = channel();
+    let mut s = State {
+        work,
+        voice: VoiceHotkey::RightAlt,
+        hold: Duration::from_millis(400),
+        speak: None,
+        translate: Some((3, 70)),
+        modifiers: 0,
+        pending: None,
+        held_voice: None,
+        swallowed: vec![],
+        mask: false,
+        double_ctrl: false,
+        double_shift: false,
+        tap_press: None,
+        last_tap: None,
+    };
+    let now = Instant::now();
+    let ctrl_alt = physical_bit(0xA2) | physical_bit(0xA5);
+    assert!(!s.key_with_actual(0xA2, true, false, now, 0, false));
+    assert!(!s.key_with_actual(0xA5, true, false, now, physical_bit(0xA2), false));
+    assert!(s.key_with_actual(70, true, false, now, ctrl_alt, false));
+    assert!(matches!(rx.try_recv(), Ok(Work::OpenTranslator)));
+    assert_eq!(s.swallowed, vec![70]);
+    assert!(!s.key_with_actual(70, true, false, now, 0, false));
+    assert!(s.swallowed.is_empty());
+    assert_eq!(s.modifiers, 0);
+    assert!(rx.try_recv().is_err());
+    assert!(!s.key_with_actual(70, false, false, now, 0, true));
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn lost_voice_hold_keyup_releases_stuck_recording_on_tick() {
+    let (work, rx) = channel();
+    let mut s = State {
+        work,
+        voice: VoiceHotkey::RightAlt,
+        hold: Duration::from_millis(200),
+        speak: None,
+        translate: None,
+        modifiers: 0,
+        pending: None,
+        held_voice: None,
+        swallowed: vec![],
+        mask: false,
+        double_ctrl: false,
+        double_shift: false,
+        tap_press: None,
+        last_tap: None,
+    };
+    let now = Instant::now();
+    let ralt = physical_bit(0xA5);
+    assert!(!s.key_with_actual(0xA5, true, false, now, 0, false));
+    assert!(s.tick_with_actual(now + s.hold, ralt));
+    assert_eq!(s.held_voice, Some(0xA5));
+    assert!(matches!(rx.try_recv(), Ok(Work::VoiceKey { down: true })));
+    assert!(!s.tick_with_actual(now + s.hold + Duration::from_millis(50), 0));
+    assert_eq!(s.modifiers, 0);
+    assert!(s.held_voice.is_none());
+    assert!(matches!(rx.try_recv(), Ok(Work::VoiceKey { down: false })));
+    assert!(rx.try_recv().is_err());
+
+    let t2 = now + Duration::from_secs(1);
+    assert!(!s.key_with_actual(0xA5, true, false, t2, 0, false));
+    assert!(s.pending.is_some());
+    assert!(!s.tick_with_actual(t2 + s.hold, 0));
+    assert!(s.pending.is_none());
+    assert_eq!(s.modifiers, 0);
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn active_ctrl_alt_f_still_triggers_translator_and_swallows_repeat() {
+    let (work, rx) = channel();
+    let mut s = State {
+        work,
+        voice: VoiceHotkey::RightAlt,
+        hold: Duration::from_millis(400),
+        speak: None,
+        translate: Some((3, 70)),
+        modifiers: 0,
+        pending: None,
+        held_voice: None,
+        swallowed: vec![],
+        mask: false,
+        double_ctrl: false,
+        double_shift: false,
+        tap_press: None,
+        last_tap: None,
+    };
+    let now = Instant::now();
+    let ctrl = physical_bit(0xA2);
+    let ctrl_alt = ctrl | physical_bit(0xA5);
+    assert!(!s.key_with_actual(0xA2, true, false, now, 0, false));
+    assert!(!s.key_with_actual(0xA5, true, false, now, ctrl, false));
+    assert!(s.key_with_actual(70, true, false, now, ctrl_alt, false));
+    assert!(std::mem::take(&mut s.mask));
+    assert!(matches!(rx.try_recv(), Ok(Work::OpenTranslator)));
+    assert!(s.key_with_actual(70, true, false, now, ctrl_alt, true));
+    assert!(rx.try_recv().is_err());
+    assert!(s.key_with_actual(70, false, false, now, ctrl_alt, true));
+    assert!(s.swallowed.is_empty());
+    assert!(!s.key_with_actual(0xA5, false, false, now, ctrl_alt, true));
+    assert!(!s.key_with_actual(0xA2, false, false, now, ctrl, true));
+    assert_eq!(s.modifiers, 0);
+    assert!(!s.key_with_actual(70, true, false, now, 0, false));
+    assert!(rx.try_recv().is_err());
+}

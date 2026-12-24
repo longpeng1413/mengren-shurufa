@@ -38,6 +38,7 @@ impl Settings {
                 }
                 self.config = config;
                 self.config_error = None;
+                self.refresh_voice_stats();
             }
             Err(error) => {
                 tracing::error!(%error, "重读配置失败");

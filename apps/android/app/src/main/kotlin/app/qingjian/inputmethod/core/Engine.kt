@@ -8,7 +8,9 @@ import android.os.Looper
 import app.qingjian.inputmethod.cloud.CloudConfig
 import app.qingjian.inputmethod.core.frame.Frame
 import app.qingjian.inputmethod.core.strip.StripImage
+import app.qingjian.inputmethod.update.Updates
 import app.qingjian.inputmethod.voice.VoiceConfig
+import app.qingjian.inputmethod.voice.VoiceMemoryPolicy
 import java.io.File
 import java.nio.ByteBuffer
 import kotlin.concurrent.thread
@@ -27,10 +29,7 @@ class Engine(context: Context, private val onReady: () -> Unit) {
     /** 交给 Rust 的云端配置的摘要；0 是没接（新装配的引擎也是没接）。 */
     private var cloudSignature = 0
 
-    /** 交给 Rust 的补充译词配置的摘要；0 是关着（新装配的引擎也是关着）。 */
     private var glossSignature = 0
-
-    /** 交给 Rust 的语音识别配置的摘要；0 是没配（新装配的引擎也是）。 */
     private var voiceSignature = 0
 
     /** 第几次装配；卸下或重装时加一，晚到的旧装配结果直接销毁。 */
@@ -41,7 +40,6 @@ class Engine(context: Context, private val onReady: () -> Unit) {
     private val stripBitmaps = arrayOfNulls<Bitmap>(2)
     private var stripSlot = 0
 
-    /** 候选条的主题与字号档；引擎（重新）装好时照这份交过去。 */
     private var appearance: Pair<String, Float>? = null
 
     /** 缓存的候选条左右内边距（点），避免单键热路径重复查询 SharedPreferences。 */
@@ -154,7 +152,6 @@ class Engine(context: Context, private val onReady: () -> Unit) {
         return cloudConnected
     }
 
-    /** 云端接着（能翻译）。 */
     var cloudConnected = false
         private set
 
@@ -231,7 +228,7 @@ class Engine(context: Context, private val onReady: () -> Unit) {
         if (!Native.copyStrip(handle, buffer)) return null
         buffer.position(0).limit(bytes)
         val existing = stripBitmaps[stripSlot]
-        val bitmap = if (existing != null && existing.width == width && existing.height == height) {
+        val bitmap = if (existing != null && !existing.isRecycled && existing.width == width && existing.height == height) {
             existing
         } else {
             Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { stripBitmaps[stripSlot] = it }
@@ -262,7 +259,7 @@ class Engine(context: Context, private val onReady: () -> Unit) {
      * 按「语音识别」设置换识别方，null 或没配好是不用。同一份配置不重交，只记摘要，不留密钥明文。
      */
     fun setVoice(config: VoiceConfig?) {
-        val json = config?.toJson()
+        val json = config?.toJson(Updates.proxy(app))
         val signature = json?.hashCode() ?: 0
         if (!ready || signature == voiceSignature) return
         voiceSignature = signature
@@ -311,6 +308,17 @@ class Engine(context: Context, private val onReady: () -> Unit) {
         return json.getString("kind") to json.getString("text")
     }
 
+    fun trimUiMemory() {
+        stripBuffer = null
+        for (i in stripBitmaps.indices) {
+            stripBitmaps[i]?.let { bitmap ->
+                if (!bitmap.isRecycled) bitmap.recycle()
+            }
+            stripBitmaps[i] = null
+        }
+        stripSlot = 0
+    }
+
     fun reset() {
         if (ready) Native.reset(handle)
     }
@@ -318,6 +326,7 @@ class Engine(context: Context, private val onReady: () -> Unit) {
     fun close() {
         closed = true
         live -= this
+        trimUiMemory()
         if (ready) Native.destroy(handle)
         handle = 0
     }
@@ -337,6 +346,11 @@ class Engine(context: Context, private val onReady: () -> Unit) {
 
         /** 导出前把开着的引擎里还没落盘的学习数据写下（组句一并丢掉，导出时用户在 App 里）。主线程调。 */
         fun flushAll() = live.forEach(Engine::reset)
+
+        fun trimUiMemoryAll() = live.forEach(Engine::trimUiMemory)
+
+        fun trimVoiceMemory(urgent: Boolean, minIdleMs: Long = VoiceMemoryPolicy.IDLE_MIN_AGE_MS): Boolean =
+            runCatching { Native.voiceTrimMemory(urgent, minIdleMs) }.getOrDefault(false)
 
         /** 设置页改完语音词库/学习表后，立刻热重载进程里开着的引擎。 */
         fun reloadVoiceLexiconAll() = live.forEach(Engine::reloadVoiceLexicon)

@@ -13,6 +13,8 @@ mod transfer;
 mod vocabulary;
 mod voice;
 
+pub use voice::VoiceCalibrationStats;
+
 #[cfg(test)]
 mod tests;
 
@@ -113,6 +115,8 @@ pub struct Settings {
     /// 语音设置页：点过一次「删除模型」等确认。
     pub voice_remove_armed: bool,
 
+    pub voice_stats: VoiceCalibrationStats,
+
     /// 开着的短语编辑卡片。
     pub phrase: Option<PhraseEditor>,
 
@@ -184,7 +188,7 @@ impl Settings {
             .map(Arc::new)
             .inspect_err(|error| tracing::warn!(%error, "logo 解析失败"))
             .ok();
-        Self {
+        let mut settings = Self {
             path,
             config,
             config_error,
@@ -212,6 +216,7 @@ impl Settings {
             voice_test: VoiceTest::default(),
             voice_download: VoiceDownload::default(),
             voice_remove_armed: false,
+            voice_stats: VoiceCalibrationStats::default(),
             phrase: None,
             stats: None,
             stats_cloud: false,
@@ -220,7 +225,9 @@ impl Settings {
             search: Search::default(),
             ctrl_space: system_ctrl_space(),
         }
-        .with_fields()
+        .with_fields();
+        settings.refresh_voice_stats();
+        settings
     }
 
     /// 候选窗该用深色：按「外观」设置，跟随系统时看系统。

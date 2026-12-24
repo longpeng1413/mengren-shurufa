@@ -137,6 +137,7 @@ impl SyncLink {
                 settings.private_receive,
             );
             crate::system::windows::private::set_compat_paste(settings.private_compat_paste);
+            service.set_voice_asr_handler(Some(crate::system::windows::voice_asr::handler()));
         }
         Ok(service)
     }

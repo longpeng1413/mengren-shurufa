@@ -129,6 +129,7 @@ pub fn shortcuts(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, Rende
         )?;
         rows.push(
             SettingRow::new(tr("shortcut.translator"))
+                .id("translator-enabled")
                 .info(tr("shortcut.translator_info"))
                 .control(toggle)
                 .build(ui, theme)?,
@@ -366,12 +367,11 @@ pub fn recorder(
             move |press| Message::Recorded(shortcut, press.clone()),
             Message::StopRecording,
         )?;
-    with_notice(
-        ui,
-        page,
-        SettingRow::new(shortcut.title())
-            .info(info)
-            .control(control),
-        shortcut.title(),
-    )
+    let mut row = SettingRow::new(shortcut.title())
+        .info(info)
+        .control(control);
+    if shortcut == Shortcut::Translator {
+        row = row.id("translator-hotkey");
+    }
+    with_notice(ui, page, row, shortcut.title())
 }

@@ -1,9 +1,11 @@
 //! TSF 击键拦截与放行策略单元测试。
 
-use qingjian_ipc::protocol::{KeyEvent, KeyModifiers};
+use qingjian_ipc::protocol::{EditSignalKind, KeyEvent, KeyModifiers};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_DELETE, VK_PACKET};
 
 use super::{
-    digit_passthrough_native, eats_key, eats_without_server, passthrough_digit_to_app,
+    digit_passthrough_native, eats_key, eats_without_server, edit_signal_kind, is_shift_vk,
+    passthrough_digit_to_app,
 };
 use crate::com::key::event::to_key_event;
 use crate::com::service::next::Next;
@@ -189,4 +191,26 @@ fn a_key_only_inherits_confirmed_privacy() {
     assert!(!super::key_privacy(None));
     assert!(!super::key_privacy(Some(false)));
     assert!(super::key_privacy(Some(true)));
+}
+
+#[test]
+fn vk_packet_is_not_treated_as_shift() {
+    assert!(is_shift_vk(0x10));
+    assert!(is_shift_vk(0xA0));
+    assert!(is_shift_vk(0xA1));
+    assert!(!is_shift_vk(u32::from(VK_PACKET.0)));
+    assert!(!is_shift_vk(0x41));
+}
+
+#[test]
+fn edit_signal_kind_maps_backspace_and_delete_only() {
+    assert_eq!(
+        edit_signal_kind(u32::from(VK_BACK.0)),
+        Some(EditSignalKind::Backspace)
+    );
+    assert_eq!(
+        edit_signal_kind(u32::from(VK_DELETE.0)),
+        Some(EditSignalKind::Delete)
+    );
+    assert_eq!(edit_signal_kind(0x41), None);
 }

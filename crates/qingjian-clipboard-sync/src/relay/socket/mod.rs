@@ -5,7 +5,7 @@ mod tests;
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned, pki_types::ServerName};
@@ -13,6 +13,25 @@ use tungstenite::{WebSocket, client::IntoClientRequest, http::HeaderValue};
 
 use super::{RelayConfig, invalid};
 use crate::SyncError;
+
+static TLS_CLIENT_CONFIG: OnceLock<Result<Arc<ClientConfig>, ()>> = OnceLock::new();
+
+fn tls_client_config() -> Result<Arc<ClientConfig>, SyncError> {
+    TLS_CLIENT_CONFIG
+        .get_or_init(|| {
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map(|builder| {
+                    Arc::new(builder.with_root_certificates(roots).with_no_client_auth())
+                })
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map(Arc::clone)
+        .map_err(|_| invalid())
+}
 
 pub(super) enum Socket {
     Local(TcpStream),
@@ -88,16 +107,9 @@ fn open_resolved(
             tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
             tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
             let stream = if secure {
-                let provider = Arc::new(rustls::crypto::ring::default_provider());
-                let roots =
-                    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let tls = ClientConfig::builder_with_provider(provider)
-                    .with_safe_default_protocol_versions()
-                    .map_err(|_| invalid())?
-                    .with_root_certificates(roots)
-                    .with_no_client_auth();
+                let tls = tls_client_config()?;
                 let connection = ClientConnection::new(
-                    Arc::new(tls),
+                    tls,
                     ServerName::try_from(host.clone()).map_err(|_| invalid())?,
                 )
                 .map_err(|_| invalid())?;

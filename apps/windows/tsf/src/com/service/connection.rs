@@ -1,15 +1,62 @@
 //! 连 Server：激活 / 获焦时开会话，失败按 [`RECONNECT_INTERVAL`] 退避重试；转发出错就断开、下一键重连。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::launch;
-use super::{LAUNCH_GRACE, RECONNECT_INTERVAL, TextService_Impl};
+use super::{LAUNCH_GRACE, TextService_Impl};
 use crate::client::EngineClient;
 use crate::client::pipe::connect_default;
 use crate::com::log::log;
 
+const BACKOFF_STEPS: [Duration; 3] = [
+    Duration::from_millis(200),
+    Duration::from_millis(800),
+    Duration::from_millis(2000),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DisconnectReason {
+    TransientIo,
+    ConnectFailed,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct ReconnectBackoff {
+    consecutive_failures: u8,
+    next_attempt_at: Option<Instant>,
+}
+
+impl ReconnectBackoff {
+    pub(super) fn can_attempt(&self, now: Instant) -> bool {
+        self.next_attempt_at.is_none_or(|at| now >= at)
+    }
+
+    pub(super) fn record(&mut self, reason: DisconnectReason, now: Instant) {
+        match reason {
+            DisconnectReason::TransientIo => {
+                self.consecutive_failures = 0;
+                self.next_attempt_at = Some(now);
+            }
+            DisconnectReason::ConnectFailed => {
+                let index = usize::from(self.consecutive_failures).min(BACKOFF_STEPS.len() - 1);
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                self.next_attempt_at = Some(now + BACKOFF_STEPS[index]);
+            }
+        }
+    }
+
+    pub(super) fn schedule_after_launch(&mut self, now: Instant) {
+        self.consecutive_failures = 1;
+        self.next_attempt_at = Some(now + BACKOFF_STEPS[0]);
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_attempt_at = None;
+    }
+}
+
 impl TextService_Impl {
-    /// 连 Server 并开会话（会话号见 [`crate::com::session_id`]，带上宿主 exe 名）。
     pub(super) fn connect(&self) {
         let session = crate::com::session_id();
         let app = crate::com::host_app_name();
@@ -21,62 +68,58 @@ impl TextService_Impl {
         match connected {
             Ok((client, input)) => {
                 *self.engine.borrow_mut() = Some(client);
-                self.last_connect_failure.set(None);
+                let mut backoff = self.reconnect_backoff.get();
+                backoff.reset();
+                self.reconnect_backoff.set(backoff);
                 self.launch_grace_until.set(None);
                 self.launch_grace_logged.set(false);
                 log("已连上 Server");
-                // 按键行为设置随 `OpenSession` 的回包一起下来（DLL 不读配置文件，AppContainer 里读不到）。
                 self.apply_input_settings(input);
             }
             Err(error) => {
-                self.last_connect_failure.set(Some(Instant::now()));
+                let now = Instant::now();
                 log(format_args!(
                     "连 Server 失败（qingjian-server 没起？）: {error}"
                 ));
-                // Server 只在登录时由「启动」文件夹拉起，中途挂了以前只能等下次登录；
-                // 这里自己起一次（进程内冷却 + 跨进程互斥体，不会砸出一串 Server）。
                 let timed_out = matches!(&error, ClientError::Codec(CodecError::Io(io))
                     if io.kind() == std::io::ErrorKind::TimedOut || io.raw_os_error() == Some(121));
                 let outcome = launch::launch_server();
+                let mut backoff = self.reconnect_backoff.get();
                 if matches!(outcome, launch::LaunchOutcome::Requested) && !timed_out {
-                    self.last_connect_failure.set(None);
+                    backoff.schedule_after_launch(now);
+                } else {
+                    backoff.record(DisconnectReason::ConnectFailed, now);
                 }
+                self.reconnect_backoff.set(backoff);
                 match outcome {
                     launch::LaunchOutcome::Requested | launch::LaunchOutcome::InFlight => {
-                        // 拉起在路上：给一小段宽限继续吞拼音键。只在这次断连里记一次（`is_none` 挡住），
-                        // 别让每 5 秒一次的重试把宽限无限续下去——宽限到点必须真的放行。
                         if self.launch_grace_until.get().is_none() {
-                            self.launch_grace_until
-                                .set(Some(Instant::now() + LAUNCH_GRACE));
+                            self.launch_grace_until.set(Some(now + LAUNCH_GRACE));
                             self.launch_grace_logged.set(false);
                         }
                     }
                     launch::LaunchOutcome::Refused => {
-                        // 这个宿主里起不出 Server（登录界面 / 商店应用 / 找不到 exe）：
-                        // 短期不会有 Server，宽限立即过期，字母直接放行——死键盘比漏字母难看。
-                        self.launch_grace_until.set(Some(Instant::now()));
+                        self.launch_grace_until.set(Some(now));
                     }
                 }
             }
         }
     }
 
-    /// 没连上就重连一次（距上次失败不到 [`RECONNECT_INTERVAL`] 则跳过）。返回此刻是否连着。
     pub(super) fn ensure_connected(&self) -> bool {
         if self.engine.borrow().is_some() {
             return true;
         }
-        let recently_failed = self
-            .last_connect_failure
-            .get()
-            .is_some_and(|at| at.elapsed() < RECONNECT_INTERVAL);
-        if recently_failed {
+        if !self.reconnect_backoff.get().can_attempt(Instant::now()) {
             return false;
         }
         self.connect();
-        let connected = self.engine.borrow().is_some();
-        // 默认行为仍向重启后的 Server 报模式；配置了初始模式或应用记忆时以 Server 为准。
-        if connected && self.shared.foreground() {
+        if self.engine.borrow().is_none() {
+            return false;
+        }
+        if self.has_dirty_mode() {
+            self.flush_dirty_mode();
+        } else if self.shared.foreground() {
             if self
                 .input_settings
                 .get()
@@ -87,15 +130,75 @@ impl TextService_Impl {
                 self.report_mode();
             }
         }
-        connected
+        self.engine.borrow().is_some()
     }
 
-    /// 转发或轮询超时/失败后断开连接并记录退避时间戳，清掉拉起吞键宽限，让后续按键在退避期内立即放行给宿主。
-    pub(super) fn disconnect(&self) {
+    pub(super) fn disconnect(&self, reason: DisconnectReason) {
         *self.engine.borrow_mut() = None;
-        self.last_connect_failure.set(Some(Instant::now()));
+        let mut backoff = self.reconnect_backoff.get();
+        backoff.record(reason, Instant::now());
+        self.reconnect_backoff.set(backoff);
         self.launch_grace_until.set(None);
         self.shared.end_composing();
         self.refresh_poll_timer();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{DisconnectReason, ReconnectBackoff};
+
+    #[test]
+    fn transient_io_allows_immediate_reconnect() {
+        let mut backoff = ReconnectBackoff::default();
+        let t0 = Instant::now();
+        assert!(backoff.can_attempt(t0));
+
+        backoff.record(DisconnectReason::ConnectFailed, t0);
+        assert!(!backoff.can_attempt(t0 + Duration::from_millis(100)));
+
+        let t1 = t0 + Duration::from_millis(300);
+        backoff.record(DisconnectReason::TransientIo, t1);
+        assert!(backoff.can_attempt(t1));
+        assert_eq!(backoff.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn connect_failed_uses_stepped_backoff_and_resets_on_success() {
+        let mut backoff = ReconnectBackoff::default();
+        let t0 = Instant::now();
+
+        backoff.record(DisconnectReason::ConnectFailed, t0);
+        assert!(!backoff.can_attempt(t0 + Duration::from_millis(199)));
+        assert!(backoff.can_attempt(t0 + Duration::from_millis(200)));
+
+        let t1 = t0 + Duration::from_millis(200);
+        backoff.record(DisconnectReason::ConnectFailed, t1);
+        assert!(!backoff.can_attempt(t1 + Duration::from_millis(799)));
+        assert!(backoff.can_attempt(t1 + Duration::from_millis(800)));
+
+        let t2 = t1 + Duration::from_millis(800);
+        backoff.record(DisconnectReason::ConnectFailed, t2);
+        assert!(!backoff.can_attempt(t2 + Duration::from_millis(1999)));
+        assert!(backoff.can_attempt(t2 + Duration::from_millis(2000)));
+
+        let t3 = t2 + Duration::from_millis(2000);
+        backoff.record(DisconnectReason::ConnectFailed, t3);
+        assert!(!backoff.can_attempt(t3 + Duration::from_millis(1999)));
+        assert!(backoff.can_attempt(t3 + Duration::from_millis(2000)));
+
+        backoff.schedule_after_launch(t3);
+        assert!(!backoff.can_attempt(t3 + Duration::from_millis(199)));
+        assert!(backoff.can_attempt(t3 + Duration::from_millis(200)));
+
+        backoff.reset();
+        assert_eq!(backoff.consecutive_failures, 0);
+        assert!(backoff.can_attempt(t3));
+
+        backoff.record(DisconnectReason::ConnectFailed, t3);
+        assert!(!backoff.can_attempt(t3 + Duration::from_millis(199)));
+        assert!(backoff.can_attempt(t3 + Duration::from_millis(200)));
     }
 }

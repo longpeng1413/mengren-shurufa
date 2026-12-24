@@ -13,9 +13,6 @@ import app.qingjian.inputmethod.core.Native
 import app.qingjian.inputmethod.service.input.isPasswordField
 import org.json.JSONObject
 
-/**
- * 输入法服务的剪贴板同步回调、边缘霓虹灯与私密接收提示轮询桥接器。
- */
 internal class ServiceClipboardBridge(
     private val service: QingjianInputMethodService,
 ) {
@@ -60,10 +57,16 @@ internal class ServiceClipboardBridge(
         }
     }
 
+    private var polling = false
+
     private val hintRefresh = object : Runnable {
         override fun run() {
             refreshHints()
-            if (service.isInputViewShown) mainHandler.postDelayed(this, 500L)
+            if (polling && service.isInputViewShown) {
+                mainHandler.postDelayed(this, 500L)
+            } else {
+                polling = false
+            }
         }
     }
 
@@ -78,11 +81,14 @@ internal class ServiceClipboardBridge(
     }
 
     fun startHintPolling() {
+        if (polling) return
+        polling = true
         mainHandler.removeCallbacks(hintRefresh)
         mainHandler.post(hintRefresh)
     }
 
     fun stopHintPolling(clearBar: Boolean) {
+        polling = false
         mainHandler.removeCallbacks(hintRefresh)
         if (clearBar) {
             service.activePanel?.bar?.showPrivateHint(null)

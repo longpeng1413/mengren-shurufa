@@ -76,9 +76,7 @@ fn hover_micro_update_keeps_other_transitions_running() {
     let start = Instant::now();
     let (mut first, root, _) = scene(0.0, Color::rgb(200, 200, 200));
     let content = first.layout(root, stage.text()).unwrap();
-    stage
-        .present(first, root, content, 1, 1.0, start)
-        .unwrap();
+    stage.present(first, root, content, 1, 1.0, start).unwrap();
 
     let moved_at = start + Duration::from_millis(10);
     let (mut second, root, hover) = scene(100.0, Color::rgb(200, 200, 200));
@@ -100,7 +98,12 @@ fn hover_micro_update_keeps_other_transitions_running() {
 
     let hovered_at = moved_at + Duration::from_millis(50);
     let frame = stage
-        .repaint_micro(None, vec![(hover, Color::rgb(255, 0, 0))], false, hovered_at)
+        .repaint_micro(
+            None,
+            vec![(hover, Color::rgb(255, 0, 0))],
+            false,
+            hovered_at,
+        )
         .unwrap();
     assert!(frame.is_some());
     let retained = stage.last.as_ref().unwrap();

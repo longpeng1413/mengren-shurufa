@@ -23,14 +23,15 @@ mod voice;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use qingjian_core::candidate::arrows::Focus;
 use qingjian_core::{Engine, Grid, TelexComposer};
 use qingjian_platform::logs::CompositionTrace;
 use qingjian_platform::protocol::{
-    ClientMessage, Frame, IndicatorState, InputSettings, ScreenRect, ServerMessage, SessionId,
-    VoiceInputSettings,
+    ClientMessage, Frame, IndicatorState, InputSettings, PROTOCOL_VERSION, ScreenRect,
+    ServerMessage, SessionId, VoiceInputSettings,
 };
 use qingjian_platform::{LocalModelConfig, SchemeSlot};
 use qingjian_render::Mode;
@@ -55,13 +56,14 @@ pub use self::translate::SelectionProbe;
 use self::translate::{InPlace, Translation};
 use self::translator_window::TranslatorWindowState;
 pub use self::translator_window::{TranslatorKeys, TranslatorOpen};
-use self::voice::VoiceRuntime;
 pub use self::voice::{
-    Capture, CaptureFactory, NoopVoiceSink, SAMPLE_RATE, VoiceInsertResult, VoiceSink,
+    Capture, CaptureFactory, CaptureStatus, NoopVoiceSink, SAMPLE_RATE, VoiceInsertResult,
+    VoiceSink,
 };
+use self::voice::{RemoteVoiceWorker, VoiceRuntime};
 
 /// 学习数据落盘间隔（与 macOS 壳一致）；Server 没有定时器，借消息节拍看时间。
-const LEARNING_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
+pub(super) const LEARNING_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 同一时刻只有一个应用有键盘焦点，所以一个 Engine 持当前组句；焦点切到别的会话时先清掉上一个的残留。
 pub struct Router {
@@ -197,6 +199,8 @@ pub struct Router {
     /// 语音识别：识别方、录音流、进行态。识别方常驻，配置变了重建。
     voice: VoiceRuntime,
 
+    remote_voice: RemoteVoiceWorker,
+
     /// 翻译窗口快捷键在等选区。
     translator_window: TranslatorWindowState,
 
@@ -256,6 +260,7 @@ impl Router {
             rescore: RescoreState::default(),
             key_hint: KeyHintState::default(),
             voice: VoiceRuntime::default(),
+            remote_voice: RemoteVoiceWorker::default(),
             translator_window: TranslatorWindowState::default(),
             in_place: None,
             selection_probe: None,
@@ -284,6 +289,7 @@ impl Router {
                 combo: self.config.voice.shortcut,
                 hold_ms: u32::try_from(self.config.voice.hold_ms).unwrap_or(400),
             }),
+            server_protocol: PROTOCOL_VERSION,
         }
     }
 
@@ -325,11 +331,38 @@ impl Router {
 
     /// 处理一条消息；`None` 表示不用回话。到点顺带把学习数据落盘。
     pub fn handle(&mut self, message: ClientMessage) -> Option<ServerMessage> {
-        let response = self.traced(message);
-        if self.last_flush.elapsed() >= LEARNING_FLUSH_INTERVAL {
-            self.flush_learning();
+        self.traced(message)
+    }
+
+    pub fn handle_with_reply(
+        &mut self,
+        message: ClientMessage,
+        reply: Sender<Option<ServerMessage>>,
+    ) {
+        match message {
+            ClientMessage::RemoteVoiceStatus => {
+                let _ = reply.send(Some(self.remote_voice_status()));
+            }
+            ClientMessage::RemoteVoiceTranscribe {
+                wav_base64,
+                hotwords,
+                encoding,
+                sample_rate,
+                trace_id,
+            } => {
+                self.submit_remote_voice_transcribe(
+                    wav_base64,
+                    hotwords,
+                    encoding,
+                    sample_rate,
+                    trace_id,
+                    reply,
+                );
+            }
+            other => {
+                let _ = reply.send(self.handle(other));
+            }
         }
-        response
     }
 
     pub fn flush_learning(&mut self) {

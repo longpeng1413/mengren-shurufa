@@ -52,11 +52,19 @@ const FRAME_VOICE_ACK: u8 = 15;
 const FRAME_PHRASES_V2_DIGEST: u8 = 16;
 const FRAME_PHRASES_V2_WANT: u8 = 17;
 const FRAME_PHRASES_V2_DATA: u8 = 18;
+pub(in crate::service) const FRAME_VOICE_ASR_REQ: u8 = 19;
+pub(in crate::service) const FRAME_VOICE_ASR_RESP: u8 = 20;
+const FRAME_FLICK_SYMBOLS_SYNC: u8 = 21;
+const FRAME_FLICK_SYMBOLS_ACK: u8 = 22;
 const MAX_VOICE_TEXT_BYTES: usize = 16 * 1024;
 
 pub(in crate::service) enum PeerCmd {
     PushClipboard,
     PushPhrases,
+    PushFlickSymbols,
+    SyncFlickSymbols {
+        reply: Sender<super::flick_symbols::FlickSyncPeerOutcome>,
+    },
     PushPrivate {
         generation: u64,
         secret: Arc<Secret>,
@@ -69,6 +77,11 @@ pub(in crate::service) enum PeerCmd {
         text: String,
         reply: Sender<bool>,
     },
+    VoiceAsr {
+        req: super::voice_asr::VoiceAsrRequest,
+        reply: Sender<Result<super::voice_asr::VoiceAsrMeasured, super::voice_asr::VoiceAsrError>>,
+    },
+    RefreshMetadata,
     AddressUpdated,
     Reconnect,
     ForceResync,
@@ -131,6 +144,24 @@ impl Transport {
     fn is_relay(&self) -> bool {
         matches!(self, Self::Relay(_))
     }
+
+    fn read_timeout(&self) -> Option<Duration> {
+        match self {
+            Self::Tcp(channel) => channel.stream().read_timeout().ok().flatten(),
+            Self::Relay(channel) => channel.stream().read_timeout().ok().flatten(),
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) {
+        match self {
+            Self::Tcp(channel) => {
+                let _ = channel.stream().set_read_timeout(timeout);
+            }
+            Self::Relay(channel) => {
+                let _ = channel.stream().set_read_timeout(timeout);
+            }
+        }
+    }
 }
 
 struct ActiveConn {
@@ -144,6 +175,10 @@ struct ActiveConn {
     last_lan_probe_addr: Option<SocketAddr>,
 
     phrases_v2: bool,
+    voice_asr: bool,
+    voice_asr_dpcm: bool,
+    flick_symbols: bool,
+    last_flick_digest: Option<[u8; 32]>,
 }
 
 impl ActiveConn {
@@ -158,7 +193,18 @@ impl ActiveConn {
             last_ping_at: Instant::now(),
             last_lan_probe_addr: None,
             phrases_v2: false,
+            voice_asr: false,
+            voice_asr_dpcm: false,
+            flick_symbols: false,
+            last_flick_digest: None,
         }
+    }
+
+    fn apply_capabilities(&mut self, capabilities: u32) {
+        self.phrases_v2 = capabilities & super::metadata::CAP_PHRASES_V2 != 0;
+        self.voice_asr = capabilities & super::metadata::CAP_VOICE_ASR != 0;
+        self.voice_asr_dpcm = capabilities & super::metadata::CAP_VOICE_ASR_DPCM_DEFLATE != 0;
+        self.flick_symbols = capabilities & super::metadata::CAP_FLICK_SYMBOLS != 0;
     }
 }
 
@@ -372,6 +418,47 @@ fn send_phrases_v2(shared: &Shared, conn: &mut ActiveConn) -> Result<(), SyncErr
     Ok(())
 }
 
+fn send_flick_symbols(
+    shared: &Shared,
+    peer_id: &str,
+    conn: &mut ActiveConn,
+    force: bool,
+) -> Result<super::flick_symbols::FlickSyncPeerOutcome, SyncError> {
+    use super::flick_symbols::FlickSyncPeerOutcome;
+    if !conn.flick_symbols {
+        return Ok(FlickSyncPeerOutcome::Unsupported);
+    }
+    let local_bytes = super::flick_symbols::encoded_snapshot(shared)?;
+    let local_digest = super::flick_symbols::digest_of(&local_bytes);
+    if !force && conn.last_flick_digest == Some(local_digest) {
+        return Ok(FlickSyncPeerOutcome::Synced {
+            updated_local: false,
+        });
+    }
+    conn.channel
+        .send(&tagged(FRAME_FLICK_SYMBOLS_SYNC, &local_bytes))?;
+    let reply = conn
+        .channel
+        .receive_limited(super::flick_symbols::MAX_FLICK_SYMBOLS_BYTES + 1)?;
+    if reply == NOT_PAIRED {
+        return Err(SyncError::NotPaired);
+    }
+    if reply.first().copied() != Some(FRAME_FLICK_SYMBOLS_ACK) {
+        return Err(SyncError::Protocol("bad flick symbols ack".into()));
+    }
+    let body = &reply[1..];
+    if body.is_empty() {
+        conn.last_flick_digest = Some(local_digest);
+        return Ok(FlickSyncPeerOutcome::Synced {
+            updated_local: false,
+        });
+    }
+    let (updated_local, synced_digest) =
+        super::flick_symbols::apply_remote_snapshot(shared, peer_id, body)?;
+    conn.last_flick_digest = synced_digest;
+    Ok(FlickSyncPeerOutcome::Synced { updated_local })
+}
+
 fn send_full_sync(shared: &Shared, conn: &mut ActiveConn) -> Result<(), SyncError> {
     let mut replica = shared.replica.clone();
     let filtered = BoundedReplica(&mut replica);
@@ -434,24 +521,37 @@ fn push_private_frame(
     Ok(ack[1] == 1)
 }
 
-fn push_voice_text_frame(conn: &mut ActiveConn, text: &str) -> Result<bool, SyncError> {
+pub(super) enum VoiceSendError {
+    NotPaired,
+    BeforeSent(SyncError),
+    AfterSentAckLost(SyncError),
+}
+
+fn push_voice_text_frame(conn: &mut ActiveConn, text: &str) -> Result<bool, VoiceSendError> {
     if text.is_empty() || text.len() > MAX_VOICE_TEXT_BYTES {
         return Ok(false);
     }
     conn.channel
-        .send(&tagged(FRAME_VOICE_TEXT, text.as_bytes()))?;
-    let ack = conn.channel.receive_limited(32)?;
+        .send(&tagged(FRAME_VOICE_TEXT, text.as_bytes()))
+        .map_err(VoiceSendError::BeforeSent)?;
+    let ack = conn
+        .channel
+        .receive_limited(32)
+        .map_err(VoiceSendError::AfterSentAckLost)?;
     if ack == NOT_PAIRED {
-        return Err(SyncError::NotPaired);
+        return Err(VoiceSendError::NotPaired);
     }
     if ack.len() != 2 || ack[0] != FRAME_VOICE_ACK {
-        return Err(SyncError::Protocol("bad voice ack".into()));
+        return Err(VoiceSendError::AfterSentAckLost(SyncError::Protocol(
+            "bad voice ack".into(),
+        )));
     }
     Ok(ack[1] == 1)
 }
 
 fn handle_not_paired(shared: &Shared, peer: &Peer) {
     tracing::info!(peer = %peer.name, "peer unpaired this device, forgetting it");
+    lock(&shared.peer_caps).remove(&peer.device_id);
     if let Err(error) = lock(&shared.book).remove(&peer.device_id) {
         tracing::warn!(%error, "cannot forget peer");
     }

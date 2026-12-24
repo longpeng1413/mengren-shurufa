@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use bamboo_slip::Waker;
 use qingjian_platform::VoiceConfig;
-use qingjian_voice::VolcengineConfig;
-use qingjian_voice::volcengine;
+use qingjian_voice::{GeminiConfig, GeminiTranscriptionMode, VolcengineConfig, gemini, volcengine};
 use qingjian_voice_offline::{
     DownloadProgress, OfflineConfig, OfflineError, OfflineModelKind, SpeechModel,
 };
@@ -42,6 +41,32 @@ impl VoiceTest {
         let volc = VolcengineConfig::new(key, &config.resource_id);
         self.launch(waker, move || {
             volcengine::test_connection(&volc)
+                .map(|elapsed| tr_args("voice.test_ok", &[("ms", &elapsed.as_millis())]))
+        });
+        Ok(())
+    }
+
+    pub fn start_google(
+        &mut self,
+        config: &VoiceConfig,
+        proxy: &str,
+        waker: Option<Waker>,
+    ) -> Result<(), String> {
+        let Some(key) = config.resolve_gemini_api_key() else {
+            return Err(tr("voice.gemini_no_key").to_owned());
+        };
+        let mode = if config.gemini_mode.trim().eq_ignore_ascii_case("smart") {
+            GeminiTranscriptionMode::Smart
+        } else {
+            GeminiTranscriptionMode::Verbatim
+        };
+        let gemini_config = GeminiConfig::new(key)
+            .with_model(&config.gemini_model)
+            .with_base_url(&config.gemini_base_url)
+            .with_proxy(proxy)
+            .with_mode(mode);
+        self.launch(waker, move || {
+            gemini::test_connection(&gemini_config)
                 .map(|elapsed| tr_args("voice.test_ok", &[("ms", &elapsed.as_millis())]))
         });
         Ok(())
@@ -98,7 +123,6 @@ impl VoiceTest {
     }
 }
 
-/// 把离线错误说成人话；`OfflineError::describe` 已带中文文案，直接用。
 pub fn describe_offline(error: &OfflineError) -> String {
     error.describe()
 }
@@ -293,17 +317,14 @@ pub fn remove_model(model_root: &std::path::Path, kind: OfflineModelKind) -> Res
         .map_err(|error| error.to_string())
 }
 
-/// 模型占用字节数。
 pub fn model_size(model_root: &std::path::Path, kind: OfflineModelKind) -> u64 {
     SpeechModel::with_kind(model_root, kind).size()
 }
 
-/// 模型是否装好。
 pub fn model_installed(model_root: &std::path::Path, kind: OfflineModelKind) -> bool {
     SpeechModel::with_kind(model_root, kind).installed()
 }
 
-/// 要下载的总字节数。
 pub fn model_total_bytes(model_root: &std::path::Path, kind: OfflineModelKind) -> u64 {
     SpeechModel::with_kind(model_root, kind).total_bytes()
 }

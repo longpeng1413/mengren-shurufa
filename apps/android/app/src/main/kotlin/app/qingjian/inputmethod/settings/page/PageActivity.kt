@@ -22,10 +22,12 @@ abstract class PageActivity : Activity() {
     protected lateinit var ui: SettingsWidgets
     protected val prefs by lazy { Settings.preferences(this) }
     private var scroll: ScrollView? = null
+    private var column: LinearLayout? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         ui = SettingsWidgets(this, AppColors.of(this))
+        ensureHost()
         rebuild()
     }
 
@@ -33,30 +35,26 @@ abstract class PageActivity : Activity() {
 
     protected abstract fun content(): List<View>
 
-    protected fun rebuild() {
-        val scrolled = scroll?.scrollY ?: 0
-        val column = LinearLayout(this).apply {
+    private fun ensureHost(): LinearLayout {
+        column?.let { return it }
+        val hostColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(ui.dp(16), 0, ui.dp(16), ui.dp(32))
-            content().forEach(::addView)
         }
-        val scroll = ScrollView(this).apply {
+        val hostScroll = ScrollView(this).apply {
             isVerticalScrollBarEnabled = false
-            addView(column)
-            post { scrollTo(0, scrolled) }
+            addView(hostColumn)
         }
-        this.scroll = scroll
         val bar = ui.topBar(getString(title)) { finish() }
         bar.background = ui.barBackground(bottomLine = true)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(bar)
-            addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            addView(hostScroll, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             root.setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.ime())
-                // 状态栏（含刘海）那一截算顶栏的，留多高由系统给，栏底色一起铺上去
                 view.setPadding(bars.left, 0, bars.right, bars.bottom)
                 bar.setPadding(ui.dp(4), bars.top, ui.dp(4), 0)
                 insets
@@ -64,7 +62,21 @@ abstract class PageActivity : Activity() {
         } else {
             root.fitsSystemWindows = true
         }
+        column = hostColumn
+        scroll = hostScroll
         setContentView(Wash.behind(this, ui.colors, root))
+        return hostColumn
+    }
+
+    protected fun rebuild() {
+        val host = ensureHost()
+        val scroller = scroll
+        val savedScrollY = scroller?.scrollY ?: 0
+        host.removeAllViews()
+        content().forEach(host::addView)
+        if (scroller != null && scroller.scrollY != savedScrollY) {
+            scroller.scrollTo(0, savedScrollY)
+        }
     }
 
     /** 卡片之间的间距。 */

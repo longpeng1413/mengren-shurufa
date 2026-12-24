@@ -22,6 +22,7 @@ static RECEIVE: AtomicBool = AtomicBool::new(false);
 static COMPAT_PASTE: AtomicBool = AtomicBool::new(false);
 static LOCKED: AtomicBool = AtomicBool::new(true);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
+static VOICE_INJECT_LOCK: Mutex<()> = Mutex::new(());
 
 /// 远控客户端释放修饰键存在网络透传延迟，放宽接收端等待上限。
 const VOICE_MODIFIER_RELEASE_TIMEOUT: Duration = Duration::from_millis(1200);
@@ -294,6 +295,9 @@ pub(crate) fn input_current(trigger_vk: Option<u32>) {
 
 /// 把远端语音直输过来的文字通过 Unicode SendInput 打进当前焦点输入框（不碰剪贴板）。
 pub(crate) fn inject_voice_text(text: &str) -> bool {
+    let _inject_guard = VOICE_INJECT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let chars = text.chars().count();
     if text.is_empty() {
         tracing::warn!(
@@ -496,5 +500,17 @@ mod tests {
         assert!(heal_stale_lock_with(|| true));
         assert!(!is_locked());
         lock();
+    }
+
+    #[test]
+    fn voice_inject_lock_recovers_from_poison() {
+        let _ = std::thread::spawn(|| {
+            let _guard = super::VOICE_INJECT_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            panic!("poison voice inject lock");
+        })
+        .join();
+        assert!(!super::inject_voice_text(""));
     }
 }

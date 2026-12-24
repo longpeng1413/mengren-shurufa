@@ -1,11 +1,8 @@
-//! 下载模型：逐个文件写 `<名字>.part`，再下载时带 Range 从断点续传；下完核对大小与 SHA-256 才改名，全部通过后写校验标记。
-//! 阻塞到下完、出错或被取消，壳在后台线程调，进度经 [`DownloadProgress`] 轮询。
-
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
@@ -74,28 +71,51 @@ impl DownloadProgress {
     }
 }
 
-/// 进程里同一时间只下一份。
-static RUNNING: AtomicBool = AtomicBool::new(false);
+static ACTIVE_ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-pub(super) fn running() -> bool {
-    RUNNING.load(Ordering::Relaxed)
+fn lock_active_roots() -> MutexGuard<'static, Vec<PathBuf>> {
+    ACTIVE_ROOTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct RunningGuard;
+pub(super) fn running() -> bool {
+    !lock_active_roots().is_empty()
+}
+
+pub(super) fn running_under(root: &Path) -> bool {
+    lock_active_roots().iter().any(|active| active == root)
+}
+
+pub(super) struct RunningGuard {
+    root: PathBuf,
+}
+
+impl RunningGuard {
+    pub(super) fn acquire(root: &Path) -> Result<Self, OfflineError> {
+        let mut active = lock_active_roots();
+        if active.iter().any(|entry| entry == root) {
+            return Err(OfflineError::Busy);
+        }
+        let root = root.to_path_buf();
+        active.push(root.clone());
+        Ok(Self { root })
+    }
+}
 
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        RUNNING.store(false, Ordering::Relaxed);
+        let mut active = lock_active_roots();
+        if let Some(pos) = active.iter().position(|entry| entry == &self.root) {
+            active.swap_remove(pos);
+        }
     }
 }
 
 impl SpeechModel {
     /// 下载缺的文件；`proxy` 为空不走代理（形如 `http://host:port`）。已装好的直接返回。
     pub fn download(&self, proxy: &str, progress: &DownloadProgress) -> Result<(), OfflineError> {
-        if RUNNING.swap(true, Ordering::Relaxed) {
-            return Err(OfflineError::Busy);
-        }
-        let _guard = RunningGuard;
+        let _guard = RunningGuard::acquire(&self.root)?;
         progress.begin(self.total_bytes());
         if self.installed() {
             progress
@@ -403,7 +423,6 @@ async fn fetch(
     }
     let mut response = run_cancellable(progress, request.send()).await?;
     match response.status().as_u16() {
-        // 服务器不认 Range：从头来
         200 => offset = 0,
         206 => {}
         status => return Err(OfflineError::Http(status)),
@@ -503,7 +522,7 @@ fn verify(path: &Path, file: &ModelFile) -> Result<(), OfflineError> {
     }
 }
 
-/// rustls + 内置根证书（安卓没有可链的系统 TLS）；GitHub 的下载会跳到 objects.githubusercontent.com。
+// 安卓无系统 TLS 链，固定使用 rustls + 内置根证书。
 fn client(proxy: &str) -> Result<reqwest::Client, OfflineError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -528,10 +547,7 @@ fn client(proxy: &str) -> Result<reqwest::Client, OfflineError> {
     Ok(builder.build()?)
 }
 
-/// 这么久收不到数据当卡住了。
 const STALL_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// 连续下载这么久仍低于下限速率，自动换下一源断点续传。
 const SLOW_CHECK_WINDOW: Duration = Duration::from_secs(10);
 const MIN_MIRROR_SPEED_BPS: u64 = 250 * 1024;
 

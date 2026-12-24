@@ -3,11 +3,11 @@
 //! 会话由世代句柄定位，每个 JNI 出口拦截完整调用中的 panic。
 
 mod catalog;
-mod clipboard;
+pub(crate) mod clipboard;
 mod cloud;
 mod expression;
 mod handles;
-mod logging;
+pub(crate) mod logging;
 mod member;
 mod operations;
 mod options;

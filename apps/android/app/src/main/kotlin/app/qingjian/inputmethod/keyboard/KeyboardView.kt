@@ -347,7 +347,11 @@ class KeyboardView(
                 }
                 when {
                     choosing -> choicePopup.finish()?.let { chosen ->
-                        if (choiceKey == Key.Language) listener.onLanguageChoice(chosen) else listener.onKeyChoice(choiceItems[chosen])
+                        if (choiceKey == Key.Language) {
+                            listener.onLanguageChoice(chosen)
+                        } else {
+                            commitChoice(choiceKey, choiceItems[chosen])
+                        }
                     }
                     slot?.key == Key.Backspace -> finishDelete(pointer)
                     spoke -> listener.onVoiceRelease(cancel = false)
@@ -477,7 +481,16 @@ class KeyboardView(
     }
 
     private fun flick(key: Key) {
-        if ((key as? Key.Letter)?.flickShift == true) listener.onKey(Key.Shift) else key.flick?.let(listener::onKeyChoice)
+        if ((key as? Key.Letter)?.flickShift == true) {
+            listener.onKey(Key.Shift)
+        } else {
+            key.flick?.let { commitChoice(key, it) }
+        }
+    }
+
+    private fun commitChoice(key: Key?, text: String) {
+        val punct = (key as? Key.Text)?.takeIf { text == it.hint }?.hintPunct
+        if (punct != null) listener.onKey(Key.Text(text, punct = punct)) else listener.onKeyChoice(text)
     }
 
     /** 长按气泡里的项：中英键是语言名，其余是键自己的。 */

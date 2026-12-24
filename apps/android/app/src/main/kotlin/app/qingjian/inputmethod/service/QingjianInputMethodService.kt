@@ -24,6 +24,7 @@ import app.qingjian.inputmethod.core.store.PhraseItem
 import app.qingjian.inputmethod.keyboard.Haptics
 import app.qingjian.inputmethod.keyboard.KeyboardView
 import app.qingjian.inputmethod.keyboard.ShiftState
+import app.qingjian.inputmethod.keyboard.layout.FlickSymbols
 import app.qingjian.inputmethod.keyboard.layout.Key
 import app.qingjian.inputmethod.panel.PanelActions
 import app.qingjian.inputmethod.panel.PanelKind
@@ -46,6 +47,7 @@ import app.qingjian.inputmethod.translate.QuickTranslate
 import app.qingjian.inputmethod.translate.TranslateBar
 import app.qingjian.inputmethod.voice.VoiceConfig
 import app.qingjian.inputmethod.voice.VoiceInput
+import app.qingjian.inputmethod.voice.VoiceMemoryPolicy
 
 /** 输入法服务：管生命周期、设置与视图，输入逻辑在 [Composer]。 */
 class QingjianInputMethodService :
@@ -59,23 +61,22 @@ class QingjianInputMethodService :
     private lateinit var composer: Composer
     private var panel: InputPanel? = null
 
-    /** 当前输入框的回车键文字，见 [enterLabel]。 */
     private var enterLabel: String? = null
-
-    /** 候选条上最新的拼音与候选，展开候选时交给候选网格。 */
     private var shownPreedit = ""
     private var shownCandidates: List<Candidate> = emptyList()
-
-    /** 拖动调高度开始时的百分比；拖动中不为 null。 */
     private var resizeFrom: Int? = null
-
-    /** 就地改设置会重建键盘，重建完重新打开这个面板。 */
     private var reopenPanel: PanelKind? = null
 
     private val clipboardWatcher get() = (application as QingjianApp).clipboardWatcher
     private val clipboardBridge by lazy { ServiceClipboardBridge(this) }
+    private val showCoordinator = KeyboardShowCoordinator()
+    private val hideReleaseRunnable = Runnable {
+        if (!showCoordinator.windowVisible && !voice.active) {
+            engine.trimUiMemory()
+            Engine.trimVoiceMemory(urgent = false, minIdleMs = VoiceMemoryPolicy.IDLE_MIN_AGE_MS)
+        }
+    }
 
-    /** 浮在键盘上方接管打字的编辑条（自定义短语编辑框、快捷翻译）；null 是没开。 */
     private var editor: FloatingEditor? = null
 
     internal val activePanel: InputPanel? get() = panel
@@ -98,7 +99,6 @@ class QingjianInputMethodService :
     /** 返回键关了面板，它的抬起也要吞掉。 */
     private var backConsumed = false
 
-    /** 自己写设置（拖完高度）时不重建键盘。 */
     private var writingSettings = false
 
     private inline fun writeSetting(block: () -> Unit) {
@@ -128,8 +128,18 @@ class QingjianInputMethodService :
         externalSync ?: ServiceExternalSync(this, clipboardBridge.mainHandler) { block -> writeSetting(block) }
             .also { externalSync = it }
 
+    private val rebuildForFlick = Runnable {
+        setInputView(onCreateInputView())
+    }
+
     private val settingsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        if (!writingSettings && !ServiceExternalSync.isRuntimeSettingKey(key)) setInputView(onCreateInputView())
+        if (writingSettings || ServiceExternalSync.isRuntimeSettingKey(key)) return@OnSharedPreferenceChangeListener
+        if (key?.startsWith(FlickSymbols.PREFIX) == true) {
+            clipboardBridge.mainHandler.removeCallbacks(rebuildForFlick)
+            clipboardBridge.mainHandler.post(rebuildForFlick)
+            return@OnSharedPreferenceChangeListener
+        }
+        setInputView(onCreateInputView())
     }
     private val cloudListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> syncCloud() }
     private val voiceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, _ -> syncVoice() }
@@ -172,6 +182,10 @@ class QingjianInputMethodService :
     }
 
     override fun onDestroy() {
+        showCoordinator.onWindowHidden()
+        KeyboardVisibility.visible = false
+        clipboardBridge.mainHandler.removeCallbacks(hideReleaseRunnable)
+        clipboardBridge.mainHandler.removeCallbacks(rebuildForFlick)
         clipboardBridge.stopHintPolling(clearBar = false)
         clipboardBridge.mainHandler.removeCallbacksAndMessages(null)
         externalSync?.close()
@@ -183,6 +197,8 @@ class QingjianInputMethodService :
         Settings.preferences(this).unregisterOnSharedPreferenceChangeListener(settingsListener)
         SecretStore.prefs(this).unregisterOnSharedPreferenceChangeListener(cloudListener)
         VoiceConfig.prefs(this).unregisterOnSharedPreferenceChangeListener(voiceListener)
+        engine.trimUiMemory()
+        Engine.trimVoiceMemory(urgent = true, minIdleMs = 0L)
         engine.close()
         super.onDestroy()
     }
@@ -262,6 +278,34 @@ class QingjianInputMethodService :
         if (attribute.wantsNumbers()) composer.showNumbers()
     }
 
+    private fun onKeyboardVisible() {
+        clipboardBridge.mainHandler.removeCallbacks(hideReleaseRunnable)
+        KeyboardVisibility.visible = true
+        if (showCoordinator.onWindowActive()) {
+            clipboardWatcher.capture()
+            ClipboardSync.poke(this)
+            maybePrewarmVoice()
+        }
+        clipboardBridge.startHintPolling()
+    }
+
+    private fun maybePrewarmVoice() {
+        if (composer.privateInput) return
+        val config = VoiceConfig.load(this)
+        val mem = VoiceMemoryPolicy.queryDeviceMemory(this)
+        if (VoiceMemoryPolicy.shouldPrewarmOnShow(
+                isOffline = config.provider == VoiceConfig.PROVIDER_OFFLINE,
+                isPrivate = composer.privateInput,
+                modelId = config.offlineModel,
+                totalMemBytes = mem.totalBytes,
+                availMemBytes = mem.availBytes,
+                lowMemory = mem.lowMemory,
+            )
+        ) {
+            engine.warmupVoice()
+        }
+    }
+
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         val sync = ensureExternalSync()
@@ -273,12 +317,7 @@ class QingjianInputMethodService :
             updateFullscreenMode()
         }
         syncCloud()
-        clipboardWatcher.capture()
-        ClipboardSync.poke(this)
-        if (!composer.privateInput) {
-            engine.warmupVoice()
-        }
-        clipboardBridge.startHintPolling()
+        onKeyboardVisible()
     }
 
     override fun onEvaluateInputViewShown(): Boolean {
@@ -293,15 +332,14 @@ class QingjianInputMethodService :
     override fun onWindowShown() {
         super.onWindowShown()
         AppLog.info("window shown")
-        clipboardWatcher.capture()
-        ClipboardSync.poke(this)
-        if (!composer.privateInput) {
-            engine.warmupVoice()
-        }
-        clipboardBridge.startHintPolling()
+        onKeyboardVisible()
     }
 
     override fun onWindowHidden() {
+        showCoordinator.onWindowHidden()
+        KeyboardVisibility.visible = false
+        clipboardBridge.mainHandler.removeCallbacks(hideReleaseRunnable)
+        clipboardBridge.mainHandler.postDelayed(hideReleaseRunnable, VoiceMemoryPolicy.HIDE_GRACE_MS)
         clipboardBridge.stopHintPolling(clearBar = true)
         super.onWindowHidden()
         AppLog.info("window hidden")
@@ -586,10 +624,14 @@ class QingjianInputMethodService :
     override val voiceBlocked: Boolean get() = composer.privateInput
 
     private fun voiceInput() {
+        clipboardBridge.mainHandler.removeCallbacks(hideReleaseRunnable)
         voice.start(holding = false)
     }
 
-    override fun onVoiceHold(): Boolean = voice.start(holding = true)
+    override fun onVoiceHold(): Boolean {
+        clipboardBridge.mainHandler.removeCallbacks(hideReleaseRunnable)
+        return voice.start(holding = true)
+    }
     override fun onVoiceDrag(screenX: Float, screenY: Float) = voice.drag(screenX, screenY)
     override fun onVoiceRelease(cancel: Boolean) = voice.release(cancel)
     override fun onSwipe(input: String) = composer.onSwipe(input)

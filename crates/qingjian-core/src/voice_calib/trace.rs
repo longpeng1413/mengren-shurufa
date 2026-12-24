@@ -5,22 +5,21 @@ use std::time::{Duration, Instant};
 use crate::sentence::{LanguageModel, is_han, segment_clause_spans, splits_segmented_word};
 
 use super::CharPinyinMap;
-use super::lexicon::{is_learned_prefix_stop, is_valid_learned_rule};
+use super::lexicon::{
+    is_learned_prefix_stop, is_protected_two_letter_ascii, is_valid_learned_rule,
+};
 
 /// 语音上屏后多少秒内的退格改打才算对本次语音的纠错。
 pub(crate) const VOICE_TRACE_WINDOW: Duration = Duration::from_secs(60);
 
-/// 常见高频 2 字母真实英文缩写，绝不作为句中错词被自动学习覆盖。
-const PROTECTED_TWO_LETTER_ASCII: [&str; 26] = [
-    "ai", "ok", "ui", "ux", "os", "ip", "id", "tv", "pc", "vr", "ar", "it", "pr", "hr", "pm", "qa",
-    "ci", "cd", "db", "js", "ts", "go", "vs", "qq", "wx", "io",
-];
+const MAX_SELECTION_CHARS: usize = 10;
 
-/// 最近一次语音上屏的追踪状态：用于捕捉用户紧接着退格删除并改打同音词的行为。
+/// 最近一次语音上屏的追踪状态：用于捕捉用户紧接着退格删除或选区覆盖并改打的行为。
 #[derive(Debug, Clone)]
 pub(crate) struct VoiceCommitTrace {
     pub(crate) chars: Vec<char>,
     pub(crate) erased_chars: usize,
+    pub(crate) replaced_selection: Option<String>,
     pub(crate) committed_at: Instant,
 }
 
@@ -29,6 +28,7 @@ impl VoiceCommitTrace {
         Self {
             chars: text.chars().collect(),
             erased_chars: 0,
+            replaced_selection: None,
             committed_at: Instant::now(),
         }
     }
@@ -37,41 +37,62 @@ impl VoiceCommitTrace {
         self.committed_at.elapsed() > VOICE_TRACE_WINDOW
     }
 
-    /// 记一次退格（最多退到这段语音上屏的字数）。
     pub(crate) fn note_backspace(&mut self) {
         if self.erased_chars < self.chars.len() {
             self.erased_chars += 1;
         }
     }
 
-    /// 匹配用户刚改打的纠错词：支持句尾删改、句中单字/词改错，以及 25 秒内无退格的纯中英混排唯一覆盖。
-    /// `erased_chars == 0` 绝不触发 `match_unique_two_letter_prefix`，杜绝不退格打字把 `AI` 误学成 `安装`。
+    pub(crate) fn set_replaced_selection(&mut self, selected: &str) {
+        self.replaced_selection = clean_selection_text(selected);
+    }
+
+    pub(crate) fn clear_replaced_selection(&mut self) {
+        self.replaced_selection = None;
+    }
+
+    /// 匹配本次语音上屏后的改打纠错；无退格且无选区覆盖时不触发纯汉/纯英学习。
     pub(crate) fn match_correction(
         &mut self,
         typed_text: &str,
         pinyin: &CharPinyinMap,
         lm: &dyn LanguageModel,
     ) -> Option<(String, String)> {
+        let replaced_selection = self.replaced_selection.take();
         if self.chars.is_empty() || self.is_expired() {
             return None;
         }
-        let typed_chars: Vec<char> = typed_text.chars().collect();
+        let normalized_typed = normalize_inner_spaces(typed_text.trim());
+        let typed_chars: Vec<char> = normalized_typed.chars().collect();
         let len = typed_chars.len();
-        if !(1..=6).contains(&len) || !typed_chars.iter().all(|c| is_han(*c)) {
-            return None;
-        }
-        if self.erased_chars == 0
-            && (len > 3 || self.committed_at.elapsed() > Duration::from_secs(25))
-        {
+        if len == 0 {
             return None;
         }
 
-        let (matched_pos, wrong_len) = if self.erased_chars > 0 {
+        let is_pure_han = (1..=6).contains(&len) && typed_chars.iter().all(|c| is_han(*c));
+        let is_english_or_mixed = !is_pure_han
+            && (2..=12).contains(&len)
+            && typed_chars.iter().any(|c| c.is_ascii_alphabetic())
+            && typed_chars
+                .iter()
+                .all(|c| is_han(*c) || c.is_ascii_alphanumeric() || *c == ' ');
+        if !is_pure_han && !is_english_or_mixed {
+            return None;
+        }
+
+        let (matched_pos, wrong_len) = if let Some(selected) = replaced_selection {
+            self.match_replaced_selection(&selected, &typed_chars, is_pure_han, pinyin)?
+        } else if is_english_or_mixed {
+            if self.erased_chars == 0 {
+                return None;
+            }
+            self.match_tail_english_or_mixed(&typed_chars, pinyin)
+                .or_else(|| match_unique_ascii_in_sentence(&self.chars, &typed_chars))?
+        } else if self.erased_chars > 0 {
             self.match_tail(&typed_chars, pinyin)
                 .or_else(|| self.match_unique_in_sentence(&typed_chars, pinyin, lm))?
         } else {
-            // 未按退格直接覆盖时，只允许中英混排唯一匹配（如 B安 -> 币安），严禁匹配纯英文词或纯汉字
-            if len < 2 {
+            if !(2..=3).contains(&len) || self.committed_at.elapsed() > Duration::from_secs(25) {
                 return None;
             }
             match_unique_mixed_ascii_han(&self.chars, &typed_chars, pinyin)?
@@ -88,20 +109,36 @@ impl VoiceCommitTrace {
         Some((wrong, right))
     }
 
+    fn match_replaced_selection(
+        &self,
+        selected: &str,
+        typed_chars: &[char],
+        is_pure_han: bool,
+        pinyin: &CharPinyinMap,
+    ) -> Option<(usize, usize)> {
+        let (pos, wrong_len) = find_unique_selection(&self.chars, selected)?;
+        let wrong_slice = &self.chars[pos..pos + wrong_len];
+        if wrong_slice == typed_chars {
+            return None;
+        }
+        let valid = if is_pure_han {
+            selection_matches_han_target(wrong_slice, typed_chars, pinyin)
+        } else {
+            matches_english_or_mixed_target(wrong_slice, typed_chars, pinyin)
+        };
+        valid.then_some((pos, wrong_len))
+    }
+
     fn match_tail(&self, typed_chars: &[char], pinyin: &CharPinyinMap) -> Option<(usize, usize)> {
-        let start = self.chars.len().saturating_sub(self.erased_chars);
-        let mut slice = &self.chars[start..];
-        while let Some(&last) = slice.last() {
-            if is_trailing_punct(last) {
-                slice = &slice[..slice.len() - 1];
-            } else {
-                break;
-            }
+        let (start, slice) = self.erased_tail_slice();
+        if slice.is_empty() {
+            return None;
         }
         let matches = if typed_chars.len() >= 2 {
             pinyin.is_near_homophone(slice, typed_chars)
         } else {
             pinyin.is_homophone(slice, typed_chars, true)
+                || (slice.len() == 1 && pinyin.is_near_char(slice[0], typed_chars[0]))
         };
         if slice.len() == typed_chars.len()
             && slice != typed_chars
@@ -110,13 +147,13 @@ impl VoiceCommitTrace {
         {
             return Some((start, slice.len()));
         }
-        // 中英混排/英文错词退格匹配（如删掉 B安 / be安 / BM / Bon 再打 币安）
         if (1..=8).contains(&slice.len())
             && slice != typed_chars
             && slice.iter().any(|c| c.is_ascii_alphabetic())
             && slice
                 .iter()
                 .all(|c| is_han(*c) || c.is_ascii_alphanumeric() || *c == ' ')
+            && !is_protected_slice(slice)
         {
             let shares_han = slice.iter().any(|&sc| {
                 is_han(sc)
@@ -137,6 +174,30 @@ impl VoiceCommitTrace {
         None
     }
 
+    fn match_tail_english_or_mixed(
+        &self,
+        typed_chars: &[char],
+        pinyin: &CharPinyinMap,
+    ) -> Option<(usize, usize)> {
+        let (start, slice) = self.erased_tail_slice();
+        if slice.is_empty() || slice == typed_chars {
+            return None;
+        }
+        matches_english_or_mixed_target(slice, typed_chars, pinyin).then_some((start, slice.len()))
+    }
+
+    fn erased_tail_slice(&self) -> (usize, &[char]) {
+        let mut start = self.chars.len().saturating_sub(self.erased_chars);
+        let mut end = self.chars.len();
+        while end > start && is_trailing_punct(self.chars[end - 1]) {
+            end -= 1;
+        }
+        while start < end && matches!(self.chars[start], ' ' | '\t') {
+            start += 1;
+        }
+        (start, &self.chars[start..end])
+    }
+
     fn match_unique_in_sentence(
         &self,
         typed_chars: &[char],
@@ -147,7 +208,6 @@ impl VoiceCommitTrace {
         if self.chars.len() < len {
             return None;
         }
-        // 退格过多却只重打 1 个字，通常是大段删改后的新句，不再猜句中单字
         if len == 1 && self.erased_chars > 3 {
             return None;
         }
@@ -161,14 +221,12 @@ impl VoiceCommitTrace {
                 continue;
             }
             if len == 1 {
-                // 单字句中改错：必须左右至少有一侧紧邻汉字（不能是夹在标点间的孤立单字）
                 let has_han_neighbor = (pos > 0 && is_han(self.chars[pos - 1]))
                     || (pos + 1 < self.chars.len() && is_han(self.chars[pos + 1]));
                 if !has_han_neighbor {
                     continue;
                 }
             } else if splits_segmented_word(&clause_spans, pos, pos + len) {
-                // 多字句中匹配：不得拦腰切开原句高频多字整词
                 continue;
             }
             let matches = if len >= 2 {
@@ -187,7 +245,31 @@ impl VoiceCommitTrace {
         if count == 1 {
             return found;
         }
-        // 2 字以上纠错（且已经发生退格）：补充中英混排与 2 字母独立错词唯一匹配
+        if len == 1 && count == 0 && self.erased_chars <= 2 {
+            let mut near_found = None;
+            let mut near_count = 0usize;
+            for pos in 0..self.chars.len() {
+                let ch = self.chars[pos];
+                if ch == typed_chars[0] || !is_han(ch) {
+                    continue;
+                }
+                let has_han_neighbor = (pos > 0 && is_han(self.chars[pos - 1]))
+                    || (pos + 1 < self.chars.len() && is_han(self.chars[pos + 1]));
+                if !has_han_neighbor {
+                    continue;
+                }
+                if pinyin.is_near_char(ch, typed_chars[0]) {
+                    near_count += 1;
+                    if near_count > 1 {
+                        return None;
+                    }
+                    near_found = Some((pos, 1));
+                }
+            }
+            if near_count == 1 {
+                return near_found;
+            }
+        }
         match_unique_mixed_ascii_han(&self.chars, typed_chars, pinyin)
             .or_else(|| match_unique_two_letter_prefix(&self.chars, typed_chars, pinyin))
     }
@@ -302,12 +384,8 @@ fn match_unique_two_letter_prefix(
         if !left_ok || !right_ok {
             continue;
         }
-        let pair_lower = [
-            chars[pos].to_ascii_lowercase(),
-            chars[pos + 1].to_ascii_lowercase(),
-        ];
-        let pair_str: String = pair_lower.iter().collect();
-        if PROTECTED_TWO_LETTER_ASCII.contains(&pair_str.as_str()) {
+        let pair_str: String = [chars[pos], chars[pos + 1]].iter().collect();
+        if is_protected_two_letter_ascii(&pair_str) {
             continue;
         }
         let right_han = (pos + 2 < n && is_han(chars[pos + 2]))
@@ -483,4 +561,391 @@ fn is_trailing_punct(c: char) -> bool {
             | ' '
             | '\t'
     )
+}
+
+fn is_selection_edge_noise(c: char) -> bool {
+    c.is_whitespace()
+        || is_trailing_punct(c)
+        || matches!(
+            c,
+            '(' | ')'
+                | '（'
+                | '）'
+                | '['
+                | ']'
+                | '【'
+                | '】'
+                | '"'
+                | '\''
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '《'
+                | '》'
+        )
+}
+
+fn normalize_inner_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn clean_selection_text(selected: &str) -> Option<String> {
+    let trimmed = selected.trim_matches(is_selection_edge_noise);
+    let cleaned = normalize_inner_spaces(trimmed);
+    let len = cleaned.chars().count();
+    if !(1..=MAX_SELECTION_CHARS).contains(&len) {
+        return None;
+    }
+    if !cleaned
+        .chars()
+        .any(|c| is_han(c) || c.is_ascii_alphanumeric())
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+fn find_unique_selection(chars: &[char], selected: &str) -> Option<(usize, usize)> {
+    let target: Vec<char> = selected.chars().collect();
+    let tlen = target.len();
+    if tlen == 0 || chars.len() < tlen {
+        return None;
+    }
+    let starts_ascii = target[0].is_ascii_alphanumeric();
+    let ends_ascii = target[tlen - 1].is_ascii_alphanumeric();
+    let mut found = None;
+    for pos in 0..=(chars.len() - tlen) {
+        if starts_ascii && pos > 0 && chars[pos - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        if ends_ascii && pos + tlen < chars.len() && chars[pos + tlen].is_ascii_alphanumeric() {
+            continue;
+        }
+        let eq = chars[pos..pos + tlen]
+            .iter()
+            .zip(target.iter())
+            .all(|(&a, &b)| {
+                if a.is_ascii() && b.is_ascii() {
+                    a.eq_ignore_ascii_case(&b)
+                } else {
+                    a == b
+                }
+            });
+        if eq {
+            if found.is_some() {
+                return None;
+            }
+            found = Some((pos, tlen));
+        }
+    }
+    found
+}
+
+fn is_protected_slice(slice: &[char]) -> bool {
+    if slice.len() == 2 && slice.iter().all(|c| c.is_ascii_alphabetic()) {
+        let s: String = slice.iter().collect();
+        return is_protected_two_letter_ascii(&s);
+    }
+    false
+}
+
+fn selection_matches_han_target(wrong: &[char], typed: &[char], pinyin: &CharPinyinMap) -> bool {
+    if wrong.iter().all(|c| is_han(*c)) {
+        if wrong.len() != typed.len() {
+            return false;
+        }
+        return if typed.len() == 1 {
+            pinyin.is_homophone(wrong, typed, true) || pinyin.is_near_char(wrong[0], typed[0])
+        } else {
+            pinyin.is_near_homophone(wrong, typed)
+        };
+    }
+    if (1..=8).contains(&wrong.len())
+        && wrong.iter().any(|c| c.is_ascii_alphabetic())
+        && wrong
+            .iter()
+            .all(|c| is_han(*c) || c.is_ascii_alphanumeric() || *c == ' ')
+        && !is_protected_slice(wrong)
+    {
+        let shares_han = wrong.iter().any(|&sc| {
+            is_han(sc)
+                && typed.iter().any(|&tc| {
+                    sc == tc
+                        || pinyin.is_homophone(&[sc], &[tc], true)
+                        || pinyin.is_near_char(sc, tc)
+                })
+        });
+        let first_ascii_matches = wrong
+            .iter()
+            .find(|c| c.is_ascii_alphabetic())
+            .is_some_and(|&ch| pinyin.first_initial_matches_ascii(typed[0], ch));
+        return shares_han || first_ascii_matches;
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AsciiMatchTier {
+    EditDistance,
+    AcousticOnset,
+}
+
+fn classify_pure_ascii_match(wrong: &[char], typed: &[char]) -> Option<AsciiMatchTier> {
+    if wrong.len() < 2
+        || wrong.len() > MAX_SELECTION_CHARS
+        || !wrong.iter().any(|c| c.is_ascii_alphabetic())
+        || !wrong.iter().all(|c| c.is_ascii_alphanumeric() || *c == ' ')
+        || is_protected_slice(wrong)
+    {
+        return None;
+    }
+    let w_norm: Vec<u8> = wrong
+        .iter()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase() as u8)
+        .collect();
+    let t_norm: Vec<u8> = typed
+        .iter()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase() as u8)
+        .collect();
+    if w_norm.len() < 2 || t_norm.is_empty() {
+        return None;
+    }
+    if typed.iter().any(|c| is_han(*c)) {
+        if w_norm.len() > typed.len() + 3 {
+            return None;
+        }
+        let w_first = *w_norm.iter().find(|b| b.is_ascii_alphabetic())?;
+        let t_first = *t_norm.iter().find(|b| b.is_ascii_alphabetic())?;
+        return ascii_onset_compatible(w_first as char, t_first as char)
+            .then_some(AsciiMatchTier::AcousticOnset);
+    }
+    if w_norm.len() * 2 < t_norm.len() || t_norm.len() * 2 < w_norm.len() {
+        return None;
+    }
+    let max_len = w_norm.len().max(t_norm.len());
+    let dist = ascii_edit_distance(&w_norm, &t_norm);
+    if dist <= (max_len / 2).max(2) {
+        return Some(AsciiMatchTier::EditDistance);
+    }
+    let w_first = *w_norm.iter().find(|b| b.is_ascii_alphabetic())?;
+    let t_first = *t_norm.iter().find(|b| b.is_ascii_alphabetic())?;
+    ascii_onset_compatible(w_first as char, t_first as char)
+        .then_some(AsciiMatchTier::AcousticOnset)
+}
+
+fn matches_english_or_mixed_target(wrong: &[char], typed: &[char], pinyin: &CharPinyinMap) -> bool {
+    if wrong.len() < 2 || wrong.len() > MAX_SELECTION_CHARS || wrong == typed {
+        return false;
+    }
+    if !wrong
+        .iter()
+        .all(|c| is_han(*c) || c.is_ascii_alphanumeric() || *c == ' ')
+    {
+        return false;
+    }
+    let wrong_has_han = wrong.iter().any(|c| is_han(*c));
+    if !wrong_has_han {
+        return classify_pure_ascii_match(wrong, typed).is_some();
+    }
+    matches_han_wrong_for_english_or_mixed(wrong, typed, pinyin)
+}
+
+fn matches_han_wrong_for_english_or_mixed(
+    wrong: &[char],
+    typed: &[char],
+    pinyin: &CharPinyinMap,
+) -> bool {
+    let typed_has_han = typed.iter().any(|c| is_han(*c));
+    if typed_has_han {
+        let typed_han_count = typed.iter().filter(|c| is_han(**c)).count();
+        if wrong.len() < typed_han_count + 1 || wrong.len() > typed.len() + 3 {
+            return false;
+        }
+        let suffix_han_len = typed.iter().rev().take_while(|c| is_han(**c)).count();
+        if suffix_han_len > 0 && wrong.len() > suffix_han_len {
+            let w_tail = &wrong[wrong.len() - suffix_han_len..];
+            let t_tail = &typed[typed.len() - suffix_han_len..];
+            let prefix_len = wrong.len() - suffix_han_len;
+            if (1..=4).contains(&prefix_len)
+                && w_tail.iter().all(|c| is_han(*c))
+                && han_slice_matches(w_tail, t_tail, pinyin)
+            {
+                return true;
+            }
+        }
+        let prefix_han_len = typed.iter().take_while(|c| is_han(**c)).count();
+        if prefix_han_len > 0 && wrong.len() > prefix_han_len {
+            let w_head = &wrong[..prefix_han_len];
+            let t_head = &typed[..prefix_han_len];
+            let suffix_len = wrong.len() - prefix_han_len;
+            if (1..=4).contains(&suffix_len)
+                && w_head.iter().all(|c| is_han(*c))
+                && han_slice_matches(w_head, t_head, pinyin)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    let han_count = wrong.iter().filter(|c| is_han(**c)).count();
+    if !(2..=6).contains(&wrong.len()) || han_count == 0 || wrong.len() > typed.len().max(2) {
+        return false;
+    }
+    let Some(first_ascii) = typed.iter().copied().find(|c| c.is_ascii_alphabetic()) else {
+        return false;
+    };
+    let first_wrong = wrong[0];
+    if is_han(first_wrong) {
+        han_initial_matches_ascii_acoustic(pinyin, first_wrong, first_ascii)
+    } else if first_wrong.is_ascii_alphabetic() {
+        ascii_onset_compatible(first_wrong, first_ascii)
+    } else {
+        false
+    }
+}
+
+fn han_slice_matches(a: &[char], b: &[char], pinyin: &CharPinyinMap) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    if a.len() == 1 {
+        a[0] == b[0] || pinyin.is_homophone(a, b, true) || pinyin.is_near_char(a[0], b[0])
+    } else {
+        pinyin.is_near_homophone(a, b)
+    }
+}
+
+fn match_unique_ascii_in_sentence(chars: &[char], typed_chars: &[char]) -> Option<(usize, usize)> {
+    if typed_chars.iter().any(|c| is_han(*c)) {
+        return None;
+    }
+    let n = chars.len();
+    let mut edit_found = None;
+    let mut edit_count = 0usize;
+    let mut onset_found = None;
+    let mut onset_count = 0usize;
+
+    let mut i = 0;
+    while i < n {
+        if !chars[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && chars[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let window = &chars[start..i];
+        if window == typed_chars {
+            continue;
+        }
+        match classify_pure_ascii_match(window, typed_chars) {
+            Some(AsciiMatchTier::EditDistance) => {
+                edit_count += 1;
+                edit_found = Some((start, i - start));
+            }
+            Some(AsciiMatchTier::AcousticOnset) => {
+                onset_count += 1;
+                onset_found = Some((start, i - start));
+            }
+            None => {}
+        }
+    }
+
+    if edit_count == 1 {
+        return edit_found;
+    }
+    if edit_count > 1 {
+        return None;
+    }
+    if onset_count == 1 {
+        return onset_found;
+    }
+    None
+}
+
+fn ascii_onset_compatible(a: char, b: char) -> bool {
+    let a = a.to_ascii_lowercase();
+    let b = b.to_ascii_lowercase();
+    if a == b {
+        return true;
+    }
+    let pair = if a < b { (a, b) } else { (b, a) };
+    matches!(
+        pair,
+        ('c', 'g')
+            | ('c', 'k')
+            | ('c', 'q')
+            | ('g', 'k')
+            | ('g', 'q')
+            | ('k', 'q')
+            | ('d', 't')
+            | ('b', 'p')
+            | ('f', 'v')
+            | ('c', 's')
+            | ('c', 'z')
+            | ('s', 'z')
+            | ('m', 'n')
+            | ('l', 'r')
+    )
+}
+
+fn han_initial_matches_ascii_acoustic(
+    pinyin: &CharPinyinMap,
+    han: char,
+    ascii_letter: char,
+) -> bool {
+    if pinyin.first_initial_matches_ascii(han, ascii_letter) {
+        return true;
+    }
+    let target = ascii_letter.to_ascii_lowercase();
+    pinyin.exact_readings(han).iter().any(|syllable| {
+        let Some(&first) = syllable.as_bytes().first() else {
+            return false;
+        };
+        let first = first as char;
+        ascii_onset_compatible(first, target)
+            || matches!(
+                (first, target),
+                ('j', 'g') | ('g', 'j') | ('w', 'v') | ('y', 'u') | ('y', 'i')
+            )
+    })
+}
+
+fn ascii_edit_distance(a: &[u8], b: &[u8]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(curr[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }

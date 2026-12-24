@@ -8,22 +8,30 @@
 //! 测试注入假工厂。识别方由 [`transcriber::build`] 按 `[voice]` 配置装配。
 
 mod cast;
+mod remote;
 mod runtime;
 mod speech;
 mod transcriber;
 
-use runtime::{Active, PendingCommit, old_provider_changed};
-pub use runtime::{Capture, CaptureFactory, VoiceRuntime, VoiceSink};
+#[cfg(test)]
+pub(crate) use remote::RemoteVoiceDecoder;
+pub(crate) use remote::{RemoteVoiceSubmit, RemoteVoiceWorker};
+use runtime::{Active, CaptureStartup, PendingCommit, old_provider_changed};
+pub use runtime::{Capture, CaptureFactory, CaptureStatus, VoiceRuntime, VoiceSink};
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::TryRecvError;
+use std::sync::mpsc::{Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use qingjian_core::TranscriptEvent;
-use qingjian_platform::protocol::SessionId;
+use qingjian_platform::protocol::{
+    MAX_REMOTE_VOICE_HOTWORDS, MAX_REMOTE_VOICE_WAV_B64, RemoteVoiceStatusInfo, ServerMessage,
+    SessionId,
+};
 use qingjian_platform::{VoiceConfig, dirs, foreground::InputFocus};
+use qingjian_voice_offline::OfflineError;
 #[cfg(test)]
 use speech::meaningful;
 
@@ -42,17 +50,16 @@ pub enum VoiceInsertResult {
 /// 一段录音的采样率；豆包与 SenseVoice 都按 16 kHz 单声道。
 pub const SAMPLE_RATE: u32 = 16_000;
 
-/// 正常采集在下一次轮询就收尾。若驱动卡住，限制等尾包的时间。
+const CAPTURE_START_TIMEOUT: Duration = Duration::from_millis(1500);
+
 const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_millis(35);
 
-/// 等不到 DLL 主动取走语音上屏时，兜底直接发送 Unicode 输入的等待时长。
-const VOICE_FALLBACK_DELAY: Duration = Duration::from_millis(60);
+const VOICE_FALLBACK_DELAY: Duration = Duration::from_millis(420);
 
 /// 整段原始峰值低于它（约 -50 dBFS）又没识别出字：麦克风多半被静音或被隐私设置挡住。
 const SILENT_PEAK: f32 = 0.003;
 
-/// 整段原始峰值低于它（约 -66 dBFS，呼吸声都比它大）：麦克风交出的是数字静音，识别出什么都丢掉。
-/// 2026-11-20 笔记本日志：英特尔智音数字麦克风被挡住时整段峰值只有 1 个最小刻度，模型猜出「ㄱ.」。
+/// -66 dBFS 以下为硬件静音底噪，直接丢弃
 const DEAD_PEAK: f32 = 0.0005;
 
 /// 整段原始峰值低于它（约 -34 dBFS）就按「没说话」处理，模型给的字一律不写。
@@ -103,8 +110,8 @@ impl Router {
             self.cancel_hotkey_voice();
             (self.voice.configure_keys)(new, next.translator);
         }
-        if old_provider_changed(&self.config.voice, new) {
-            self.configure_voice(new);
+        if old_provider_changed(&self.config.voice, &self.config.proxy, new, &next.proxy) {
+            self.configure_voice_with_proxy(new, &next.proxy);
         }
     }
     /// 借语音面板显示一句短提示（约 2.5 秒后收起），原地翻译没取到文字等情况用。
@@ -193,8 +200,12 @@ impl Router {
             .is_some_and(cast::is_remote_desktop_process)
     }
 
-    /// 按配置重建识别方；启动时与配置热加载（换了服务 / 密钥）都走这里。
     pub fn configure_voice(&mut self, config: &VoiceConfig) {
+        let proxy = self.config.proxy.clone();
+        self.configure_voice_with_proxy(config, &proxy);
+    }
+
+    fn configure_voice_with_proxy(&mut self, config: &VoiceConfig, proxy: &str) {
         let user_dir = dirs::user_dir();
         let exe_dir = exe_dir();
         self.voice.cancel_active("配置已更新");
@@ -203,11 +214,108 @@ impl Router {
             "offline"
         } else if config.is_volcengine() {
             "volcengine"
+        } else if config.is_google() {
+            "google"
         } else {
             "none"
         };
         self.voice.transcriber =
-            transcriber::build(config, user_dir.as_deref(), exe_dir.as_deref());
+            transcriber::build(config, proxy, user_dir.as_deref(), exe_dir.as_deref());
+    }
+
+    #[cfg(test)]
+    pub(in crate::dispatch) fn set_remote_voice_decoder(&mut self, decoder: RemoteVoiceDecoder) {
+        self.remote_voice.set_decoder(decoder);
+    }
+
+    pub(in crate::dispatch) fn remote_voice_status(&self) -> ServerMessage {
+        let offline = transcriber::offline_config_for_remote(
+            &self.config.voice,
+            dirs::user_dir().as_deref(),
+            exe_dir().as_deref(),
+        );
+        let problem = offline.problem();
+        let ready = problem.is_none();
+        let loaded = ready && qingjian_voice_offline::model_loaded();
+        let model = if offline.model.installed() {
+            offline.model.kind().id().to_owned()
+        } else {
+            String::new()
+        };
+        let reason = problem.as_ref().map(remote_offline_problem);
+        ServerMessage::RemoteVoiceStatusResult(RemoteVoiceStatusInfo {
+            ready,
+            loaded,
+            model,
+            reason,
+        })
+    }
+
+    pub(in crate::dispatch) fn submit_remote_voice_transcribe(
+        &mut self,
+        wav_base64: String,
+        hotwords: Vec<String>,
+        encoding: Option<String>,
+        sample_rate: Option<u32>,
+        trace_id: Option<String>,
+        reply: Sender<Option<ServerMessage>>,
+    ) {
+        if wav_base64.len() > MAX_REMOTE_VOICE_WAV_B64 {
+            let _ = reply.send(Some(ServerMessage::RemoteVoiceResult {
+                ok: false,
+                text: String::new(),
+                error: Some("录音超过电脑端处理上限，请缩短说话时长".to_owned()),
+                queue_ms: None,
+                decode_ms: None,
+                infer_ms: None,
+                model_loaded_before: None,
+            }));
+            return;
+        }
+        let mut cleaned: Vec<String> = hotwords
+            .into_iter()
+            .map(|word| word.trim().to_owned())
+            .filter(|word| !word.is_empty())
+            .take(MAX_REMOTE_VOICE_HOTWORDS)
+            .collect();
+        if cleaned.is_empty() {
+            cleaned = self
+                .engine
+                .voice_hotwords(qingjian_core::Engine::DEFAULT_VOICE_HOTWORDS)
+                .into_iter()
+                .take(MAX_REMOTE_VOICE_HOTWORDS)
+                .collect();
+        }
+        let offline = transcriber::offline_config_for_remote(
+            &self.config.voice,
+            dirs::user_dir().as_deref(),
+            exe_dir().as_deref(),
+        );
+        if !self.remote_voice.has_custom_decoder()
+            && let Some(problem) = offline.problem()
+        {
+            let _ = reply.send(Some(ServerMessage::RemoteVoiceResult {
+                ok: false,
+                text: String::new(),
+                error: Some(remote_offline_problem(&problem)),
+                queue_ms: None,
+                decode_ms: None,
+                infer_ms: None,
+                model_loaded_before: None,
+            }));
+            return;
+        }
+        self.remote_voice.try_submit(
+            RemoteVoiceSubmit {
+                config: offline,
+                wav_base64,
+                hotwords: cleaned,
+                encoding,
+                sample_rate,
+                trace_id,
+            },
+            reply,
+        );
     }
 
     /// 注入录音源工厂。Windows 的 `main` 传 WASAPI 工厂；`None` 表示没有录音（入口提示不可用）。
@@ -220,18 +328,28 @@ impl Router {
         self.voice.sink = sink;
     }
 
+    #[cfg(test)]
+    pub(in crate::dispatch) fn set_voice_transcriber(
+        &mut self,
+        transcriber: Box<dyn qingjian_core::Transcriber>,
+    ) {
+        self.voice.transcriber = transcriber;
+    }
+
     /// 语音入口能不能用：识别方就绪 + 有录音源。DLL 下发的 `InputSettings.voice` 也据此决定。
     pub fn voice_available(&self) -> bool {
         self.voice.transcriber.available() && self.voice.capture_factory.is_some()
     }
 
-    fn prepare_offline_hotwords(&mut self) {
-        if self.voice.transcriber_is_offline() {
-            let hotwords = self
-                .engine
-                .voice_hotwords(qingjian_core::Engine::DEFAULT_VOICE_HOTWORDS);
-            self.voice.transcriber.set_hotwords(&hotwords);
+    fn prepare_voice_hotwords(&mut self, private: bool) {
+        if private {
+            self.voice.transcriber.set_hotwords(&[]);
+            return;
         }
+        let hotwords = self
+            .engine
+            .voice_hotwords(qingjian_core::Engine::DEFAULT_VOICE_HOTWORDS);
+        self.voice.transcriber.set_hotwords(&hotwords);
     }
 
     fn handle_remote_voice_start(&mut self) {
@@ -252,15 +370,24 @@ impl Router {
             }
         };
         self.end_translation();
-        self.prepare_offline_hotwords();
+        self.prepare_voice_hotwords(false);
         self.voice.transcriber.start(SAMPLE_RATE);
+        let started = Instant::now();
+        let startup = if capture.status.is_some() {
+            CaptureStartup::Starting {
+                deadline: started + CAPTURE_START_TIMEOUT,
+            }
+        } else {
+            CaptureStartup::Ready
+        };
         self.voice.active = Some(Active {
             session: SessionId(0),
             focus: None,
             capture,
+            startup,
             partial: String::new(),
             finished_at: None,
-            started: Instant::now(),
+            started,
             peak: 0.0,
             levels: Vec::new(),
             level_seen: false,
@@ -305,15 +432,24 @@ impl Router {
         };
         self.ensure_focus(session);
         self.end_translation();
-        self.prepare_offline_hotwords();
+        self.prepare_voice_hotwords(private);
         self.voice.transcriber.start(SAMPLE_RATE);
+        let started = Instant::now();
+        let startup = if capture.status.is_some() {
+            CaptureStartup::Starting {
+                deadline: started + CAPTURE_START_TIMEOUT,
+            }
+        } else {
+            CaptureStartup::Ready
+        };
         self.voice.active = Some(Active {
             session,
             focus,
             capture,
+            startup,
             partial: String::new(),
             finished_at: None,
-            started: Instant::now(),
+            started,
             peak: 0.0,
             levels: Vec::new(),
             level_seen: false,
@@ -381,9 +517,6 @@ impl Router {
         }
     }
 
-    /// 输入框刚变成密码框：正在录的、在等上屏的都作废。
-    /// 听写结果是冲着原来的输入框来的；焦点换到密码框后不能再落进去（用户粘密码时曾把
-    /// 一句误识别的「Okay.」跟到密码尾部）。
     pub(super) fn voice_field_became_private(&mut self, session: SessionId) {
         if self
             .voice
@@ -508,15 +641,13 @@ impl Router {
         let Some(active) = self.voice.active.as_mut() else {
             return false;
         };
-        // 录音线程中途出错（麦克风被拔、被独占）：这段到此为止，面板说明原因
-        if let Some(message) = speech::capture_failure(active) {
+        if let Some(message) = speech::poll_capture_status(active, Instant::now()) {
             tracing::warn!(%message, "voice capture ended unexpectedly");
             self.voice.cancel_active("录音中断");
             self.voice.notice(&message);
             self.reconcile_status();
             return true;
         }
-        // 先看音量（可能没有通道）
         let mut level = self.voice.last_level;
         if let Some(receiver) = &active.capture.level {
             while let Ok(value) = receiver.try_recv() {
@@ -548,7 +679,6 @@ impl Router {
             }
         }
 
-        // 取事件（一次 tick 取完）
         let mut events = Vec::new();
         while let Some(event) = self.voice.transcriber.poll() {
             events.push(event);
@@ -566,12 +696,7 @@ impl Router {
         let focus = active.focus;
         let remote_cast = active.remote_cast;
         let peak = active.peak;
-        // 整段几乎是数字静音（隐私设置挡住、静音键、输入音量为 0）：模型给出的任何文字都是瞎猜
         let dead_silence = active.level_seen && peak < DEAD_PEAK;
-        // 有波形通道时再看「真的说过话没有」：峰值太低或只有一两个 20 ms 脉冲（按键、碰麦）
-        // 都算没说话，模型对这类片段会猜出「Okay.」「Yeah.」或假名这类完整的词。
-        // 峰值检查对任何长度都做：0.26 秒、峰值 −63 dBFS 的一段曾猜出「う。」写进 ChatGPT；
-        // 「有声音」的时长检查只在电平块够多时才做，免得松手过快的极短录音被误丢。
         let (peak, voiced) = speech::speech_level(&active.levels);
         let observed = speech::LEVEL_BLOCK * u32::try_from(active.levels.len()).unwrap_or(u32::MAX);
         let checked = active.level_seen && observed >= MIN_SPEECH_CHECK;
@@ -674,7 +799,6 @@ impl Router {
             (self.voice.listening_changed)(false);
             self.reconcile_status();
         } else if let Some(active) = self.voice.active.as_ref() {
-            // 中间结果更新面板
             if active.finished_at.is_some() {
                 self.voice.sink.recognizing(&active.partial, hint);
             } else {
@@ -684,6 +808,14 @@ impl Router {
             }
         }
         true
+    }
+}
+
+fn remote_offline_problem(error: &OfflineError) -> String {
+    match error {
+        OfflineError::ModelMissing => tr("voice_model").to_owned(),
+        OfflineError::Library(_) => tr("voice_engine").to_owned(),
+        other => other.describe(),
     }
 }
 

@@ -163,6 +163,8 @@ pub struct RouterConfig {
 
     /// 语音识别配置（`[voice]`），新建识别方与下发触发设置用。
     pub voice: VoiceConfig,
+
+    pub proxy: String,
 }
 
 impl RouterConfig {
@@ -264,6 +266,7 @@ impl From<&Config> for RouterConfig {
             ),
             translator: super::TranslatorKeys::from_config(config),
             voice: config.voice.clone(),
+            proxy: config.predict.proxy.clone(),
         }
     }
 }

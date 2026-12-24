@@ -16,34 +16,41 @@ use windows::core::Interface;
 /// 往前读多少字（与 macOS 壳的 `RESCORE_LOOKBACK` 一致）。
 const LOOKBACK: i32 = 64;
 
-/// 起组句时对输入框的判断：私密不私密，以及不私密时光标前的文字。
+const MAX_SELECTED_UTF16: usize = 32;
+
+/// 起组句时对输入框的判断：私密不私密，以及不私密时光标前的文字与非空选区。
 pub(crate) struct InputContext {
     /// 输入范围声明了私密 / 密码 / PIN（[`SECRET_SCOPES`]）：不读前文，Server 侧不学不记不发云端。
     pub(crate) private: bool,
 
     /// 当前选区起点之前最多 [`LOOKBACK`] 个 UTF-16 单元的文本。私密、没有选区、读不到时为 `None`。
     pub(crate) before: Option<String>,
+
+    pub(crate) selected: Option<String>,
 }
 
-/// 起组句时读一次：先判私密，不私密再读前文。
+/// 起组句时读一次：先判私密，不私密再读选区与前文。
 pub(crate) fn input_context(context: &ITfContext, ec: u32) -> InputContext {
     use crate::com::context::{empty_context, keyboard_disabled_only};
     if empty_context(context) {
         return InputContext {
             private: false,
             before: None,
+            selected: None,
         };
     }
     if keyboard_disabled_only(context) {
         return InputContext {
             private: true,
             before: None,
+            selected: None,
         };
     }
-    let Some(range) = selection_start(context, ec) else {
+    let Some(range) = current_selection(context, ec) else {
         return InputContext {
             private: false,
             before: None,
+            selected: None,
         };
     };
     if private_input(context, ec, &range) {
@@ -51,12 +58,30 @@ pub(crate) fn input_context(context: &ITfContext, ec: u32) -> InputContext {
         return InputContext {
             private: true,
             before: None,
+            selected: None,
         };
     }
+    let selected = selected_text(&range, ec);
+    let before = unsafe { range.Collapse(ec, TF_ANCHOR_START) }
+        .ok()
+        .and_then(|()| text_before_caret(context, ec, range));
     InputContext {
         private: false,
-        before: text_before_caret(context, ec, range),
+        before,
+        selected,
     }
+}
+
+fn selected_text(range: &ITfRange, ec: u32) -> Option<String> {
+    let mut buf = [0u16; MAX_SELECTED_UTF16 + 1];
+    let mut fetched = 0u32;
+    unsafe { range.GetText(ec, 0, &mut buf, &mut fetched) }.ok()?;
+    let count = fetched as usize;
+    if count == 0 || count > MAX_SELECTED_UTF16 {
+        return None;
+    }
+    let text = String::from_utf16_lossy(&buf[..count]);
+    (!text.is_empty()).then_some(text)
 }
 
 /// `range`（已折成插入点）之前最多 [`LOOKBACK`] 个 UTF-16 单元的文本；读不到 / 为空是 `None`。
@@ -74,8 +99,7 @@ fn text_before_caret(context: &ITfContext, ec: u32, range: ITfRange) -> Option<S
     (!text.is_empty()).then_some(text)
 }
 
-/// 选区折成起点（插入点）。
-fn selection_start(context: &ITfContext, ec: u32) -> Option<ITfRange> {
+fn current_selection(context: &ITfContext, ec: u32) -> Option<ITfRange> {
     let mut selection = [TF_SELECTION::default()];
     let mut fetched = 0u32;
     unsafe {
@@ -87,9 +111,7 @@ fn selection_start(context: &ITfContext, ec: u32) -> Option<ITfRange> {
         return None;
     }
     // GetSelection 移交 range 的所有权（ManuallyDrop），取出后由这里释放。
-    let range = unsafe { ManuallyDrop::take(&mut selection[0].range) }?;
-    unsafe { range.Collapse(ec, TF_ANCHOR_START) }.ok()?;
-    Some(range)
+    unsafe { ManuallyDrop::take(&mut selection[0].range) }
 }
 
 /// 算作私密的输入范围：密码 / PIN 之外还有 `IS_PRIVATE`——Chromium（Edge / Chrome）给密码框与无痕窗口里所有输入框报的

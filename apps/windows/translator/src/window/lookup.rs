@@ -2,9 +2,17 @@
 //! 开关写进配置文件 `[lookup]`，Server 热加载后按新设置显示「译」图标。
 //! 自动朗读读外文那一边：英文单词与外文句子读原文，中文等译文回来后读译文。
 
-use qingjian_platform::{Config, HoverMode, dirs, windows_text::tr};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime};
+
+use qingjian_platform::{Config, HoverMode, LookupConfig, dirs, windows_text::tr};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RWIN,
+    VK_SHIFT,
+};
 
 use super::card::{CLOSE, COPY, LOOP, OPEN, SPEAK_RESULT, SPEAK_SOURCE};
+use super::incoming::{self, CardRequest, CardTrigger};
 use super::speech::Side;
 use super::{LOOKUP, STATUS, Window};
 
@@ -15,9 +23,153 @@ const WORD_VOICE: &str = "en";
 const HOVER_ITEM: usize = 3;
 const HOVERS: [HoverMode; 3] = [HoverMode::Off, HoverMode::Ctrl, HoverMode::Always];
 
+const LOOKUP_SYNC_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Default)]
+pub(super) struct HoverCardState {
+    cancelled_epoch: u32,
+
+    active_epoch: Option<u32>,
+}
+
+impl HoverCardState {
+    pub(super) fn allow_show(
+        &self,
+        trigger: CardTrigger,
+        mode: HoverMode,
+        ctrl_only_held: bool,
+    ) -> bool {
+        let CardTrigger::Hover { epoch } = trigger else {
+            return true;
+        };
+        if mode == HoverMode::Off {
+            return false;
+        }
+        if epoch != 0 && epoch <= self.cancelled_epoch {
+            return false;
+        }
+        if mode == HoverMode::Ctrl && !ctrl_only_held {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn on_shown(&mut self, trigger: CardTrigger) {
+        self.active_epoch = match trigger {
+            CardTrigger::Selection => None,
+            CardTrigger::Hover { epoch } => Some(epoch),
+        };
+    }
+
+    pub(super) fn on_engaged(&mut self) {
+        self.active_epoch = None;
+    }
+
+    pub(super) fn on_closed(&mut self) {
+        self.active_epoch = None;
+    }
+
+    pub(super) fn cancel(&mut self, epoch: u32, pending_only: bool) -> bool {
+        if epoch > self.cancelled_epoch {
+            self.cancelled_epoch = epoch;
+        }
+        if pending_only {
+            return false;
+        }
+        let should_close = self
+            .active_epoch
+            .is_some_and(|active| active == 0 || epoch == 0 || active <= epoch);
+        if should_close {
+            self.active_epoch = None;
+        }
+        should_close
+    }
+
+    pub(super) fn is_hover_active(&self) -> bool {
+        self.active_epoch.is_some()
+    }
+}
+
+pub(super) fn read_config_stamp(path: &Path) -> Option<(SystemTime, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+fn reload_lookup_if_changed(
+    path: &Path,
+    stamp: &mut Option<(SystemTime, u64)>,
+    lookup: &mut LookupConfig,
+    force: bool,
+) -> bool {
+    let Some(current) = read_config_stamp(path) else {
+        return false;
+    };
+    if !force && *stamp == Some(current) {
+        return false;
+    }
+    let Ok(config) = Config::load(path) else {
+        return false;
+    };
+    *stamp = Some(current);
+    let changed = *lookup != config.lookup;
+    *lookup = config.lookup;
+    changed
+}
+
+fn ctrl_only_held() -> bool {
+    let down = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 };
+    let ctrl = down(VK_LCONTROL) || down(VK_RCONTROL) || down(VK_CONTROL);
+    let other = down(VK_SHIFT) || down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN);
+    ctrl && !other
+}
+
 impl Window {
-    /// Server 请求在 `(x, y)` 弹卡片；`hover` 是悬停取词的卡片（不抢焦点，鼠标走开就收）。
-    pub(super) fn show_card(&mut self, x: i32, y: i32, text: String, hover: bool) {
+    pub(super) fn sync_lookup_config(&mut self, force: bool) {
+        if !force && self.lookup_sync_at.elapsed() < LOOKUP_SYNC_INTERVAL {
+            return;
+        }
+        self.lookup_sync_at = Instant::now();
+        let Some(path) = self.lookup_config_path.as_deref() else {
+            return;
+        };
+        if reload_lookup_if_changed(path, &mut self.lookup_config_stamp, &mut self.lookup, force) {
+            tracing::debug!(
+                selection = self.lookup.selection,
+                auto_speak = self.lookup.auto_speak,
+                hover = self.lookup.hover.key(),
+                "lookup config hot reloaded"
+            );
+            if self.lookup.hover == HoverMode::Off && self.hover_state.is_hover_active() {
+                self.close_card();
+            }
+            if self.lookup.selection || self.lookup.hover != HoverMode::Off {
+                self.card.borrow_mut().preload();
+            }
+        }
+    }
+
+    pub(super) fn cancel_hover_card(&mut self, epoch: u32, pending_only: bool) {
+        incoming::discard_pending_hover(epoch);
+        if self.hover_state.cancel(epoch, pending_only) {
+            tracing::debug!(epoch, "closing active hover card on cancel");
+            self.close_card();
+        }
+    }
+
+    /// Server 请求在 `(x, y)` 弹卡片；`Hover` 为悬停取词卡片（不抢焦点，鼠标走开或取消即收）。
+    pub(super) fn show_card(&mut self, request: CardRequest) {
+        self.sync_lookup_config(true);
+        if !self
+            .hover_state
+            .allow_show(request.trigger, self.lookup.hover, ctrl_only_held())
+        {
+            tracing::debug!(
+                trigger = ?request.trigger,
+                mode = self.lookup.hover.key(),
+                "hover card rejected by terminal gate"
+            );
+            return;
+        }
         if self.card_speech {
             self.speech.stop();
             self.card_speech = false;
@@ -26,8 +178,15 @@ impl Window {
         let label = self.loop_label();
         let mut card = self.card.borrow_mut();
         card.set_loop_label(&label);
-        let word = card.show(x, y, text, self.model.language, hover);
+        let word = card.show(
+            request.x,
+            request.y,
+            request.text,
+            self.model.language,
+            request.trigger.is_hover(),
+        );
         let empty = card.text.is_empty();
+        self.hover_state.on_shown(request.trigger);
         tracing::info!(
             word = word.is_some(),
             empty,
@@ -64,6 +223,7 @@ impl Window {
 
     /// 收起卡片；卡片发起的朗读（含循环的下一遍）一并停掉，主窗口自己在读的不动。
     pub(super) fn close_card(&mut self) {
+        self.hover_state.on_closed();
         self.card.borrow_mut().hide();
         if self.card_speech {
             self.speech.stop();
@@ -82,12 +242,12 @@ impl Window {
         }
     }
 
-    /// 卡片上的按钮。
     pub(super) fn card_command(&mut self, param: usize) {
         // 只认按钮的点击（BN_CLICKED 为 0），文本框的通知不管
         if param >> 16 != 0 {
             return;
         }
+        self.hover_state.on_engaged();
         self.card.borrow_mut().engage();
         match param & 0xffff {
             CLOSE => self.close_card(),
@@ -133,6 +293,7 @@ impl Window {
 
     /// 「取词…」菜单：划词翻译、自动朗读两个开关（选中就反过来），分隔线下是悬停取词三选一。
     pub(super) fn lookup_menu(&mut self) {
+        self.sync_lookup_config(true);
         let labels = [
             tr("lookup_selection"),
             tr("lookup_auto_speak"),
@@ -178,6 +339,13 @@ impl Window {
             return;
         }
         self.lookup.hover = mode;
+        self.lookup_config_stamp = self
+            .lookup_config_path
+            .as_deref()
+            .and_then(read_config_stamp);
+        if mode == HoverMode::Off && self.hover_state.is_hover_active() {
+            self.close_card();
+        }
         if mode != HoverMode::Off {
             self.card.borrow_mut().preload();
         }
@@ -203,5 +371,91 @@ impl Window {
             }
             _ => self.lookup.auto_speak = value,
         }
+        self.lookup_config_stamp = self
+            .lookup_config_path
+            .as_deref()
+            .and_then(read_config_stamp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HoverCardState, read_config_stamp, reload_lookup_if_changed};
+    use crate::window::incoming::CardTrigger;
+    use qingjian_platform::{HoverMode, LookupConfig};
+
+    #[test]
+    fn hover_cancel_watermark_blocks_out_of_order_requests_and_respects_scope() {
+        let mut state = HoverCardState::default();
+        assert!(!state.cancel(5, true));
+        assert!(!state.allow_show(CardTrigger::Hover { epoch: 5 }, HoverMode::Always, false));
+        assert!(!state.allow_show(CardTrigger::Hover { epoch: 4 }, HoverMode::Always, false));
+        assert!(state.allow_show(CardTrigger::Hover { epoch: 6 }, HoverMode::Always, false));
+        assert!(state.allow_show(CardTrigger::Selection, HoverMode::Off, false));
+
+        assert!(!state.allow_show(CardTrigger::Hover { epoch: 6 }, HoverMode::Off, true));
+        assert!(!state.allow_show(CardTrigger::Hover { epoch: 6 }, HoverMode::Ctrl, false));
+        assert!(state.allow_show(CardTrigger::Hover { epoch: 6 }, HoverMode::Ctrl, true));
+
+        state.on_shown(CardTrigger::Hover { epoch: 6 });
+        assert!(!state.cancel(6, true), "PendingOnly keeps visible card");
+        assert!(state.is_hover_active());
+        assert!(state.cancel(6, false), "AllHover closes visible card");
+        assert!(!state.is_hover_active());
+
+        state.on_shown(CardTrigger::Hover { epoch: 7 });
+        state.on_engaged();
+        assert!(!state.cancel(7, false), "engaged card is not auto-closed");
+
+        state.on_shown(CardTrigger::Selection);
+        assert!(!state.cancel(99, false), "selection card is never closed");
+    }
+
+    #[test]
+    fn lookup_config_hot_sync_picks_up_disabled_auto_speak_and_hover() {
+        let dir = std::env::temp_dir().join(format!(
+            "qingjian-translator-lookup-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.toml");
+
+        std::fs::write(
+            &path,
+            "[lookup]\nselection = true\nauto_speak = true\nhover = \"ctrl\"\n",
+        )
+        .expect("write initial config");
+
+        let mut stamp = read_config_stamp(&path);
+        let mut lookup = LookupConfig {
+            selection: true,
+            auto_speak: true,
+            hover: HoverMode::Ctrl,
+        };
+        assert!(!reload_lookup_if_changed(
+            &path,
+            &mut stamp,
+            &mut lookup,
+            false
+        ));
+
+        std::fs::write(
+            &path,
+            "[lookup]\nselection = false\nauto_speak = false\nhover = \"off\"\n",
+        )
+        .expect("write updated config");
+
+        assert!(reload_lookup_if_changed(
+            &path,
+            &mut stamp,
+            &mut lookup,
+            true
+        ));
+        assert!(!lookup.selection);
+        assert!(!lookup.auto_speak);
+        assert_eq!(lookup.hover, HoverMode::Off);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

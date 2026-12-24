@@ -75,7 +75,7 @@ pub fn serve_pipe(
         }
         match receiver.recv_timeout(due - now) {
             Ok(Work::Client(message, reply)) => {
-                let _ = reply.send(router.handle(message));
+                router.handle_with_reply(message, reply);
             }
             Ok(Work::Status(event)) => router.handle_status_event(event),
             Ok(Work::Click(mouse)) => router.handle_candidate_mouse(mouse),

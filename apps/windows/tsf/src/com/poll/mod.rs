@@ -395,13 +395,21 @@ fn sync_mode(context: &PollContext) {
             false
         }
     };
+    let connected = {
+        let Ok(guard) = context.engine.try_borrow() else {
+            return;
+        };
+        guard.is_some()
+    };
+    if !connected {
+        super::service::on_reconnect_tick();
+        return;
+    }
+    let mode_synced = super::service::flush_dirty_mode_if_needed();
     let Ok(mut guard) = context.engine.try_borrow_mut() else {
         return;
     };
     let Some(client) = guard.as_mut() else {
-        // 没连着（Server 起得晚 / 重启过）：不等下一键，这一拍就补连（自带退避）。
-        drop(guard);
-        super::service::on_reconnect_tick();
         return;
     };
     if let Err(error) = client.set_private(privacy) {
@@ -471,7 +479,7 @@ fn sync_mode(context: &PollContext) {
     }
     super::service::on_input_settings(reply.input);
     super::service::on_indicator_state(reply.indicator);
-    if let Some(english) = reply.english {
+    if mode_synced && let Some(english) = reply.english {
         super::service::on_mode_sync(english, reply.vietnamese);
     }
 }

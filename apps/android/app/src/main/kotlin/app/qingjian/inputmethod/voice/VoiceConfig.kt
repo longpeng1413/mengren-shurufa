@@ -2,14 +2,8 @@ package app.qingjian.inputmethod.voice
 
 import android.content.Context
 import app.qingjian.inputmethod.cloud.SecretStore
-import org.json.JSONObject
 import java.io.File
 
-/**
- * 「语音识别」设置页的配置，与云端大模型（翻译、联想）那份分开存（`voice` 那份 prefs）：识别服务、计费方式、密钥。
- * 密钥与云端那份一样经 [SecretStore] 加密，只存密文；[toJson] 是交给 Rust 的那份（含解好的密钥），只在调 JNI 时临时拼。
- * 本机离线识别不要密钥，交给 Rust 的是模型目录与原生库目录（模型下没下好由 Rust 判断）。
- */
 class VoiceConfig(
     val provider: String,
     val resourceId: String,
@@ -21,35 +15,58 @@ class VoiceConfig(
     val autoLearn: Boolean = true,
     val smoothColloquial: Boolean = false,
     val offlineModel: String = MODEL_SENSEVOICE,
+    private val geminiApiKey: String? = null,
+    val geminiModel: String = DEFAULT_GEMINI_MODEL,
+    val geminiBaseUrl: String = "",
+    val geminiMode: String = MODE_VERBATIM,
 ) {
-    /** 豆包选了服务且填了密钥、离线选上了，才算配好。 */
-    val ready get() = provider == PROVIDER_OFFLINE || (provider == PROVIDER_VOLCENGINE && !apiKey.isNullOrBlank())
+    val ready: Boolean
+        get() = provider == PROVIDER_OFFLINE ||
+            provider == PROVIDER_COMPUTER ||
+            (provider == PROVIDER_VOLCENGINE && !apiKey.isNullOrBlank()) ||
+            (provider == PROVIDER_GOOGLE && !geminiApiKey.isNullOrBlank())
 
-    /** 设置页显示用：只露末尾 4 位。 */
-    val keyHint: String? get() = apiKey?.takeIf { it.length > 4 }?.let { "····${it.takeLast(4)}" }
+    val keyHint: String?
+        get() = apiKey?.takeIf { it.length > 4 }?.let { "····${it.takeLast(4)}" }
 
-    fun toJson(): String = JSONObject()
-        .put("provider", provider)
-        .put("api_key", if (provider == PROVIDER_VOLCENGINE) apiKey.orEmpty() else "")
-        .put("resource_id", resourceId)
-        .put("model_root", modelRoot)
-        .put("library_dir", libraryDir)
-        .put("calibration_enabled", calibrationEnabled)
-        .put("use_user_words", useUserWords)
-        .put("auto_learn", autoLearn)
-        .put("smooth_colloquial", smoothColloquial)
-        .put("offline_model", offlineModel)
-        .toString()
+    val geminiKeyHint: String?
+        get() = geminiApiKey?.takeIf { it.length > 4 }?.let { "····${it.takeLast(4)}" }
+
+    fun toJson(proxy: String = ""): String = buildString {
+        append('{')
+        appendJsonStringField("provider", provider, first = true)
+        appendJsonStringField("api_key", if (provider == PROVIDER_VOLCENGINE) apiKey.orEmpty() else "")
+        appendJsonStringField("resource_id", resourceId)
+        appendJsonStringField("model_root", modelRoot)
+        appendJsonStringField("library_dir", libraryDir)
+        appendJsonBoolField("calibration_enabled", calibrationEnabled)
+        appendJsonBoolField("use_user_words", useUserWords)
+        appendJsonBoolField("auto_learn", autoLearn)
+        appendJsonBoolField("smooth_colloquial", smoothColloquial)
+        appendJsonStringField("offline_model", offlineModel)
+        appendJsonStringField("gemini_api_key", if (provider == PROVIDER_GOOGLE) geminiApiKey.orEmpty() else "")
+        appendJsonStringField("gemini_model", geminiModel)
+        appendJsonStringField("gemini_base_url", geminiBaseUrl)
+        appendJsonStringField("gemini_mode", geminiMode)
+        appendJsonStringField("proxy", proxy)
+        append('}')
+    }
 
     companion object {
         const val PROVIDER_NONE = "none"
         const val PROVIDER_VOLCENGINE = "volcengine"
         const val PROVIDER_OFFLINE = "offline"
+        const val PROVIDER_GOOGLE = "google"
+        const val PROVIDER_COMPUTER = "computer"
 
-        /** 豆包流式语音识别模型 2.0 的两种计费方式（与 Rust 侧 `VolcengineConfig` 的常数一致）。 */
         const val RESOURCE_HOURLY = "volc.seedasr.sauc.duration"
         const val RESOURCE_CONCURRENT = "volc.seedasr.sauc.concurrent"
         const val RESOURCE_FILE2 = "volc.seedasr.auc"
+
+        const val DEFAULT_GEMINI_MODEL = "gemini-3.5-transcribe"
+        const val DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com"
+        const val MODE_VERBATIM = "verbatim"
+        const val MODE_SMART = "smart"
 
         const val KEY_PROVIDER = "provider"
         const val KEY_RESOURCE = "resource_id"
@@ -58,30 +75,43 @@ class VoiceConfig(
         const val KEY_AUTO_LEARN = "auto_learn"
         const val KEY_SMOOTH_COLLOQUIAL = "smooth_colloquial"
         const val KEY_OFFLINE_MODEL = "offline_model"
+        const val KEY_GEMINI_MODEL = "gemini_model"
+        const val KEY_GEMINI_BASE_URL = "gemini_base_url"
+        const val KEY_GEMINI_MODE = "gemini_mode"
         const val MODEL_SENSEVOICE = "sensevoice"
         const val MODEL_QWEN3 = "qwen3-asr-0.6b"
         private const val KEY_CIPHER = "api_key_cipher"
+        private const val KEY_GEMINI_CIPHER = "gemini_api_key_cipher"
 
-        /** 离线模型的根目录（App 私有，卸载时随 App 删除）；模型按版本放在它下面的文件夹里。 */
         fun modelRoot(context: Context) = File(context.filesDir, "voice-model").absolutePath
 
         fun load(context: Context): VoiceConfig {
             val prefs = prefs(context)
             return VoiceConfig(
-                prefs.getString(KEY_PROVIDER, null) ?: PROVIDER_NONE,
-                prefs.getString(KEY_RESOURCE, null) ?: RESOURCE_HOURLY,
-                prefs.getString(KEY_CIPHER, null)?.let(SecretStore::open),
-                modelRoot(context),
-                context.applicationInfo.nativeLibraryDir.orEmpty(),
-                prefs.getBoolean(KEY_CALIBRATION_ENABLED, true),
-                prefs.getBoolean(KEY_USE_USER_WORDS, true),
-                prefs.getBoolean(KEY_AUTO_LEARN, true),
-                prefs.getBoolean(KEY_SMOOTH_COLLOQUIAL, false),
-                when (val saved = prefs.getString(KEY_OFFLINE_MODEL, null)) {
+                provider = prefs.getString(KEY_PROVIDER, null) ?: PROVIDER_NONE,
+                resourceId = prefs.getString(KEY_RESOURCE, null) ?: RESOURCE_HOURLY,
+                apiKey = prefs.getString(KEY_CIPHER, null)?.let(SecretStore::open),
+                modelRoot = modelRoot(context),
+                libraryDir = context.applicationInfo.nativeLibraryDir.orEmpty(),
+                calibrationEnabled = prefs.getBoolean(KEY_CALIBRATION_ENABLED, true),
+                useUserWords = prefs.getBoolean(KEY_USE_USER_WORDS, true),
+                autoLearn = prefs.getBoolean(KEY_AUTO_LEARN, true),
+                smoothColloquial = prefs.getBoolean(KEY_SMOOTH_COLLOQUIAL, false),
+                offlineModel = when (val saved = prefs.getString(KEY_OFFLINE_MODEL, null)) {
                     "firered-asr2" -> MODEL_QWEN3
                     null -> MODEL_SENSEVOICE
                     else -> saved
                 },
+                geminiApiKey = prefs.getString(KEY_GEMINI_CIPHER, null)?.let(SecretStore::open),
+                geminiModel = prefs.getString(KEY_GEMINI_MODEL, null)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: DEFAULT_GEMINI_MODEL,
+                geminiBaseUrl = prefs.getString(KEY_GEMINI_BASE_URL, null).orEmpty().trim(),
+                geminiMode = prefs.getString(KEY_GEMINI_MODE, null)
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?: MODE_VERBATIM,
             )
         }
 
@@ -101,6 +131,50 @@ class VoiceConfig(
             prefs(context).edit().remove(KEY_CIPHER).apply()
         }
 
+        fun saveGeminiKey(context: Context, secret: String) {
+            prefs(context).edit().putString(KEY_GEMINI_CIPHER, SecretStore.seal(secret.trim())).apply()
+        }
+
+        fun clearGeminiKey(context: Context) {
+            prefs(context).edit().remove(KEY_GEMINI_CIPHER).apply()
+        }
+
         fun prefs(context: Context) = context.getSharedPreferences("voice", Context.MODE_PRIVATE)
     }
+}
+
+private fun StringBuilder.appendJsonStringField(key: String, value: String, first: Boolean = false) {
+    if (!first) append(',')
+    appendJsonQuoted(key)
+    append(':')
+    appendJsonQuoted(value)
+}
+
+private fun StringBuilder.appendJsonBoolField(key: String, value: Boolean) {
+    append(',')
+    appendJsonQuoted(key)
+    append(':')
+    append(if (value) "true" else "false")
+}
+
+private fun StringBuilder.appendJsonQuoted(value: String) {
+    append('"')
+    for (ch in value) {
+        when (ch) {
+            '"' -> append("\\\"")
+            '\\' -> append("\\\\")
+            '\b' -> append("\\b")
+            '\u000C' -> append("\\f")
+            '\n' -> append("\\n")
+            '\r' -> append("\\r")
+            '\t' -> append("\\t")
+            else -> if (ch.code < 0x20) {
+                append("\\u")
+                append(ch.code.toString(16).padStart(4, '0'))
+            } else {
+                append(ch)
+            }
+        }
+    }
+    append('"')
 }

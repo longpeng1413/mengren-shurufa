@@ -3,11 +3,22 @@
 //! Kotlin 的日志与没接住的异常经 [`Java_app_qingjian_inputmethod_core_Native_log`] 写进同一份文件。
 //! 非 Android 目标（本机测试）什么都不做。
 
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
 use ::jni::JNIEnv;
 use ::jni::objects::{JObject, JString};
 #[cfg(target_os = "android")]
 use ::jni::sys::JNI_FALSE;
 use ::jni::sys::{jboolean, jint};
+
+static VOICE_BENCH_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn voice_bench_file() -> Option<PathBuf> {
+    VOICE_BENCH_DIR
+        .get()
+        .map(|dir| dir.join(qingjian_clipboard_sync::VOICE_BENCH_FILE_NAME))
+}
 
 /// 日志文件留几天。
 #[cfg(target_os = "android")]
@@ -99,6 +110,26 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_initLogging<'lo
         };
         let _ = std::fs::create_dir_all(&log_dir);
         let _ = std::panic::catch_unwind(|| init(Some(std::path::Path::new(&log_dir))));
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_initVoiceBenchLog<'local>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    dir: JString<'local>,
+) {
+    crate::jni::jni_guard(|| {
+        let Ok(dir) = env.get_string(&dir).map(String::from) else {
+            return;
+        };
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(trimmed);
+        let _ = std::fs::create_dir_all(&path);
+        let _ = VOICE_BENCH_DIR.set(path);
     })
 }
 

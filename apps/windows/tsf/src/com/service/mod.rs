@@ -28,6 +28,8 @@ use windows::core::{ComObject, implement};
 use qingjian_ipc::KeyCombo;
 use qingjian_ipc::protocol::{IndicatorState, InputSettings};
 
+use self::connection::{DisconnectReason, ReconnectBackoff};
+use self::mode::ModeSyncState;
 use super::composition::Shared;
 use super::key::KeyTap;
 use super::mode::ModeState;
@@ -38,9 +40,6 @@ use crate::client::pipe::PipeStream;
 
 /// 连 Server 的会话客户端，与编辑会话 / 轮询定时器共享（STA 单线程）。连不上时为 `None`，键照样放行。
 pub(crate) type SharedClient = Rc<RefCell<Option<EngineClient<PipeStream>>>>;
-
-/// 连不上 Server 后隔多久再试（每次尝试都在应用的 UI 线程上，不能每键都试）。
-const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 自启拉起 Server 后继续吞「可能是拼音」的键的宽限：正常拉起一两秒内就监听，
 /// 超过这段还连不上多半是冷启动被杀软拖慢或起失败——继续吞就是死键盘，放行字母（英文直通）更好。
@@ -64,11 +63,12 @@ pub struct TextService {
     /// 云联想轮询定时器；挂失败时为 `None`，退化为只在按键时收云结果。
     poll_timer: RefCell<Option<PollTimer>>,
 
-    /// 上次连 Server 失败的时间，按 [`RECONNECT_INTERVAL`] 退避。
-    last_connect_failure: Cell<Option<Instant>>,
+    reconnect_backoff: Cell<ReconnectBackoff>,
 
     /// 中 / 英模式（单击切换键翻转，见 `[shortcut] switch_mode`），与语言栏按钮共用。
     mode_state: Rc<ModeState>,
+
+    mode_sync: Cell<ModeSyncState>,
 
     /// 登记在系统语言栏上的中 / 英按钮；停用时反注册。
     mode_button: RefCell<Option<ITfLangBarItemButton>>,
@@ -178,7 +178,15 @@ pub(super) fn on_document_focus_changed() {
 
 /// 管道读写或超时失败（见 [`super::poll`]）：断开连接并进入退避窗口，防止高频重试阻塞宿主 UI 线程。
 pub(super) fn on_transport_error() {
-    with_active(|service| service.disconnect());
+    with_active(|service| service.disconnect(DisconnectReason::TransientIo));
+}
+
+pub(super) fn flush_dirty_mode_if_needed() -> bool {
+    let mut synced = true;
+    with_active(|service| {
+        synced = service.flush_dirty_mode();
+    });
+    synced
 }
 
 pub(super) fn is_service_active() -> bool {
@@ -249,8 +257,9 @@ impl TextService {
             shared: Shared::new(engine.clone()),
             engine,
             poll_timer: RefCell::new(None),
-            last_connect_failure: Cell::new(None),
+            reconnect_backoff: Cell::new(ReconnectBackoff::default()),
             mode_state: ModeState::new(),
+            mode_sync: Cell::new(ModeSyncState::Synced),
             mode_button: RefCell::new(None),
             mode_sinks: RefCell::new(Vec::new()),
             focus_sink: RefCell::new(None),

@@ -2,7 +2,7 @@
 
 mod real_lm;
 
-use super::{Capture, Router};
+use super::{Capture, CaptureStartup, CaptureStatus, Router, VOICE_FALLBACK_DELAY};
 use qingjian_core::{Engine, Transcriber, TranscriptEvent};
 use qingjian_dictionary::Dictionary;
 use qingjian_platform::foreground::InputFocus;
@@ -46,7 +46,7 @@ fn router() -> Router {
             pcm: mpsc::channel().1,
             level: None,
             stop: Arc::default(),
-            failure: None,
+            status: None,
         })
     })));
     r
@@ -225,7 +225,7 @@ fn releasing_the_key_waits_for_the_last_capture_packet() {
             pcm: receiver.lock().unwrap().take().unwrap(),
             level: None,
             stop: Arc::clone(&capture_stop),
-            failure: None,
+            status: None,
         })
     })));
 
@@ -295,9 +295,8 @@ fn capture_problems_reach_the_panel_and_end_the_segment() {
     assert!(!router.recording());
     assert_eq!(notes.last().as_deref(), Some("麦克风被系统拒绝"));
 
-    // 录到一半报错：结束这一段并显示原因
-    let (fail_tx, fail_rx) = mpsc::channel();
-    let slot = Mutex::new(Some(fail_rx));
+    let (status_tx, status_rx) = mpsc::channel();
+    let slot = Mutex::new(Some(status_rx));
     let (_pcm_tx, pcm_rx) = mpsc::channel();
     let pcm = Mutex::new(Some(pcm_rx));
     router.set_voice_capture(Some(Arc::new(move || {
@@ -305,30 +304,34 @@ fn capture_problems_reach_the_panel_and_end_the_segment() {
             pcm: pcm.lock().unwrap().take().unwrap(),
             level: None,
             stop: Arc::default(),
-            failure: slot.lock().unwrap().take(),
+            status: slot.lock().unwrap().take(),
         })
     })));
     router.toggle_status_voice();
     assert!(router.recording());
-    fail_tx.send(Err("录音中断".to_owned())).unwrap();
+    status_tx.send(CaptureStatus::Started).unwrap();
+    status_tx
+        .send(CaptureStatus::Failed("录音中断".to_owned()))
+        .unwrap();
     router.advance_voice();
     assert!(router.voice.active.is_none());
     assert_eq!(notes.last().as_deref(), Some("录音中断"));
 
-    // 线程没留原因就退了（通道断开）：按中断处理
-    let (fail_tx, fail_rx) = mpsc::channel::<Result<(), String>>();
-    let slot = Mutex::new(Some(fail_rx));
+    let (status_tx, status_rx) = mpsc::channel::<CaptureStatus>();
+    let slot = Mutex::new(Some(status_rx));
     router.set_voice_capture(Some(Arc::new(move || {
         Ok(Capture {
             pcm: mpsc::channel().1,
             level: None,
             stop: Arc::default(),
-            failure: slot.lock().unwrap().take(),
+            status: slot.lock().unwrap().take(),
         })
     })));
     router.voice.notice_until = None;
     router.toggle_status_voice();
-    drop(fail_tx);
+    status_tx.send(CaptureStatus::Started).unwrap();
+    router.advance_voice();
+    drop(status_tx);
     router.advance_voice();
     assert!(router.voice.active.is_none());
     assert_eq!(notes.last().as_deref(), Some(tr("mic_lost")));
@@ -365,7 +368,7 @@ fn empty_results_explain_silence_or_ask_to_repeat() {
                 pcm: mpsc::channel().1,
                 level: slot.lock().unwrap().take(),
                 stop: Arc::default(),
-                failure: None,
+                status: None,
             })
         })));
         router.toggle_status_voice();
@@ -437,7 +440,7 @@ fn silent_or_click_only_finals_are_not_typed() {
                 pcm: mpsc::channel().1,
                 level: slot.lock().unwrap().take(),
                 stop: Arc::default(),
-                failure: None,
+                status: None,
             })
         })));
         router.toggle_status_voice();
@@ -502,7 +505,7 @@ fn text_from_dead_silence_is_discarded_with_a_mic_hint() {
                 pcm: mpsc::channel().1,
                 level: slot.lock().unwrap().take(),
                 stop: Arc::default(),
-                failure: None,
+                status: None,
             })
         })));
         router.toggle_status_voice();
@@ -741,4 +744,203 @@ fn has_paired_sync_peer_reads_windows_clipboard_sync_path_and_validates_json() {
     assert!(!has_paired_sync_peer(Some(&local_qingjian)));
 
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn async_capture_startup_transitions_and_times_out_cleanly() {
+    use qingjian_platform::windows_text::tr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut router = router();
+    let notes = open(&mut router);
+    let (status_tx, status_rx) = mpsc::channel::<CaptureStatus>();
+    let status_slot = Mutex::new(Some(status_rx));
+    let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>();
+    let pcm_slot = Mutex::new(Some(pcm_rx));
+    router.set_voice_capture(Some(Arc::new(move || {
+        Ok(Capture {
+            pcm: pcm_slot.lock().unwrap().take().unwrap(),
+            level: None,
+            stop: Arc::default(),
+            status: status_slot.lock().unwrap().take(),
+        })
+    })));
+    router.toggle_status_voice();
+    assert!(matches!(
+        router.voice.active.as_ref().map(|a| a.startup),
+        Some(CaptureStartup::Starting { .. })
+    ));
+    status_tx.send(CaptureStatus::Started).unwrap();
+    router.advance_voice();
+    assert_eq!(
+        router.voice.active.as_ref().map(|a| a.startup),
+        Some(CaptureStartup::Ready)
+    );
+    pcm_tx.send(vec![7, 8]).unwrap();
+    drop(pcm_tx);
+    router.toggle_status_voice();
+    router.advance_voice();
+    assert_eq!(
+        router.take_async_commit(SessionId(1)).as_deref(),
+        Some("[7, 8]")
+    );
+    assert!(notes.last().is_none());
+
+    let (status_tx, status_rx) = mpsc::channel::<CaptureStatus>();
+    let status_slot = Mutex::new(Some(status_rx));
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
+    router.set_voice_capture(Some(Arc::new(move || {
+        Ok(Capture {
+            pcm: mpsc::channel().1,
+            level: None,
+            stop: Arc::clone(&worker_stop),
+            status: status_slot.lock().unwrap().take(),
+        })
+    })));
+    router.toggle_status_voice();
+    status_tx
+        .send(CaptureStatus::Failed("设备忙".to_owned()))
+        .unwrap();
+    router.advance_voice();
+    assert!(router.voice.active.is_none());
+    assert!(stop.load(Ordering::Relaxed));
+    assert_eq!(notes.last().as_deref(), Some("设备忙"));
+
+    let (_status_tx, status_rx) = mpsc::channel::<CaptureStatus>();
+    let status_slot = Mutex::new(Some(status_rx));
+    let timeout_stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&timeout_stop);
+    router.set_voice_capture(Some(Arc::new(move || {
+        Ok(Capture {
+            pcm: mpsc::channel().1,
+            level: None,
+            stop: Arc::clone(&worker_stop),
+            status: status_slot.lock().unwrap().take(),
+        })
+    })));
+    router.voice.notice_until = None;
+    router.toggle_status_voice();
+    router.voice.active.as_mut().unwrap().startup = CaptureStartup::Starting {
+        deadline: Instant::now() - Duration::from_millis(1),
+    };
+    router.advance_voice();
+    assert!(router.voice.active.is_none());
+    assert!(timeout_stop.load(Ordering::Relaxed));
+    assert_eq!(notes.last().as_deref(), Some(tr("mic_timeout")));
+}
+
+#[test]
+fn voice_fallback_delay_is_420ms_to_prefer_tsf_delivery() {
+    use super::{PendingCommit, VoiceInsertResult};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    assert_eq!(VOICE_FALLBACK_DELAY, Duration::from_millis(420));
+
+    static FALLBACK_CALLS: AtomicUsize = AtomicUsize::new(0);
+    let mut router = router();
+    let focus = InputFocus {
+        session: SessionId(3),
+        window: 99,
+    };
+    router.set_voice_foreground(|| {
+        Some(InputFocus {
+            session: SessionId(3),
+            window: 99,
+        })
+    });
+    router.set_voice_insertion(|_, _| {
+        FALLBACK_CALLS.fetch_add(1, Ordering::SeqCst);
+        VoiceInsertResult::Sent
+    });
+    let now = Instant::now();
+    router.voice.pending = Some(PendingCommit {
+        session: focus.session,
+        focus: Some(focus),
+        fallback_at: now + VOICE_FALLBACK_DELAY,
+        expires: now + Duration::from_secs(5),
+        text: "长段".into(),
+    });
+    router.deliver_voice_fallback(now + Duration::from_millis(419));
+    assert_eq!(FALLBACK_CALLS.load(Ordering::SeqCst), 0);
+    router.deliver_voice_fallback(now + Duration::from_millis(420));
+    assert_eq!(FALLBACK_CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn cloud_voice_start_injects_custom_hotwords_and_private_session_clears_them() {
+    use qingjian_core::CustomPhrase;
+    use std::sync::Mutex;
+
+    struct HotwordSpy {
+        history: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl Transcriber for HotwordSpy {
+        fn available(&self) -> bool {
+            true
+        }
+        fn start(&mut self, _: u32) {}
+        fn feed(&mut self, _: &[i16]) {}
+        fn finish(&mut self) {}
+        fn cancel(&mut self) {}
+        fn poll(&mut self) -> Option<TranscriptEvent> {
+            None
+        }
+        fn set_hotwords(&mut self, hotwords: &[String]) {
+            self.history.lock().unwrap().push(hotwords.to_vec());
+        }
+    }
+
+    let history = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let mut router = router();
+    router.voice.offline = false;
+    router.set_voice_transcriber(Box::new(HotwordSpy {
+        history: Arc::clone(&history),
+    }));
+    router
+        .engine
+        .set_custom_phrases(vec![
+            CustomPhrase {
+                code: String::new(),
+                text: "猛人输入法".to_owned(),
+                weight: 10,
+                enabled: true,
+            },
+            CustomPhrase {
+                code: String::new(),
+                text: "Qwen3-ASR".to_owned(),
+                weight: 10,
+                enabled: true,
+            },
+        ])
+        .unwrap();
+
+    let session = SessionId(1);
+    open(&mut router);
+    router.handle_voice_start(session);
+    assert!(router.recording());
+    {
+        let calls = history.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].iter().any(|word| word == "猛人输入法"));
+        assert!(calls[0].iter().any(|word| word == "Qwen3-ASR"));
+    }
+
+    router.handle_voice_cancel(session);
+    router.set_privacy(session, true);
+
+    router.handle_voice_start(session);
+    assert!(!router.recording());
+    assert_eq!(history.lock().unwrap().len(), 1);
+
+    router.voice.offline = true;
+    router.handle_voice_start(session);
+    assert!(router.recording());
+    let calls = history.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].is_empty());
 }

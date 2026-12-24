@@ -33,16 +33,23 @@ pub(super) struct PendingCommit {
     pub text: String,
 }
 
-/// 一次录音会话里，录音线程 -> Router 的东西。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureStatus {
+    Started,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CaptureStartup {
+    Ready,
+    Starting { deadline: Instant },
+}
+
 pub struct Capture {
-    /// 单声道 16 位 PCM 块。
     pub pcm: Receiver<Vec<i16>>,
-    /// 音量电平（0..1），画话筒波形；没有就忽略。
     pub level: Option<Receiver<f32>>,
-    /// 置 true 让录音线程停下；线程自行收尾并关闭发送端。
     pub stop: Arc<AtomicBool>,
-    /// 录到一半出错时收到 `Err(给用户看的原因)`；线程正常结束只是断开。没有就忽略。
-    pub failure: Option<Receiver<Result<(), String>>>,
+    pub status: Option<Receiver<CaptureStatus>>,
 }
 
 /// 录音源工厂：开一段新录音，返回通道。注入的闭包在 Router 线程调用，不能阻塞太久。
@@ -56,9 +63,8 @@ pub(super) struct Active {
     /// 哪个会话发起的；失焦 / 换会话时作废。
     pub session: SessionId,
     pub focus: Option<InputFocus>,
-    /// 录音流；`stop` 置位后录音线程会收尾。
     pub capture: Capture,
-    /// 最近一次中间结果（整段，不是增量）。
+    pub startup: CaptureStartup,
     pub partial: String,
     /// 说完后还在等最终结果的起点，用于 UI 状态切换。
     pub finished_at: Option<Instant>,
@@ -148,11 +154,22 @@ impl VoiceRuntime {
     }
 }
 
-pub(super) fn old_provider_changed(old: &VoiceConfig, new: &VoiceConfig) -> bool {
+pub(super) fn old_provider_changed(
+    old: &VoiceConfig,
+    old_proxy: &str,
+    new: &VoiceConfig,
+    new_proxy: &str,
+) -> bool {
     old.provider != new.provider
         || old.offline_model != new.offline_model
         || old.model_root != new.model_root
         || old.resource_id != new.resource_id
         || old.api_key != new.api_key
         || old.api_key_env != new.api_key_env
+        || old.gemini_api_key != new.gemini_api_key
+        || old.gemini_api_key_env != new.gemini_api_key_env
+        || old.gemini_model != new.gemini_model
+        || old.gemini_base_url != new.gemini_base_url
+        || old.gemini_mode != new.gemini_mode
+        || old_proxy != new_proxy
 }

@@ -5,6 +5,7 @@
 mod command;
 mod config;
 mod file;
+mod hotwords;
 mod protocol;
 mod reply;
 mod running;

@@ -290,7 +290,10 @@ pub(super) fn field(
         .secret(
             matches!(
                 id,
-                FieldId::ApiKey | FieldId::YoudaoSecret | FieldId::VoiceApiKey
+                FieldId::ApiKey
+                    | FieldId::YoudaoSecret
+                    | FieldId::VoiceApiKey
+                    | FieldId::VoiceGeminiApiKey
             ) || id == FieldId::RelayToken && !page.settings.relay_token_visible,
         )
         .width(FIELD_WIDTH)

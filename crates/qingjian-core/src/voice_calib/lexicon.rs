@@ -33,6 +33,20 @@ const LEARNED_COMMON_PREFIX_STOP: [char; 5] = ['的', '得', '了', '着', '个'
 /// 自学习规则共同尾字禁用的纯虚词尾巴（放行 `直得 => 值得`、`决得 => 觉得`、`机地 => 基地`、`保和 => 饱和`、`残与 => 参与`、`社及 => 涉及`）。
 const LEARNED_COMMON_SUFFIX_STOP: [char; 3] = ['的', '了', '着'];
 
+/// 常见高频 2 字母真实英文缩写，绝不作为自学习规则左侧错词入库。
+pub(crate) const PROTECTED_TWO_LETTER_ASCII: [&str; 26] = [
+    "ai", "ok", "ui", "ux", "os", "ip", "id", "tv", "pc", "vr", "ar", "it", "pr", "hr", "pm", "qa",
+    "ci", "cd", "db", "js", "ts", "go", "vs", "qq", "wx", "io",
+];
+
+pub(crate) fn is_protected_two_letter_ascii(word: &str) -> bool {
+    word.len() == 2
+        && word.is_ascii()
+        && PROTECTED_TWO_LETTER_ASCII
+            .iter()
+            .any(|&p| p.eq_ignore_ascii_case(word))
+}
+
 /// 解析后的语音专属词库。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct VoiceLexicon {
@@ -250,18 +264,21 @@ pub fn is_valid_learned_rule(wrong: &str, right: &str) -> bool {
     if wrong.is_empty() || right.is_empty() || wrong == right {
         return false;
     }
+    if is_protected_two_letter_ascii(wrong) {
+        return false;
+    }
+    if wrong.contains("  ") || right.contains("  ") {
+        return false;
+    }
     let wrong_chars: Vec<char> = wrong.chars().collect();
     let right_chars: Vec<char> = right.chars().collect();
-    if !(MIN_PROMPT_HOTWORD_CHARS..=MAX_PROMPT_HOTWORD_CHARS).contains(&wrong_chars.len())
-        || !(MIN_PROMPT_HOTWORD_CHARS..=MAX_PROMPT_HOTWORD_CHARS).contains(&right_chars.len())
+    if !(MIN_PROMPT_HOTWORD_CHARS..=MAX_HOTWORD_CHARS).contains(&wrong_chars.len())
+        || !(MIN_PROMPT_HOTWORD_CHARS..=MAX_HOTWORD_CHARS).contains(&right_chars.len())
     {
         return false;
     }
-    let allowed_wrong = |c: char| is_han(c) || c.is_ascii_alphanumeric() || c == ' ';
-    let allowed_right = |c: char| is_han(c) || c.is_ascii_alphanumeric();
-    if !wrong_chars.iter().all(|&c| allowed_wrong(c))
-        || !right_chars.iter().all(|&c| allowed_right(c))
-    {
+    let allowed = |c: char| is_han(c) || c.is_ascii_alphanumeric() || c == ' ';
+    if !wrong_chars.iter().all(|&c| allowed(c)) || !right_chars.iter().all(|&c| allowed(c)) {
         return false;
     }
     if !wrong_chars

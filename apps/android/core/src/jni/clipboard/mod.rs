@@ -6,6 +6,8 @@ mod files;
 mod sync;
 mod verification;
 
+pub(crate) use sync::voice_asr_client;
+
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 

@@ -38,17 +38,35 @@ object LogPack {
         return file
     }
 
-    private fun logs(context: Context): List<File> =
-        AppLog.logDir(context).listFiles { file -> file.isFile }?.sortedBy { it.name }.orEmpty()
+    private fun logs(context: Context): List<File> {
+        val dirs = listOf(AppLog.logDir(context), AppLog.benchLogDir(context))
+            .distinctBy { dir -> runCatching { dir.canonicalFile }.getOrElse { dir.absoluteFile } }
+        val seen = LinkedHashSet<File>()
+        val result = ArrayList<File>()
+        for (dir in dirs) {
+            val files = dir.listFiles { file -> file.isFile }?.sortedBy { it.name }.orEmpty()
+            for (file in files) {
+                val key = runCatching { file.canonicalFile }.getOrElse { file.absoluteFile }
+                if (seen.add(key)) result.add(file)
+            }
+        }
+        return result.sortedBy { it.name }
+    }
 
     /** 文字的两份先算好再开压缩包：算到一半出错不留下半个包。写完关掉 [output]。 */
     private fun write(context: Context, output: OutputStream): Int {
         val logs = logs(context)
         val texts = listOf("settings.txt" to settings(context), "device.txt" to device(context))
         ZipOutputStream(output).use { zip ->
+            val usedNames = HashSet<String>()
             for (file in logs) {
                 val bytes = runCatching { file.readBytes() }.getOrNull() ?: continue
-                zip.putNextEntry(ZipEntry(file.name).apply { time = file.lastModified() })
+                val entryName = when {
+                    usedNames.add(file.name) -> file.name
+                    usedNames.add("external-${file.name}") -> "external-${file.name}"
+                    else -> continue
+                }
+                zip.putNextEntry(ZipEntry(entryName).apply { time = file.lastModified() })
                 zip.write(bytes)
                 zip.closeEntry()
             }

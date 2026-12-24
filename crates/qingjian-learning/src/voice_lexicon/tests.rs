@@ -214,3 +214,28 @@ fn sanitize_and_record_filter_garbage_and_conflicting_rules() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn open_without_flush_reads_disk_without_blocking_on_paused_worker() {
+    let dir = temp_dir("open-without-flush");
+    {
+        let mut store = VoiceCorrectionStore::open(&dir);
+        assert_eq!(store.record_correction("梦人", "猛人"), 1);
+        assert_eq!(store.record_correction("梦人", "猛人"), 2);
+        store.flush_blocking();
+    }
+
+    let pause = crate::persist::pause_worker_for_test();
+    crate::persist::write_atomic_async(dir.join("unrelated.txt"), "queued".to_owned());
+
+    let loaded = VoiceCorrectionStore::open_without_flush(&dir);
+    assert_eq!(loaded.active_count(), 1);
+    assert_eq!(
+        loaded.active_rules(),
+        vec![("梦人".to_owned(), "猛人".to_owned())]
+    );
+
+    drop(pause);
+    crate::persist::flush_blocking();
+    let _ = std::fs::remove_dir_all(&dir);
+}

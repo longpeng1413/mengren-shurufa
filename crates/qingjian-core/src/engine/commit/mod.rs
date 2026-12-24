@@ -307,10 +307,15 @@ impl Engine {
                 | CandidateKind::Cloud
                 | CandidateKind::Code
                 | CandidateKind::Custom(_)
+                | CandidateKind::English
         ) {
             self.maybe_learn_voice_correction(&candidate.text);
-        } else {
-            self.voice_trace = None;
+        } else if let Some(trace) = &mut self.voice_trace {
+            if trace.is_expired() {
+                self.voice_trace = None;
+            } else {
+                trace.clear_replaced_selection();
+            }
         }
         let learned = matches!(
             candidate.kind,

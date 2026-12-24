@@ -178,7 +178,7 @@ fn is_host_per_monitor_aware(hwnd: Option<HWND>) -> bool {
 }
 
 /// 异构 DPI 物理坐标归一化纯函数：
-/// - 若宿主本身已是 Per-Monitor Aware，验证中心点在真实物理屏上且无异常越界后原样返回；
+/// - 若宿主本身已是 Per-Monitor Aware，验证矩形落在真实物理屏上且无异常越界后原样返回；
 /// - 若宿主是非 PMv2（Unaware / System-Aware），将左上与右下逻辑坐标转换为物理像素，
 ///   做坐标反转、越界与在屏校验；API 不可用时安全回退原坐标在屏检查。
 fn normalize_anchor_rect(
@@ -202,13 +202,43 @@ fn normalize_anchor_rect(
             && w <= i64::from(MAX_REASONABLE_EXTENT)
             && h <= i64::from(MAX_REASONABLE_EXTENT)
     };
-    let center_of = |r: &RECT| POINT {
-        x: r.left + (r.right - r.left) / 2,
-        y: r.top + (r.bottom - r.top) / 2,
+    let rect_on_monitor = |r: &RECT| {
+        let center = POINT {
+            x: r.left + (r.right - r.left) / 2,
+            y: r.top + (r.bottom - r.top) / 2,
+        };
+        let end_x = if r.right > r.left {
+            r.right - 1
+        } else {
+            r.left
+        };
+        let end_y = if r.bottom > r.top {
+            r.bottom - 1
+        } else {
+            r.top
+        };
+        let samples = [
+            POINT {
+                x: r.left,
+                y: r.top,
+            },
+            center,
+            POINT { x: end_x, y: r.top },
+            POINT {
+                x: r.left,
+                y: end_y,
+            },
+            POINT { x: end_x, y: end_y },
+        ];
+        samples
+            .iter()
+            .enumerate()
+            .any(|(idx, &pt)| !samples[..idx].contains(&pt) && on_monitor(pt))
     };
+    let is_valid = |r: &RECT| valid_extent(r) && rect_on_monitor(r);
 
     if per_monitor_aware {
-        return (valid_extent(&raw) && on_monitor(center_of(&raw))).then_some(raw);
+        return is_valid(&raw).then_some(raw);
     }
 
     let tl = convert(POINT {
@@ -226,12 +256,9 @@ fn normalize_anchor_rect(
             right: br.x,
             bottom: br.y,
         };
-        if valid_extent(&physical) && on_monitor(center_of(&physical)) {
-            return Some(physical);
-        }
-        return None;
+        return is_valid(&physical).then_some(physical);
     }
-    (valid_extent(&raw) && on_monitor(center_of(&raw))).then_some(raw)
+    is_valid(&raw).then_some(raw)
 }
 
 /// 点是否落在真实物理显示器上（多屏副屏负坐标合法，仅完全脱屏如 (-1000,-1000) 判无效）。
@@ -403,6 +430,91 @@ mod tests {
             |_| true,
         );
         assert_eq!(inverted_conversion, None);
+    }
+
+    #[test]
+    fn keeps_edge_touching_anchors_and_rejects_fully_offscreen_rects() {
+        let in_monitor = |pt: POINT| (0..1920).contains(&pt.x) && (0..1080).contains(&pt.y);
+
+        let edge_cases = [
+            RECT {
+                left: 500,
+                top: 1079,
+                right: 500,
+                bottom: 1095,
+            },
+            RECT {
+                left: 500,
+                top: 1075,
+                right: 500,
+                bottom: 1091,
+            },
+            RECT {
+                left: 1919,
+                top: 500,
+                right: 1935,
+                bottom: 516,
+            },
+            RECT {
+                left: 1919,
+                top: 1079,
+                right: 1919,
+                bottom: 1095,
+            },
+            RECT {
+                left: 500,
+                top: -15,
+                right: 500,
+                bottom: 1,
+            },
+            RECT {
+                left: -15,
+                top: 500,
+                right: 1,
+                bottom: 516,
+            },
+        ];
+        for rect in edge_cases {
+            assert_eq!(
+                normalize_anchor_rect(rect, true, Some, in_monitor),
+                Some(rect)
+            );
+            assert_eq!(
+                normalize_anchor_rect(rect, false, Some, in_monitor),
+                Some(rect)
+            );
+        }
+
+        let offscreen_cases = [
+            RECT {
+                left: 500,
+                top: 1080,
+                right: 500,
+                bottom: 1096,
+            },
+            RECT {
+                left: 1920,
+                top: 500,
+                right: 1936,
+                bottom: 516,
+            },
+            RECT {
+                left: 500,
+                top: -16,
+                right: 500,
+                bottom: 0,
+            },
+            RECT {
+                left: -32_000,
+                top: -32_000,
+                right: -32_000,
+                bottom: -31_984,
+            },
+        ];
+        for rect in offscreen_cases {
+            assert_eq!(normalize_anchor_rect(rect, true, Some, in_monitor), None);
+            assert_eq!(normalize_anchor_rect(rect, false, Some, in_monitor), None);
+        }
     }
 }
 

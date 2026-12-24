@@ -103,7 +103,10 @@ fn late_rescore_after_120ms_freezes_first_and_updates_following_candidates() {
     );
 
     // 此时按空格（0x20）上屏的必须是用户眼看的第 1 候选「你他」
-    let (outcome, commit, _) = press(&mut router, KeyEvent::new(0x20, Some(' '), Default::default()));
+    let (outcome, commit, _) = press(
+        &mut router,
+        KeyEvent::new(0x20, Some(' '), Default::default()),
+    );
     assert_eq!(outcome, KeyOutcome::Consumed);
     assert_eq!(commit.as_deref(), Some("你他"));
 }
@@ -178,22 +181,22 @@ fn local_model_does_not_touch_a_navigated_page() {
 fn surrounding_text_arriving_after_the_first_key_still_rescoring() {
     let mut router = router_with_scorer("你它");
     type_letters(&mut router, "nita");
-    // DLL 在起组句的编辑会话里读到前文、按键之后才送来：前文换了，缓存按旧前文记的作废，要能重新排期
     assert_eq!(
         router.handle(ClientMessage::Surrounding {
             session: SESSION,
             text: "今天".to_owned(),
+            selected: None,
         }),
         None
     );
     assert!(router.next_tick() <= std::time::Duration::from_millis(80));
     let frame = tick_until_first(&mut router, "你它", std::time::Duration::from_secs(3));
     assert_eq!(candidate_texts(&frame).first(), Some(&"你它"));
-    // 别的会话送来的前文不影响聚焦会话
     assert_eq!(
         router.handle(ClientMessage::Surrounding {
             session: SessionId(9),
             text: "无关".to_owned(),
+            selected: None,
         }),
         None
     );

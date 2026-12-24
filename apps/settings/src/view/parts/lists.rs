@@ -44,10 +44,16 @@ pub fn entry_row(
     };
     let checkbox = match info {
         Some(text) => {
-            let key = ui.key(("row", entry.name.as_str()));
+            let key = ui.key(("entry-row", kind, entry.stem.as_str()));
             ui.searchable(key, (&entry.name, Some(text)), &[], &[]);
             let link = ui.info_link(&entry.name);
-            let mark = info_with_link(ui, theme, ("info", entry.name.as_str()), text, link)?;
+            let mark = info_with_link(
+                ui,
+                theme,
+                ("entry-info", kind, entry.stem.as_str()),
+                text,
+                link,
+            )?;
             ui.scene().node(
                 Style {
                     flex_direction: FlexDirection::Row,
@@ -262,5 +268,92 @@ mod tests {
         assert_eq!(count(32_456), "3.2 万条");
         assert_eq!(count(87_000), "8.7 万条");
         assert_eq!(count(120_000), "12 万条");
+    }
+
+    #[test]
+    fn same_name_entries_with_info_do_not_collide_keys() {
+        use super::entry_row;
+        use crate::library::{Entry, Kind};
+        use crate::settings::Settings;
+        use crate::view::Page;
+        use crate::view::palette::LIGHT;
+        use bamboo_slip::taffy::Style;
+        use bamboo_slip::{FontLibrary, Interaction, TextPainter, Ui, Visual, WidgetTheme};
+
+        let dir = std::env::temp_dir().join(format!("qingjian-lists-key-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = Settings::load(dir.join("config.toml"));
+        let page = Page {
+            settings: &settings,
+            theme: WidgetTheme::new(LIGHT.widgets, 1.0),
+            palette: &LIGHT,
+            scale: 1.0,
+            content_width: 600.0,
+            content_height: 600.0,
+        };
+        let first = Entry {
+            stem: "dict-a".to_owned(),
+            name: "同名条目".to_owned(),
+            entries: 10,
+            license: String::new(),
+            broken: false,
+        };
+        let second = Entry {
+            stem: "dict-b".to_owned(),
+            name: "同名条目".to_owned(),
+            entries: 20,
+            license: String::new(),
+            broken: false,
+        };
+        let third = Entry {
+            stem: "dict-a".to_owned(),
+            name: "同名条目".to_owned(),
+            entries: 30,
+            license: String::new(),
+            broken: false,
+        };
+
+        let mut interaction = Interaction::new();
+        let mut ui = Ui::new(&interaction);
+        let a = entry_row(
+            &mut ui,
+            &page,
+            Kind::Dictionary,
+            &first,
+            None,
+            true,
+            Some("说明一"),
+        )
+        .unwrap();
+        let b = entry_row(
+            &mut ui,
+            &page,
+            Kind::Dictionary,
+            &second,
+            None,
+            true,
+            Some("说明二"),
+        )
+        .unwrap();
+        let c = entry_row(
+            &mut ui,
+            &page,
+            Kind::CodeTable,
+            &third,
+            None,
+            true,
+            Some("说明三"),
+        )
+        .unwrap();
+        let root = ui
+            .scene()
+            .node(Style::default(), Visual::Group, &[a, b, c])
+            .unwrap();
+        let (mut scene, elements) = ui.finish();
+        let mut text = TextPainter::new(FontLibrary::system("zh-CN").unwrap());
+        scene.layout(root, &mut text).unwrap();
+        interaction.attach(&scene, root, elements).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(interaction.duplicate_key_count(), 0);
     }
 }

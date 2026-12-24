@@ -144,6 +144,10 @@ impl VoiceCorrectionStore {
     /// 从用户目录加载 `voice-learned.tsv`；不存在则为空表，IO 失败退回只在内存里记录。
     pub fn open(user_dir: &Path) -> Self {
         crate::persist::flush_blocking();
+        Self::open_without_flush(user_dir)
+    }
+
+    pub fn open_without_flush(user_dir: &Path) -> Self {
         let path = voice_learned_path(user_dir);
         match read_text_lossy(&path) {
             Ok(None) => Self {

@@ -6,17 +6,26 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
+use super::super::flick_symbols::FlickSyncPeerOutcome;
 use super::super::lock;
 use super::super::round::{Watcher, newest_at, sync_peer as legacy_sync_peer};
 use super::super::state::{Shared, now_millis};
+use super::super::voice_asr::{
+    MAX_VOICE_ASR_RESP_BYTES, VOICE_ASR_IO_TIMEOUT, VoiceAsrError, VoiceAsrMeasured, VoiceAsrOp,
+    VoiceAsrRequest, VoiceAsrResponse, encode_request_frame,
+};
+use super::super::voice_bench::VoiceRouteKind;
 use super::dial::{
-    dial_lan_persistent, finish_persistent_handshake, open_persistent_fast, try_connect_persistent,
+    dial_lan_persistent, finish_persistent_handshake, finish_persistent_post_metadata,
+    open_persistent_fast, open_persistent_voice_asr_fast, try_connect_persistent,
+    try_connect_persistent_with_flick,
 };
 use super::{
     ActiveConn, BACKOFF_MS, FRAME_ACK, FRAME_FULL_SYNC_WANT, FRAME_PING, FRAME_PONG,
-    FRAME_PULL_REQ, FRAME_RECORD, HEARTBEAT_INTERVAL, LEGACY_COOLDOWN, PeerCmd, handle_not_paired,
-    handle_private_command, lan_address, nearby_lan_address, push_voice_text_frame, send_full_sync,
-    send_metadata, send_phrases, tagged,
+    FRAME_PULL_REQ, FRAME_RECORD, FRAME_VOICE_ASR_RESP, HEARTBEAT_INTERVAL, LEGACY_COOLDOWN,
+    PeerCmd, VoiceSendError, handle_not_paired, handle_private_command, lan_address,
+    nearby_lan_address, push_voice_text_frame, send_flick_symbols, send_full_sync, send_metadata,
+    send_phrases, tagged,
 };
 use crate::channel::NOT_PAIRED;
 use crate::error::SyncError;
@@ -147,6 +156,9 @@ fn push_incremental(shared: &Shared, conn: &mut ActiveConn) -> Result<(), SyncEr
 fn probe_capabilities_only(active: &mut ActiveConn) -> Result<bool, SyncError> {
     active.channel.send(&[FRAME_PING])?;
     let pong = active.channel.receive_limited(16)?;
+    if pong == NOT_PAIRED {
+        return Err(SyncError::NotPaired);
+    }
     if pong.first().copied() != Some(FRAME_PONG) {
         return Err(SyncError::Protocol("bad pong".into()));
     }
@@ -157,9 +169,15 @@ fn probe_capabilities_only(active: &mut ActiveConn) -> Result<bool, SyncError> {
     Ok(active.supports_pull)
 }
 
-fn deliver_voice_on_conn(active: &mut ActiveConn, text: &str) -> Result<bool, SyncError> {
-    if !active.supports_pull && !probe_capabilities_only(active)? {
-        return Ok(false);
+fn deliver_voice_on_conn(active: &mut ActiveConn, text: &str) -> Result<bool, VoiceSendError> {
+    if !active.supports_pull {
+        let supported = probe_capabilities_only(active).map_err(|err| match err {
+            SyncError::NotPaired => VoiceSendError::NotPaired,
+            other => VoiceSendError::BeforeSent(other),
+        })?;
+        if !supported {
+            return Ok(false);
+        }
     }
     push_voice_text_frame(active, text)
 }
@@ -204,14 +222,16 @@ fn send_voice_on_fast_conn(
                 }
             }
         }
-        Err(SyncError::NotPaired) => {
+        Err(VoiceSendError::NotPaired) => {
             handle_not_paired(shared, peer);
             if reply.send(false).is_err() {
                 tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
             }
         }
-        Err(_) => {
+        Err(VoiceSendError::BeforeSent(err) | VoiceSendError::AfterSentAckLost(err)) => {
+            tracing::warn!(peer = %peer.name, %err, "fast voice frame delivery failed");
             shared.record_metrics(&peer.device_id, None, false);
+            shared.record_link(&peer.device_id, false);
             if reply.send(false).is_err() {
                 tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
             }
@@ -235,7 +255,7 @@ pub(super) fn handle_voice_command(
                 }
                 return;
             }
-            Err(SyncError::NotPaired) => {
+            Err(VoiceSendError::NotPaired) => {
                 *conn = None;
                 handle_not_paired(shared, peer);
                 if reply.send(false).is_err() {
@@ -243,7 +263,25 @@ pub(super) fn handle_voice_command(
                 }
                 return;
             }
-            Err(_) => {
+            Err(VoiceSendError::AfterSentAckLost(err)) => {
+                *conn = None;
+                shared.record_metrics(&peer.device_id, None, false);
+                tracing::warn!(
+                    peer = %peer.name,
+                    %err,
+                    "voice frame sent but ack lost; skipping resend to avoid duplicate injection"
+                );
+                if reply.send(false).is_err() {
+                    tracing::debug!(peer = %peer.name, "voice reply receiver dropped");
+                }
+                return;
+            }
+            Err(VoiceSendError::BeforeSent(err)) => {
+                tracing::debug!(
+                    peer = %peer.name,
+                    %err,
+                    "voice send failed before transmit, falling back to fast connection"
+                );
                 *conn = None;
             }
         }
@@ -262,8 +300,390 @@ fn heartbeat_due(now: Instant, last_ping_at: Instant, interval: Duration) -> boo
 fn should_reset_backoff(cmd: &PeerCmd) -> bool {
     matches!(
         cmd,
-        PeerCmd::PushClipboard | PeerCmd::PushVoiceText { .. } | PeerCmd::Reconnect
+        PeerCmd::PushClipboard
+            | PeerCmd::PushFlickSymbols
+            | PeerCmd::SyncFlickSymbols { .. }
+            | PeerCmd::PushVoiceText { .. }
+            | PeerCmd::VoiceAsr { .. }
+            | PeerCmd::Reconnect
     )
+}
+
+fn reply_flick_syncs(replies: Vec<Sender<FlickSyncPeerOutcome>>, outcome: FlickSyncPeerOutcome) {
+    for reply in replies {
+        let _ = reply.send(outcome);
+    }
+}
+
+fn handle_flick_sync_commands(
+    shared: &Shared,
+    peer: &Peer,
+    conn: &mut Option<ActiveConn>,
+    legacy_until: &mut Option<Instant>,
+    replies: Vec<Sender<FlickSyncPeerOutcome>>,
+) -> bool {
+    if let Some(active) = conn.as_mut() {
+        match send_flick_symbols(shared, &peer.device_id, active, true) {
+            Ok(outcome) => {
+                shared.record_link(&peer.device_id, true);
+                reply_flick_syncs(replies, outcome);
+                return false;
+            }
+            Err(SyncError::NotPaired) => {
+                *conn = None;
+                handle_not_paired(shared, peer);
+                reply_flick_syncs(replies, FlickSyncPeerOutcome::Offline);
+                return true;
+            }
+            Err(_) => {
+                *conn = None;
+            }
+        }
+    }
+    match try_connect_persistent_with_flick(shared, peer) {
+        Ok((active, outcome)) => {
+            *conn = Some(active);
+            reply_flick_syncs(replies, outcome);
+            false
+        }
+        Err((SyncError::NotPaired, _)) => {
+            handle_not_paired(shared, peer);
+            reply_flick_syncs(replies, FlickSyncPeerOutcome::Offline);
+            true
+        }
+        Err((_, rejected)) => {
+            if rejected {
+                *legacy_until = Some(Instant::now() + LEGACY_COOLDOWN);
+                reply_flick_syncs(replies, FlickSyncPeerOutcome::Unsupported);
+            } else {
+                shared.record_metrics(&peer.device_id, None, false);
+                shared.record_link(&peer.device_id, false);
+                reply_flick_syncs(replies, FlickSyncPeerOutcome::Offline);
+            }
+            false
+        }
+    }
+}
+
+const MAX_SKIPPED_STALE_FRAMES: usize = 8;
+const VOICE_ASR_RETRY_MIN_REMAINING: Duration = Duration::from_secs(2);
+
+enum VoiceAsrIoError {
+    NotPaired,
+    BeforeSent(SyncError),
+    Timeout,
+    AfterSent(SyncError),
+}
+
+fn elapsed_ms_u32(started: Instant) -> u32 {
+    u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX)
+}
+
+fn is_timeout_error(err: &SyncError) -> bool {
+    let SyncError::Io(io_err) = err else {
+        return false;
+    };
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        return true;
+    }
+    io_err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<tungstenite::Error>())
+        .is_some_and(|ws_err| {
+            matches!(
+                ws_err,
+                tungstenite::Error::Io(inner_io)
+                    if matches!(
+                        inner_io.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    )
+            )
+        })
+}
+
+pub(super) fn is_retryable_disconnect_error(err: &SyncError) -> bool {
+    let SyncError::Io(io_err) = err else {
+        return false;
+    };
+    let is_disconnect_kind = |kind: std::io::ErrorKind| {
+        matches!(
+            kind,
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+        )
+    };
+    if is_disconnect_kind(io_err.kind()) {
+        return true;
+    }
+    io_err
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<tungstenite::Error>())
+        .is_some_and(|ws_err| match ws_err {
+            tungstenite::Error::ConnectionClosed
+            | tungstenite::Error::AlreadyClosed
+            | tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ) => true,
+            tungstenite::Error::Io(inner_io) => is_disconnect_kind(inner_io.kind()),
+            _ => false,
+        })
+}
+
+fn exchange_voice_asr_frame(
+    active: &mut ActiveConn,
+    frame: &[u8],
+    deadline: Instant,
+) -> Result<VoiceAsrResponse, VoiceAsrIoError> {
+    let prev_timeout = active.channel.read_timeout();
+    let result = (|| {
+        let send_left = deadline.saturating_duration_since(Instant::now());
+        if send_left.is_zero() {
+            return Err(VoiceAsrIoError::Timeout);
+        }
+        active.channel.set_read_timeout(Some(send_left));
+        active
+            .channel
+            .send(frame)
+            .map_err(VoiceAsrIoError::BeforeSent)?;
+        let mut skipped = 0_usize;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(VoiceAsrIoError::Timeout);
+            }
+            active.channel.set_read_timeout(Some(left));
+            let packet = active
+                .channel
+                .receive_limited(MAX_VOICE_ASR_RESP_BYTES + 1)
+                .map_err(|err| {
+                    if is_timeout_error(&err) {
+                        VoiceAsrIoError::Timeout
+                    } else {
+                        VoiceAsrIoError::AfterSent(err)
+                    }
+                })?;
+            if packet == NOT_PAIRED {
+                return Err(VoiceAsrIoError::NotPaired);
+            }
+            if packet.first().copied() == Some(FRAME_VOICE_ASR_RESP) {
+                let resp: VoiceAsrResponse =
+                    serde_json::from_slice(&packet[1..]).map_err(|err| {
+                        VoiceAsrIoError::AfterSent(SyncError::Protocol(format!(
+                            "bad voice asr response: {err}"
+                        )))
+                    })?;
+                return Ok(resp);
+            }
+            skipped += 1;
+            if skipped >= MAX_SKIPPED_STALE_FRAMES {
+                return Err(VoiceAsrIoError::AfterSent(SyncError::Protocol(
+                    "too many unexpected frames awaiting voice asr response".into(),
+                )));
+            }
+        }
+    })();
+    active.channel.set_read_timeout(prev_timeout);
+    result
+}
+
+fn complete_post_metadata(
+    shared: &Shared,
+    peer: &Peer,
+    conn: &mut Option<ActiveConn>,
+    post_metadata_rtt: Option<u32>,
+) {
+    let Some(rtt) = post_metadata_rtt else {
+        return;
+    };
+    let Some(active) = conn.as_mut() else {
+        return;
+    };
+    match finish_persistent_post_metadata(shared, peer, active, rtt) {
+        Ok(_) => {}
+        Err((SyncError::NotPaired, _)) => {
+            *conn = None;
+            handle_not_paired(shared, peer);
+        }
+        Err((err, _)) => {
+            tracing::debug!(peer = %peer.name, %err, "post-voice-asr full sync failed");
+            *conn = None;
+        }
+    }
+}
+
+pub(super) fn handle_voice_asr_command(
+    shared: &Shared,
+    peer: &Peer,
+    conn: &mut Option<ActiveConn>,
+    req: VoiceAsrRequest,
+    reply: Sender<Result<VoiceAsrMeasured, VoiceAsrError>>,
+) {
+    let frame = match encode_request_frame(&req) {
+        Ok(frame) => frame,
+        Err(err) => {
+            let _ = reply.send(Err(err));
+            return;
+        }
+    };
+    let deadline = Instant::now() + VOICE_ASR_IO_TIMEOUT;
+    let mut reused_conn = conn.is_some();
+    let mut retried = false;
+    let mut dial_ms: u32 = 0;
+    let mut post_metadata_rtt: Option<u32> = None;
+
+    if conn.is_none() {
+        let dial_started = Instant::now();
+        match open_persistent_voice_asr_fast(shared, peer) {
+            Ok((active, rtt)) => {
+                dial_ms = dial_ms.saturating_add(elapsed_ms_u32(dial_started));
+                *conn = Some(active);
+                post_metadata_rtt = Some(rtt);
+                reused_conn = false;
+            }
+            Err((SyncError::NotPaired, _)) => {
+                handle_not_paired(shared, peer);
+                let _ = reply.send(Err(VoiceAsrError::NoOnlinePeer));
+                return;
+            }
+            Err((err, _)) => {
+                shared.record_metrics(&peer.device_id, None, false);
+                shared.record_link(&peer.device_id, false);
+                let _ = reply.send(Err(VoiceAsrError::Transport(err.to_string())));
+                return;
+            }
+        }
+    }
+
+    let need_refresh = conn.as_ref().is_some_and(|active| !active.voice_asr)
+        && (req.header.op == VoiceAsrOp::Probe
+            || lock(&shared.peer_caps)
+                .get(&peer.device_id)
+                .is_some_and(|caps| caps & crate::service::metadata::CAP_VOICE_ASR != 0));
+    if need_refresh && let Some(active) = conn.as_mut() {
+        match send_metadata(shared, active) {
+            Ok(caps) => active.apply_capabilities(caps),
+            Err(SyncError::NotPaired) => {
+                *conn = None;
+                handle_not_paired(shared, peer);
+                let _ = reply.send(Err(VoiceAsrError::NoOnlinePeer));
+                return;
+            }
+            Err(_) => {
+                *conn = None;
+                let dial_started = Instant::now();
+                match open_persistent_voice_asr_fast(shared, peer) {
+                    Ok((reconnected, rtt)) => {
+                        dial_ms = dial_ms.saturating_add(elapsed_ms_u32(dial_started));
+                        *conn = Some(reconnected);
+                        post_metadata_rtt = Some(rtt);
+                        reused_conn = false;
+                    }
+                    Err((SyncError::NotPaired, _)) => {
+                        handle_not_paired(shared, peer);
+                        let _ = reply.send(Err(VoiceAsrError::NoOnlinePeer));
+                        return;
+                    }
+                    Err((err, _)) => {
+                        shared.record_metrics(&peer.device_id, None, false);
+                        shared.record_link(&peer.device_id, false);
+                        let _ = reply.send(Err(VoiceAsrError::Transport(err.to_string())));
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    loop {
+        let Some(active) = conn.as_mut() else {
+            let _ = reply.send(Err(VoiceAsrError::NoOnlinePeer));
+            return;
+        };
+        if !active.voice_asr {
+            let _ = reply.send(Err(VoiceAsrError::PeerUnsupported));
+            complete_post_metadata(shared, peer, conn, post_metadata_rtt);
+            return;
+        }
+        let route = if active.channel.is_relay() {
+            VoiceRouteKind::Relay
+        } else {
+            VoiceRouteKind::Lan
+        };
+        let exchange_started = Instant::now();
+        match exchange_voice_asr_frame(active, &frame, deadline) {
+            Ok(resp) => {
+                let exchange_ms = elapsed_ms_u32(exchange_started);
+                shared.record_link(&peer.device_id, true);
+                let _ = reply.send(Ok(VoiceAsrMeasured {
+                    response: resp,
+                    route,
+                    reused_conn,
+                    retried,
+                    dial_ms,
+                    exchange_ms,
+                }));
+                complete_post_metadata(shared, peer, conn, post_metadata_rtt);
+                return;
+            }
+            Err(VoiceAsrIoError::NotPaired) => {
+                *conn = None;
+                handle_not_paired(shared, peer);
+                let _ = reply.send(Err(VoiceAsrError::NoOnlinePeer));
+                return;
+            }
+            Err(VoiceAsrIoError::Timeout) => {
+                *conn = None;
+                shared.record_metrics(&peer.device_id, None, false);
+                let _ = reply.send(Err(VoiceAsrError::Timeout));
+                return;
+            }
+            Err(err @ (VoiceAsrIoError::BeforeSent(_) | VoiceAsrIoError::AfterSent(_))) => {
+                let (sync_err, retryable) = match err {
+                    VoiceAsrIoError::BeforeSent(e) => (e, true),
+                    VoiceAsrIoError::AfterSent(e) => {
+                        let ok = is_retryable_disconnect_error(&e);
+                        (e, ok)
+                    }
+                    VoiceAsrIoError::NotPaired | VoiceAsrIoError::Timeout => unreachable!(),
+                };
+                *conn = None;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !retried && retryable && remaining > VOICE_ASR_RETRY_MIN_REMAINING {
+                    retried = true;
+                    reused_conn = false;
+                    let dial_started = Instant::now();
+                    match open_persistent_voice_asr_fast(shared, peer) {
+                        Ok((reconnected, rtt)) => {
+                            dial_ms = dial_ms.saturating_add(elapsed_ms_u32(dial_started));
+                            *conn = Some(reconnected);
+                            post_metadata_rtt = Some(rtt);
+                            continue;
+                        }
+                        Err((SyncError::NotPaired, _)) => {
+                            handle_not_paired(shared, peer);
+                            let _ = reply.send(Err(VoiceAsrError::NoOnlinePeer));
+                            return;
+                        }
+                        Err((dial_err, _)) => {
+                            shared.record_metrics(&peer.device_id, None, false);
+                            shared.record_link(&peer.device_id, false);
+                            let _ = reply.send(Err(VoiceAsrError::Transport(dial_err.to_string())));
+                            return;
+                        }
+                    }
+                }
+                shared.record_metrics(&peer.device_id, None, false);
+                shared.record_link(&peer.device_id, false);
+                let _ = reply.send(Err(VoiceAsrError::Transport(sync_err.to_string())));
+                return;
+            }
+        }
+    }
 }
 
 fn should_pull_on_pong(
@@ -347,10 +767,11 @@ fn switch_to_lan(
     let channel = dial_lan_persistent(shared, peer, addr)?;
     let mut switched = ActiveConn::new(channel);
     let capabilities = send_metadata(shared, &mut switched)?;
-    switched.phrases_v2 = capabilities & crate::service::metadata::CAP_PHRASES_V2 != 0;
+    switched.apply_capabilities(capabilities);
     send_full_sync(shared, &mut switched)?;
     let rtt = probe_peer(shared, peer, &mut switched)?;
     send_phrases(shared, &mut switched)?;
+    send_flick_symbols(shared, &peer.device_id, &mut switched, true)?;
     Ok((switched, rtt))
 }
 
@@ -419,6 +840,8 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
                                     let mut wake_reconnect = false;
                                     let mut reset_backoff = false;
                                     let mut voices = Vec::new();
+                                    let mut voice_asrs = Vec::new();
+                                    let mut flick_syncs = Vec::new();
                                     let mut drain = |item: PeerCmd| match item {
                                         PeerCmd::Stop => stop = true,
                                         PeerCmd::PushPrivate { reply, .. } => {
@@ -432,7 +855,16 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
                                         PeerCmd::PushVoiceText { text, reply } => {
                                             voices.push((text, reply));
                                         }
-                                        cmd @ (PeerCmd::PushClipboard | PeerCmd::Reconnect) => {
+                                        PeerCmd::VoiceAsr { req, reply } => {
+                                            voice_asrs.push((req, reply));
+                                        }
+                                        PeerCmd::SyncFlickSymbols { reply } => {
+                                            flick_syncs.push(reply);
+                                        }
+                                        PeerCmd::RefreshMetadata => {}
+                                        cmd @ (PeerCmd::PushClipboard
+                                        | PeerCmd::PushFlickSymbols
+                                        | PeerCmd::Reconnect) => {
                                             if should_reset_backoff(&cmd) {
                                                 reset_backoff = true;
                                             }
@@ -457,15 +889,40 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
                                                 );
                                             }
                                         }
+                                        for (_, reply) in voice_asrs {
+                                            let _ = reply.send(Err(VoiceAsrError::Cancelled));
+                                        }
+                                        reply_flick_syncs(
+                                            flick_syncs,
+                                            FlickSyncPeerOutcome::Offline,
+                                        );
                                         return;
                                     }
-                                    let had_voice = !voices.is_empty();
+                                    let had_direct = !voices.is_empty()
+                                        || !voice_asrs.is_empty()
+                                        || !flick_syncs.is_empty();
                                     for (text, reply) in voices {
                                         handle_voice_command(
                                             &shared, &peer, &mut conn, &text, reply,
                                         );
                                     }
-                                    if conn.is_some() {
+                                    for (req, reply) in voice_asrs {
+                                        handle_voice_asr_command(
+                                            &shared, &peer, &mut conn, req, reply,
+                                        );
+                                    }
+                                    if !flick_syncs.is_empty()
+                                        && handle_flick_sync_commands(
+                                            &shared,
+                                            &peer,
+                                            &mut conn,
+                                            &mut legacy_until,
+                                            flick_syncs,
+                                        )
+                                    {
+                                        return;
+                                    }
+                                    if conn.is_some() || legacy_until.is_some() {
                                         backoff_idx = 0;
                                         break;
                                     }
@@ -475,8 +932,7 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
                                     if wake_reconnect {
                                         break;
                                     }
-                                    // 离线语音试连失败且无其他重连唤醒时保持退避节奏，不 0ms 二次撞墙
-                                    if had_voice {
+                                    if had_direct {
                                         deadline = Instant::now()
                                             + Duration::from_millis(
                                                 BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)],
@@ -509,42 +965,52 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
 
         let mut need_clip = false;
         let mut need_phrases = false;
+        let mut need_flick_push = false;
+        let mut flick_syncs = Vec::new();
         let mut need_resync = false;
         let mut addr_updated = false;
         let mut need_probe = false;
-        let mut consume = |item: PeerCmd, conn: &mut Option<ActiveConn>| -> bool {
-            match item {
-                PeerCmd::Stop => return true,
-                PeerCmd::PushClipboard => need_clip = true,
-                PeerCmd::PushPhrases => need_phrases = true,
-                PeerCmd::ForceResync => need_resync = true,
-                PeerCmd::AddressUpdated => addr_updated = true,
-                PeerCmd::Reconnect => need_probe = true,
-                command @ PeerCmd::PushPrivate { .. } => {
-                    handle_private_command(&shared, conn, command);
-                }
-                PeerCmd::PushVoiceText { text, reply } => {
-                    handle_voice_command(&shared, &peer, conn, &text, reply);
-                }
+        let mut need_metadata = false;
+        let mut stop_requested = false;
+        let mut consume = |item: PeerCmd, conn: &mut Option<ActiveConn>| match item {
+            PeerCmd::Stop => stop_requested = true,
+            PeerCmd::PushClipboard => need_clip = true,
+            PeerCmd::PushPhrases => need_phrases = true,
+            PeerCmd::PushFlickSymbols => need_flick_push = true,
+            PeerCmd::SyncFlickSymbols { reply } => flick_syncs.push(reply),
+            PeerCmd::ForceResync => need_resync = true,
+            PeerCmd::AddressUpdated => addr_updated = true,
+            PeerCmd::Reconnect => need_probe = true,
+            PeerCmd::RefreshMetadata => need_metadata = true,
+            command @ PeerCmd::PushPrivate { .. } => {
+                handle_private_command(&shared, conn, command);
             }
-            false
+            PeerCmd::PushVoiceText { text, reply } => {
+                handle_voice_command(&shared, &peer, conn, &text, reply);
+            }
+            PeerCmd::VoiceAsr { req, reply } => {
+                handle_voice_asr_command(&shared, &peer, conn, req, reply);
+            }
         };
-        if let Some(first) = cmd
-            && consume(first, &mut conn)
-        {
-            break;
+        if let Some(first) = cmd {
+            consume(first, &mut conn);
         }
         // 合并连续命令，减少重复扫描，同时保留到期的心跳探测
         while let Ok(extra) = rx.try_recv() {
-            if consume(extra, &mut conn) {
-                return;
-            }
+            consume(extra, &mut conn);
+        }
+        if stop_requested {
+            reply_flick_syncs(flick_syncs, FlickSyncPeerOutcome::Offline);
+            break;
         }
 
         if need_probe {
             backoff_idx = 0;
         }
         if legacy_until.is_some_and(|until| Instant::now() < until) {
+            if !flick_syncs.is_empty() {
+                reply_flick_syncs(flick_syncs, FlickSyncPeerOutcome::Unsupported);
+            }
             if need_probe {
                 legacy_until = None;
                 continue;
@@ -567,18 +1033,41 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
             conn = Some(switched);
         }
 
+        if conn.is_none() && !flick_syncs.is_empty() {
+            if handle_flick_sync_commands(&shared, &peer, &mut conn, &mut legacy_until, flick_syncs)
+            {
+                break;
+            }
+            continue;
+        }
+
         if let Some(active) = conn.as_mut() {
             let due_ping = heartbeat_due(Instant::now(), active.last_ping_at, HEARTBEAT_INTERVAL);
-            if !need_resync && !need_clip && !need_phrases && !need_probe && !due_ping {
+            if !need_resync
+                && !need_clip
+                && !need_phrases
+                && !need_flick_push
+                && flick_syncs.is_empty()
+                && !need_probe
+                && !need_metadata
+                && !due_ping
+            {
                 continue;
             }
             let mut measured_rtt = None;
+            let mut flick_outcome = None;
             let result = (|| -> Result<(), SyncError> {
+                if need_metadata {
+                    let caps = send_metadata(&shared, active)?;
+                    active.apply_capabilities(caps);
+                }
                 if need_resync {
                     send_full_sync(&shared, active)?;
                     if active.supports_pull {
                         pull_missing_from_peer(&shared, &peer, active)?;
                     }
+                    flick_outcome =
+                        Some(send_flick_symbols(&shared, &peer.device_id, active, true)?);
                 } else if need_clip {
                     let started = Instant::now();
                     push_incremental(&shared, active)?;
@@ -587,6 +1076,14 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
                 if need_phrases {
                     send_phrases(&shared, active)?;
                 }
+                if !need_resync {
+                    if !flick_syncs.is_empty() {
+                        flick_outcome =
+                            Some(send_flick_symbols(&shared, &peer.device_id, active, true)?);
+                    } else if need_flick_push {
+                        let _ = send_flick_symbols(&shared, &peer.device_id, active, false)?;
+                    }
+                }
                 if due_ping || need_probe {
                     measured_rtt = Some(probe_peer(&shared, &peer, active)?);
                 }
@@ -594,26 +1091,50 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
             })();
             if let Err(err) = result {
                 if matches!(err, SyncError::NotPaired) {
+                    reply_flick_syncs(flick_syncs, FlickSyncPeerOutcome::Offline);
                     handle_not_paired(&shared, &peer);
                     break;
                 }
                 tracing::debug!(peer = %peer.name, %err, "persistent session lost, reconnecting");
                 conn = None;
-                // 如果推剪贴板时刚好旧连接断开，立刻重连一次补发；重连失败才清延迟指标，避免数字闪烁
-                if (need_clip || need_resync || need_phrases || need_probe)
-                    && let Ok(mut reconnected) = try_connect_persistent(&shared, &peer)
+                if need_clip
+                    || need_resync
+                    || need_phrases
+                    || need_flick_push
+                    || !flick_syncs.is_empty()
+                    || need_probe
                 {
-                    let mut resent = true;
-                    if need_clip {
-                        resent = push_incremental(&shared, &mut reconnected).is_ok();
-                    }
-                    if resent && need_phrases {
-                        resent = send_phrases(&shared, &mut reconnected).is_ok();
-                    }
-                    if resent {
-                        conn = Some(reconnected);
-                    } else {
-                        shared.record_metrics(&peer.device_id, None, false);
+                    match try_connect_persistent_with_flick(&shared, &peer) {
+                        Ok((mut reconnected, reconnect_flick)) => {
+                            let mut resent = true;
+                            if need_clip {
+                                resent = push_incremental(&shared, &mut reconnected).is_ok();
+                            }
+                            if resent && need_phrases {
+                                resent = send_phrases(&shared, &mut reconnected).is_ok();
+                            }
+                            if resent {
+                                conn = Some(reconnected);
+                                reply_flick_syncs(flick_syncs, reconnect_flick);
+                            } else {
+                                shared.record_metrics(&peer.device_id, None, false);
+                                reply_flick_syncs(flick_syncs, reconnect_flick);
+                            }
+                        }
+                        Err((SyncError::NotPaired, _)) => {
+                            handle_not_paired(&shared, &peer);
+                            reply_flick_syncs(flick_syncs, FlickSyncPeerOutcome::Offline);
+                            break;
+                        }
+                        Err((_, rejected)) => {
+                            if rejected {
+                                legacy_until = Some(Instant::now() + LEGACY_COOLDOWN);
+                                reply_flick_syncs(flick_syncs, FlickSyncPeerOutcome::Unsupported);
+                            } else {
+                                shared.record_metrics(&peer.device_id, None, false);
+                                reply_flick_syncs(flick_syncs, FlickSyncPeerOutcome::Offline);
+                            }
+                        }
                     }
                 } else {
                     shared.record_metrics(&peer.device_id, None, false);
@@ -622,6 +1143,9 @@ pub(super) fn run_peer_session(shared: Arc<Shared>, device_id: String, rx: Recei
                 shared.record_link(&peer.device_id, true);
                 if let Some(rtt) = measured_rtt {
                     shared.record_metrics(&peer.device_id, Some(rtt), true);
+                }
+                if let Some(outcome) = flick_outcome {
+                    reply_flick_syncs(flick_syncs, outcome);
                 }
             }
         }
@@ -695,7 +1219,12 @@ mod tests {
     #[test]
     fn backoff_resets_immediately_on_clipboard_voice_or_reconnect() {
         let (tx, _rx) = channel();
+        let (flick_tx, _flick_rx) = channel();
         assert!(should_reset_backoff(&PeerCmd::PushClipboard));
+        assert!(should_reset_backoff(&PeerCmd::PushFlickSymbols));
+        assert!(should_reset_backoff(&PeerCmd::SyncFlickSymbols {
+            reply: flick_tx,
+        }));
         assert!(should_reset_backoff(&PeerCmd::Reconnect));
         assert!(should_reset_backoff(&PeerCmd::PushVoiceText {
             text: "hi".into(),

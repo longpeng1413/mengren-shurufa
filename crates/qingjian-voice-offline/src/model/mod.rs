@@ -1,7 +1,3 @@
-//! 离线识别模型（SenseVoice Small int8，k2-fsa/sherpa-onnx 转换的 2024-07-17 官方版）在本机的那份：
-//! 装没装好、占多大、删除，以及启动时清掉过期的半截下载与别的版本。下载在 [`download`]。
-//! 模型与猛人快传同一份，放在快传 GitHub 的预发布页；换模型要换文件夹名与下面的哈希。
-
 mod download;
 mod file;
 
@@ -11,7 +7,6 @@ pub use file::ModelFile;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// 离线语音识别模型种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OfflineModelKind {
     /// SenseVoice Small int8（轻量旧版 / Android 默认，约 229 MB）。
@@ -148,7 +143,6 @@ impl SpeechModel {
         self.kind
     }
 
-    /// 要下载的总字节数。
     pub fn total_bytes(&self) -> u64 {
         if let Some(archive) = self.archive {
             archive.size
@@ -213,7 +207,7 @@ impl SpeechModel {
         }
     }
 
-    /// 占用的磁盘空间，含半截下载与旧版本。
+    /// 当前模型目录占用的磁盘字节数。
     pub fn size(&self) -> u64 {
         dir_size(&self.dir())
     }
@@ -249,7 +243,7 @@ impl SpeechModel {
 
     /// 启动时：删掉未知旧版本文件夹、超过 [`Self::PARTIAL_RETENTION`] 的半截下载；正在下载时不动。
     pub fn cleanup(&self, now: SystemTime) {
-        if download::running() {
+        if download::running_under(&self.root) {
             return;
         }
         let Ok(entries) = std::fs::read_dir(&self.root) else {

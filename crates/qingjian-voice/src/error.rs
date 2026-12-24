@@ -38,6 +38,9 @@ impl VoiceError {
                 "连不上语音识别服务，检查网络".to_owned()
             }
             Self::Rejected(401 | 403) => "语音识别的密钥无效或没有开通这项服务".to_owned(),
+            Self::Rejected(404) => "语音识别模型不存在或不可用".to_owned(),
+            Self::Rejected(429) => "语音识别请求过于频繁或额度不足".to_owned(),
+            Self::Rejected(500..=599) => "语音识别服务暂时不可用，稍后再试".to_owned(),
             Self::Rejected(status) => format!("语音识别服务拒绝了请求（{status}）"),
             Self::Server {
                 code: 45_000_002, ..

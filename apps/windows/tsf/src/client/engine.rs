@@ -1,9 +1,11 @@
 use std::io::{Read, Write};
 
 use qingjian_ipc::protocol::{
-    ClientMessage, Frame, IndicatorCommand, InputSettings, KeyEvent, PROTOCOL_VERSION, ScreenRect,
-    ServerMessage, SessionId, read_message, write_message,
+    ClientMessage, EditSignalKind, Frame, IndicatorCommand, InputSettings, KeyEvent,
+    PROTOCOL_VERSION, ScreenRect, ServerMessage, SessionId, read_message, write_message,
 };
+
+const V10_PROTOCOL: u32 = 10;
 
 use super::{KeyReply, KeyResponse, ModeSyncReply};
 use crate::error::ClientError;
@@ -48,6 +50,8 @@ pub struct EngineClient<S> {
 
     /// 上次报给 Server 的私密状态；`None` 是还没报过（Server 按不私密起算）。
     private: Option<bool>,
+
+    server_protocol: u32,
 }
 
 impl<S: TimedStream> EngineClient<S> {
@@ -78,6 +82,7 @@ impl<S: TimedStream> EngineClient<S> {
                 stream,
                 session,
                 private: None,
+                server_protocol: input.server_protocol,
             },
             input,
         ))
@@ -85,6 +90,10 @@ impl<S: TimedStream> EngineClient<S> {
 
     pub fn session(&self) -> SessionId {
         self.session
+    }
+
+    pub fn supports_v10(&self) -> bool {
+        self.server_protocol >= V10_PROTOCOL
     }
 
     /// 在一条临时流上通知 Server「本线程切成了别的输入法」（状态条收起）。不开会话、不回话。
@@ -170,11 +179,23 @@ impl<S: TimedStream> EngineClient<S> {
         }
     }
 
-    /// 组句起始时把应用光标前的文字送给 Server（本地整句模型的前文）。不回话。
-    pub fn surrounding(&mut self, text: String) -> Result<(), ClientError> {
+    pub fn surrounding(
+        &mut self,
+        text: String,
+        selected: Option<String>,
+    ) -> Result<(), ClientError> {
+        let selected = self.supports_v10().then_some(selected).flatten();
         self.send(&ClientMessage::Surrounding {
             session: self.session,
             text,
+            selected,
+        })
+    }
+
+    pub fn edit_signal(&mut self, kind: EditSignalKind) -> Result<(), ClientError> {
+        self.send(&ClientMessage::EditSignal {
+            session: self.session,
+            kind,
         })
     }
 
@@ -219,16 +240,21 @@ impl<S: TimedStream> EngineClient<S> {
                 review_selection,
                 start_review,
                 ..
-            } => Ok(ModeSyncReply {
-                commit,
-                english,
-                vietnamese,
-                input,
-                indicator,
-                read_selection,
-                review_selection,
-                start_review,
-            }),
+            } => {
+                if input.server_protocol != 0 {
+                    self.server_protocol = input.server_protocol;
+                }
+                Ok(ModeSyncReply {
+                    commit,
+                    english,
+                    vietnamese,
+                    input,
+                    indicator,
+                    read_selection,
+                    review_selection,
+                    start_review,
+                })
+            }
             _ => Err(ClientError::Unexpected("expected mode sync")),
         }
     }
@@ -275,5 +301,128 @@ impl<S: TimedStream> EngineClient<S> {
         let guard = ExchangeGuard::new(&mut self.stream);
         write_message(guard.0, message)?;
         read_message(guard.0)?.ok_or(ClientError::Closed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor, Read, Write};
+
+    use qingjian_ipc::protocol::{
+        ClientMessage, EditSignalKind, InputSettings, PROTOCOL_VERSION, ServerMessage, SessionId,
+        read_message, write_message,
+    };
+
+    use super::{EngineClient, TimedStream};
+
+    struct MemoryDuplex {
+        incoming: Cursor<Vec<u8>>,
+        outgoing: Vec<u8>,
+    }
+
+    impl MemoryDuplex {
+        fn with_open_reply(session: SessionId, server_protocol: u32) -> Self {
+            let mut incoming = Vec::new();
+            let input = InputSettings {
+                server_protocol,
+                ..InputSettings::default()
+            };
+            write_message(
+                &mut incoming,
+                &ServerMessage::SessionOpened { session, input },
+            )
+            .unwrap();
+            Self {
+                incoming: Cursor::new(incoming),
+                outgoing: Vec::new(),
+            }
+        }
+
+        fn take_sent_messages(&self) -> Vec<ClientMessage> {
+            let mut cursor = Cursor::new(self.outgoing.as_slice());
+            let mut messages = Vec::new();
+            while let Some(msg) = read_message::<_, ClientMessage>(&mut cursor).unwrap() {
+                messages.push(msg);
+            }
+            messages
+        }
+    }
+
+    impl Read for MemoryDuplex {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.incoming.read(buf)
+        }
+    }
+
+    impl Write for MemoryDuplex {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.outgoing.write(buf)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl TimedStream for MemoryDuplex {}
+
+    #[test]
+    fn edit_signal_and_surrounding_encode_v10_fields() {
+        let session = SessionId(42);
+        let stream = MemoryDuplex::with_open_reply(session, PROTOCOL_VERSION);
+        let (mut client, _) = EngineClient::open(stream, session, None).unwrap();
+        assert!(client.supports_v10());
+
+        client.edit_signal(EditSignalKind::Backspace).unwrap();
+        client.edit_signal(EditSignalKind::Delete).unwrap();
+        client
+            .surrounding("前文".to_owned(), Some("错字".to_owned()))
+            .unwrap();
+
+        let sent = client.stream.take_sent_messages();
+        assert_eq!(
+            sent[1],
+            ClientMessage::EditSignal {
+                session,
+                kind: EditSignalKind::Backspace,
+            }
+        );
+        assert_eq!(
+            sent[2],
+            ClientMessage::EditSignal {
+                session,
+                kind: EditSignalKind::Delete,
+            }
+        );
+        assert_eq!(
+            sent[3],
+            ClientMessage::Surrounding {
+                session,
+                text: "前文".to_owned(),
+                selected: Some("错字".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn surrounding_omits_selected_for_legacy_server() {
+        let session = SessionId(9);
+        let stream = MemoryDuplex::with_open_reply(session, 0);
+        let (mut client, _) = EngineClient::open(stream, session, None).unwrap();
+        assert!(!client.supports_v10());
+
+        client
+            .surrounding("前文".to_owned(), Some("选区".to_owned()))
+            .unwrap();
+
+        let sent = client.stream.take_sent_messages();
+        assert_eq!(
+            sent[1],
+            ClientMessage::Surrounding {
+                session,
+                text: "前文".to_owned(),
+                selected: None,
+            }
+        );
     }
 }

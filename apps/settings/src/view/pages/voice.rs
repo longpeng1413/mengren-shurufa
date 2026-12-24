@@ -7,8 +7,8 @@ use bamboo_slip::{
 };
 
 use qingjian_platform::{
-    OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE, PROVIDER_NONE, PROVIDER_OFFLINE,
-    PROVIDER_VOLCENGINE,
+    DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, OFFLINE_MODEL_QWEN3, OFFLINE_MODEL_SENSEVOICE,
+    PROVIDER_GOOGLE, PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE,
 };
 use qingjian_voice_offline::OfflineModelKind;
 
@@ -16,7 +16,7 @@ use crate::i18n::{tr, tr_args};
 use crate::jobs::voice::{Stage, model_installed, model_size, model_total_bytes};
 use crate::message::{FieldId, Message};
 use crate::page_id::PageId;
-use crate::system::{action::Action, paths};
+use crate::system::action::Action;
 use crate::view::Page;
 use crate::view::pages::cloud::field;
 use crate::view::parts::actions::with_notice;
@@ -32,12 +32,17 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     let config = &page.settings.config.voice;
     let mut out = Vec::new();
 
-    // 服务选择 + 长按触发时长
-    let providers = [PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE];
+    let providers = [
+        PROVIDER_NONE,
+        PROVIDER_OFFLINE,
+        PROVIDER_VOLCENGINE,
+        PROVIDER_GOOGLE,
+    ];
     let provider_labels = [
         tr("voice.provider_none"),
         tr("voice.provider_offline"),
         tr("voice.provider_volcengine"),
+        tr("voice.provider_google"),
     ];
     let selected = providers
         .iter()
@@ -121,14 +126,13 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
     out.push(section_title(ui, theme, tr("voice.section_trigger"))?);
     out.push(group(ui, theme, &rows)?);
 
-    // 按服务展开各自的设置
     match config.provider.as_str() {
         PROVIDER_VOLCENGINE => out.extend(volcengine(ui, page)?),
+        PROVIDER_GOOGLE => out.extend(google(ui, page)?),
         PROVIDER_OFFLINE => out.extend(offline(ui, page)?),
         _ => out.push(paragraph(ui, theme, tr("voice.none_note"), None)?),
     }
 
-    // 识别校准、词库与无感自学习（离线与云端通用）
     out.extend(calibration(ui, page)?);
     Ok(out)
 }
@@ -137,25 +141,15 @@ pub fn voice(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderErr
 fn calibration(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
     let theme = &page.theme;
     let config = &page.settings.config.voice;
-
-    let (hotwords, replacements) = qingjian_learning::count_voice_phrases(
-        &page.settings.config.custom_phrases,
-        paths::user_dir().as_deref(),
-    );
-    let (learned_total, learned_active) = paths::user_dir()
-        .map(|dir| {
-            let store = qingjian_learning::VoiceCorrectionStore::open(&dir);
-            (store.entries().len(), store.active_count())
-        })
-        .unwrap_or((0, 0));
+    let stats = page.settings.voice_stats;
 
     let summary = tr_args(
         "voice.lexicon_summary",
         &[
-            ("hotwords", &hotwords),
-            ("rules", &replacements),
-            ("learned", &learned_total),
-            ("active", &learned_active),
+            ("hotwords", &stats.hotwords),
+            ("rules", &stats.replacements),
+            ("learned", &stats.learned_total),
+            ("active", &stats.learned_active),
         ],
     );
 
@@ -332,6 +326,127 @@ fn volcengine(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderEr
         section_title(ui, theme, tr("voice.section_volcengine"))?,
         group(ui, theme, &rows)?,
         paragraph(ui, theme, tr("voice.volcengine_note"), None)?,
+    ])
+}
+
+fn google(ui: &mut Ui<Message>, page: &Page) -> Result<Vec<NodeId>, RenderError> {
+    let theme = &page.theme;
+    let config = &page.settings.config.voice;
+    let presets = [
+        DEFAULT_GEMINI_MODEL,
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+    ];
+    let preset_selected = presets
+        .iter()
+        .position(|model| *model == config.gemini_model.trim())
+        .unwrap_or(0);
+    let model_preset = choice(
+        ui,
+        page,
+        "voice-gemini-model-preset",
+        &presets,
+        presets[preset_selected],
+        |model| match model {
+            "gemini-4-hydrogen" => tr("voice.gemini_model_hydrogen"),
+            "gemini-3.8-flash" => tr("voice.gemini_model_flash"),
+            _ => tr("voice.gemini_model_transcribe"),
+        },
+        |model| Message::set("voice", "gemini_model", model),
+    )?;
+    let model_custom = field(
+        ui,
+        page,
+        FieldId::VoiceGeminiModel,
+        tr("voice.gemini_model_custom"),
+        Some(tr("voice.gemini_model_info")),
+        DEFAULT_GEMINI_MODEL,
+    )?;
+    let modes = ["verbatim", "smart"];
+    let mode_selected = if config.gemini_mode.trim().eq_ignore_ascii_case("smart") {
+        1
+    } else {
+        0
+    };
+    let mode = choice(
+        ui,
+        page,
+        "voice-gemini-mode",
+        &modes,
+        modes[mode_selected],
+        |mode| match mode {
+            "smart" => tr("voice.gemini_mode_smart"),
+            _ => tr("voice.gemini_mode_verbatim"),
+        },
+        |mode| Message::set("voice", "gemini_mode", mode),
+    )?;
+    let base_url = field(
+        ui,
+        page,
+        FieldId::VoiceGeminiBaseUrl,
+        tr("voice.gemini_base_url"),
+        Some(tr("voice.gemini_base_url_info")),
+        DEFAULT_GEMINI_BASE_URL,
+    )?;
+    let key_set = page.settings.voice_gemini_key_set();
+    let key = field(
+        ui,
+        page,
+        FieldId::VoiceGeminiApiKey,
+        tr("voice.gemini_api_key"),
+        Some(tr("voice.api_key_info")),
+        if key_set {
+            tr("voice.key_set")
+        } else {
+            tr("voice.key_unset")
+        },
+    )?;
+    let running = page.settings.voice_test.running();
+    let test = Button::new(if running {
+        tr("voice.testing")
+    } else {
+        tr("voice.test")
+    })
+    .disabled(running)
+    .build(ui, theme, "voice-gemini-test", Message::VoiceTest)?;
+    let test = with_notice(
+        ui,
+        page,
+        SettingRow::new(tr("voice.connection"))
+            .info(tr("voice.gemini_connection_info"))
+            .control(test),
+        "voice",
+    )?;
+    let mut rows = vec![
+        SettingRow::new(tr("voice.gemini_model"))
+            .control(model_preset)
+            .build(ui, theme)?,
+        model_custom,
+        SettingRow::new(tr("voice.gemini_mode"))
+            .info(tr("voice.gemini_mode_info"))
+            .control(mode)
+            .build(ui, theme)?,
+        base_url,
+        key,
+        test,
+    ];
+    if key_set {
+        let clear = Button::new(tr("voice.clear_key")).build(
+            ui,
+            theme,
+            "voice-gemini-clear-key",
+            Message::VoiceClearGeminiKey,
+        )?;
+        rows.push(
+            SettingRow::new(tr("voice.clear_key"))
+                .control(clear)
+                .build(ui, theme)?,
+        );
+    }
+    Ok(vec![
+        section_title(ui, theme, tr("voice.section_google"))?,
+        group(ui, theme, &rows)?,
+        paragraph(ui, theme, tr("voice.gemini_note"), None)?,
     ])
 }
 

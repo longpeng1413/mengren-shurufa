@@ -1,36 +1,48 @@
-//! 壳交过来的语音识别配置（JSON，含解好的密钥），按它挑识别方。
-
 use std::path::PathBuf;
 
 use qingjian_core::{NoTranscriber, Transcriber, VoiceCalibrationConfig};
-use qingjian_voice::{VolcengineConfig, VolcengineTranscriber};
+use qingjian_voice::{
+    GeminiConfig, GeminiTranscriber, GeminiTranscriptionMode, VolcengineConfig,
+    VolcengineTranscriber,
+};
 use qingjian_voice_offline::{OfflineConfig, OfflineModelKind, OfflineTranscriber, SpeechModel};
 use serde::Deserialize;
 
-/// 设置页「语音识别」里填的（Kotlin 解出密钥后整份交过来）。不派生 `Debug`，免得密钥被打进日志。
+use super::computer::ComputerTranscriber;
+
 #[derive(Deserialize)]
 pub struct VoiceSettings {
-    /// 识别服务：`volcengine`（豆包，云端）或 `offline`（本机离线）；别的值当没选。
     pub provider: String,
 
     #[serde(default)]
     pub api_key: String,
 
-    /// 火山引擎的资源 ID（计费方式）。
     #[serde(default)]
     pub resource_id: String,
 
-    /// 离线模型的根目录（App 私有目录下），模型在它下面按版本分文件夹。
     #[serde(default)]
     pub model_root: String,
 
-    /// App 的原生库目录；离线引擎按名字找不到时按这个目录找。
     #[serde(default)]
     pub library_dir: String,
 
-    /// 离线语音模型引擎 id（sensevoice / qwen3-asr-0.6b / firered-asr2）。
     #[serde(default)]
     pub offline_model: String,
+
+    #[serde(default)]
+    pub gemini_api_key: String,
+
+    #[serde(default)]
+    pub gemini_model: String,
+
+    #[serde(default)]
+    pub gemini_base_url: String,
+
+    #[serde(default)]
+    pub gemini_mode: String,
+
+    #[serde(default)]
+    pub proxy: String,
 
     #[serde(default = "default_true")]
     pub calibration_enabled: bool,
@@ -62,7 +74,6 @@ impl VoiceSettings {
         Some(VolcengineConfig::new(self.api_key.as_str(), resource))
     }
 
-    /// 选了本机离线且给了模型目录。
     pub fn offline(&self) -> Option<OfflineConfig> {
         if self.provider != PROVIDER_OFFLINE || self.model_root.trim().is_empty() {
             return None;
@@ -76,7 +87,32 @@ impl VoiceSettings {
         ))
     }
 
-    /// 导出核心校准开关。
+    pub fn gemini(&self) -> Option<GeminiConfig> {
+        if self.provider != PROVIDER_GOOGLE || self.gemini_api_key.trim().is_empty() {
+            return None;
+        }
+        let mut config = GeminiConfig::new(self.gemini_api_key.as_str());
+        if !self.gemini_model.trim().is_empty() {
+            config = config.with_model(self.gemini_model.as_str());
+        }
+        if !self.gemini_base_url.trim().is_empty() {
+            config = config.with_base_url(self.gemini_base_url.as_str());
+        }
+        if !self.proxy.trim().is_empty() {
+            config = config.with_proxy(self.proxy.as_str());
+        }
+        let mode = if self.gemini_mode.trim().eq_ignore_ascii_case("smart") {
+            GeminiTranscriptionMode::Smart
+        } else {
+            GeminiTranscriptionMode::Verbatim
+        };
+        Some(config.with_mode(mode))
+    }
+
+    pub fn is_computer(&self) -> bool {
+        self.provider == PROVIDER_COMPUTER
+    }
+
     pub fn calibration_config(&self) -> VoiceCalibrationConfig {
         VoiceCalibrationConfig {
             enabled: self.calibration_enabled,
@@ -86,24 +122,27 @@ impl VoiceSettings {
         }
     }
 
-    /// 这份配置对应的识别方；没选服务是 `NoTranscriber`（没填密钥、没下模型的 `available()` 为假，入口照样提示还不能用）。
     pub fn transcriber(&self) -> Box<dyn Transcriber> {
         if let Some(config) = self.offline() {
-            if config.model.installed() {
-                qingjian_voice_offline::warmup_offline(config.clone());
-            }
             return Box::new(OfflineTranscriber::new(config));
         }
-        match self.volcengine() {
-            Some(config) => Box::new(VolcengineTranscriber::new(config)),
-            None => Box::new(NoTranscriber),
+        if let Some(config) = self.volcengine() {
+            return Box::new(VolcengineTranscriber::new(config));
         }
+        if let Some(config) = self.gemini() {
+            return Box::new(GeminiTranscriber::new(config));
+        }
+        if self.is_computer() {
+            return Box::new(ComputerTranscriber::new());
+        }
+        Box::new(NoTranscriber)
     }
 }
 
-const PROVIDER_VOLCENGINE: &str = "volcengine";
-
-const PROVIDER_OFFLINE: &str = "offline";
+pub(crate) const PROVIDER_VOLCENGINE: &str = "volcengine";
+pub(crate) const PROVIDER_OFFLINE: &str = "offline";
+pub(crate) const PROVIDER_GOOGLE: &str = "google";
+pub(crate) const PROVIDER_COMPUTER: &str = "computer";
 
 #[cfg(test)]
 mod tests {
@@ -126,5 +165,105 @@ mod tests {
         let cloud = parse(r#"{"provider":"volcengine","api_key":"k"}"#);
         assert!(cloud.offline().is_none());
         assert!(cloud.volcengine().is_some());
+    }
+
+    #[test]
+    fn offline_transcriber_creation_does_not_trigger_warmup() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mengren-voice-no-warmup-{}-{nanos}",
+            std::process::id()
+        ));
+        let model_dir = root.join(qingjian_voice_offline::OfflineModelKind::Qwen3Asr0_6B.folder());
+        let tokenizer_dir = model_dir.join("tokenizer");
+        std::fs::create_dir_all(&tokenizer_dir).unwrap();
+        std::fs::write(model_dir.join(".verified"), b"ok").unwrap();
+        std::fs::write(model_dir.join("conv_frontend.onnx"), b"1").unwrap();
+        std::fs::write(model_dir.join("encoder.int8.onnx"), b"1").unwrap();
+        std::fs::write(model_dir.join("decoder.int8.onnx"), b"1").unwrap();
+        std::fs::write(tokenizer_dir.join("vocab.json"), b"{}").unwrap();
+
+        let json = serde_json::json!({
+            "provider": "offline",
+            "model_root": root.to_string_lossy(),
+            "library_dir": "",
+            "offline_model": "qwen3-asr-0.6b"
+        })
+        .to_string();
+        let settings = parse(&json);
+        let config = settings.offline().expect("offline selected");
+        assert!(config.model.installed());
+
+        let _transcriber = settings.transcriber();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        assert!(!qingjian_voice_offline::model_loaded());
+        assert!(!qingjian_voice_offline::trim_shared_async(
+            qingjian_voice_offline::TrimUrgency::Aggressive
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_voice_settings_parses_google_and_computer_without_key_bleed() {
+        let google = parse(
+            r#"{
+                "provider": "google",
+                "api_key": "volc-secret",
+                "gemini_api_key": "gem-secret",
+                "gemini_model": "gemini-4-hydrogen",
+                "gemini_base_url": "https://example.invalid/",
+                "gemini_mode": "smart",
+                "proxy": "http://127.0.0.1:7897",
+                "model_root": "/nonexistent/voice-model"
+            }"#,
+        );
+        assert!(google.volcengine().is_none());
+        assert!(google.offline().is_none());
+        assert!(!google.is_computer());
+        let gcfg = google.gemini().expect("google config");
+        assert_eq!(gcfg.api_key, "gem-secret");
+        assert_eq!(gcfg.effective_model(), "gemini-4-hydrogen");
+        assert_eq!(gcfg.effective_base_url(), "https://example.invalid");
+        assert_eq!(gcfg.proxy, "http://127.0.0.1:7897");
+        assert_eq!(gcfg.mode, qingjian_voice::GeminiTranscriptionMode::Smart);
+        assert!(google.transcriber().available());
+        assert!(!qingjian_voice_offline::model_loaded());
+
+        let google_missing_key = parse(r#"{"provider":"google","api_key":"volc-secret"}"#);
+        assert!(google_missing_key.gemini().is_none());
+        assert!(!google_missing_key.transcriber().available());
+
+        let computer = parse(
+            r#"{
+                "provider": "computer",
+                "api_key": "volc-secret",
+                "gemini_api_key": "gem-secret",
+                "model_root": "/nonexistent/voice-model"
+            }"#,
+        );
+        assert!(computer.is_computer());
+        assert!(computer.volcengine().is_none());
+        assert!(computer.gemini().is_none());
+        assert!(computer.offline().is_none());
+        assert!(!computer.transcriber().available());
+        assert!(!qingjian_voice_offline::model_loaded());
+
+        let volc = parse(
+            r#"{
+                "provider": "volcengine",
+                "api_key": "volc-secret",
+                "gemini_api_key": "gem-secret"
+            }"#,
+        );
+        assert!(volc.gemini().is_none());
+        assert!(volc.offline().is_none());
+        assert!(!volc.is_computer());
+        let vcfg = volc.volcengine().expect("volc config");
+        assert_eq!(vcfg.api_key, "volc-secret");
     }
 }

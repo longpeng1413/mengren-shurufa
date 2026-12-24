@@ -6,25 +6,22 @@ use std::time::{Duration, Instant};
 use qingjian_platform::HoverMode;
 
 /// 鼠标挪动多少像素以内还算停着（物理像素）。
-const SLOP: i32 = 4;
+pub(super) const SLOP: i32 = 4;
 
-/// 按住 Ctrl 时停多久取词：太短的话按 Ctrl+C 时 C 还没按下卡片就弹了（0.15 秒时用户常遇到）。
+/// 按住 Ctrl 时停多久取词：避免与 Ctrl+C 等快捷键冲突。
 const CTRL_DELAY: Duration = Duration::from_millis(500);
 
 /// 不按 Ctrl 时停多久取词：短了鼠标随手一停就弹。
 const REST_DELAY: Duration = Duration::from_millis(500);
 
-/// 这一刻的输入状态，由定时器采样。
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Sample {
     pub(super) x: i32,
 
     pub(super) y: i32,
 
-    /// Ctrl 按着，而且从按下到现在没按过别的键（不是 Ctrl+C 这类快捷键）。
     pub(super) ctrl: bool,
 
-    /// 有鼠标键按着。
     pub(super) button: bool,
 }
 
@@ -32,16 +29,18 @@ pub(super) struct Sample {
 pub(super) struct Dwell {
     mode: HoverMode,
 
-    /// 停留点与开始停留的时刻。
     rest: Option<(i32, i32, Instant)>,
 
-    /// 这个停留点已经取过词。
     fired: bool,
 }
 
 impl Dwell {
     pub(super) fn set_mode(&mut self, mode: HoverMode) {
         self.mode = mode;
+        self.reset();
+    }
+
+    pub(super) fn reset(&mut self) {
         self.rest = None;
         self.fired = false;
     }
@@ -50,7 +49,6 @@ impl Dwell {
         self.mode
     }
 
-    /// 定时器每次采样调一次；该取词时回停留点。
     pub(super) fn tick(&mut self, sample: Sample, now: Instant) -> Option<(i32, i32)> {
         let armed = match self.mode {
             HoverMode::Off => false,

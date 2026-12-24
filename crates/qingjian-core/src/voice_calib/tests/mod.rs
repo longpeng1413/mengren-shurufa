@@ -125,6 +125,17 @@ pub(super) fn han_candidate(text: &str, syllables: &[&str]) -> Candidate {
     }
 }
 
+pub(super) fn english_candidate(text: &str) -> Candidate {
+    Candidate {
+        text: text.to_owned(),
+        kind: CandidateKind::English,
+        syllables: Vec::new(),
+        reading: None,
+        translation: None,
+        aux_code: None,
+    }
+}
+
 pub(super) fn test_dict() -> Dictionary {
     Dictionary::parse(
         "猛\tmeng\t500\n\
@@ -197,7 +208,19 @@ pub(super) fn test_dict() -> Dictionary {
          原\tyuan\t700\n\
          软\truan\t700\n\
          件\tjian\t700\n\
-         间\tjian\t700\n",
+         间\tjian\t700\n\
+         反\tfan\t700\n\
+         返\tfan\t700\n\
+         攻\tgong\t700\n\
+         工\tgong\t700\n\
+         站\tzhan\t700\n\
+         式\tshi\t700\n\
+         扣\tkou\t700\n\
+         黑\thei\t700\n\
+         线\txian\t700\n\
+         悠\tyou\t700\n\
+         远\tyuan\t700\n\
+         程\tcheng\t700\n",
     )
     .unwrap()
 }

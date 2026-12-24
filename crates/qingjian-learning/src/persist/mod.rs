@@ -9,12 +9,13 @@ mod queue;
 #[cfg(test)]
 mod tests;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use qingjian_core::Language;
 
-use self::queue::{EncounterOp, FileJob, PersistQueue};
+use self::queue::{EncounterOp, FileJob, PersistQueue, file_mtime, write_atomic_logged};
 
 static GLOBAL_QUEUE: OnceLock<PersistQueue> = OnceLock::new();
 
@@ -27,6 +28,21 @@ fn queue() -> &'static PersistQueue {
 pub fn flush_blocking() {
     if let Some(q) = GLOBAL_QUEUE.get() {
         q.flush_blocking();
+    }
+}
+
+pub fn is_path_pending(path: &Path) -> bool {
+    GLOBAL_QUEUE.get().is_some_and(|q| q.is_path_pending(path))
+}
+
+pub fn last_written_mtime(path: &Path) -> Option<SystemTime> {
+    GLOBAL_QUEUE.get().and_then(|q| q.last_written_mtime(path))
+}
+
+pub(crate) fn write_atomic_tracked(path: &Path, content: &str) {
+    write_atomic_logged(path, content);
+    if let Some(q) = GLOBAL_QUEUE.get() {
+        q.record_written(path.to_path_buf(), file_mtime(path));
     }
 }
 

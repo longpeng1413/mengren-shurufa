@@ -34,6 +34,9 @@ const SHOWN_ITEMS: usize = 200;
 /// 后台缓存线程失败或断开后至少隔这么久再重建，数据库持续不可用时不会每次刷新都起线程。
 const CACHE_RESTART_DELAY: Duration = Duration::from_secs(2);
 
+#[cfg(windows)]
+const RECONNECT_DEBOUNCE: Duration = Duration::from_secs(2);
+
 pub struct ClipboardApp {
     pub(crate) showing_phrases: bool,
     pub(crate) phrases: Vec<qingjian_learning::Phrase>,
@@ -134,6 +137,12 @@ pub struct ClipboardApp {
     pub(crate) pair_status: String,
 
     pub(crate) private_deliveries: HashMap<String, bool>,
+
+    #[cfg(windows)]
+    last_reconnect_at: Option<Instant>,
+
+    #[cfg(all(test, windows))]
+    reconnect_count: usize,
 }
 
 impl ClipboardApp {
@@ -193,6 +202,10 @@ impl ClipboardApp {
             target: 0,
             held_key: None,
             command: None,
+            #[cfg(windows)]
+            last_reconnect_at: None,
+            #[cfg(all(test, windows))]
+            reconnect_count: 0,
         }
     }
 
@@ -216,7 +229,10 @@ impl ClipboardApp {
     }
 
     /// 主线程同步查询的兜底：失败时保留现有列表，不清空面板。
-    fn accept_search(&mut self, result: std::result::Result<Vec<ClipItem>, ClipboardError>) -> bool {
+    fn accept_search(
+        &mut self,
+        result: std::result::Result<Vec<ClipItem>, ClipboardError>,
+    ) -> bool {
         match result {
             Ok(items) => {
                 self.accept_items(items.into());

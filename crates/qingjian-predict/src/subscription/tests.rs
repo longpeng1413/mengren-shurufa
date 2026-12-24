@@ -302,8 +302,7 @@ fn waiter_detects_aba_inflight_replacement_and_rebinds_to_new_flight() {
         stale_notify_a.notify_waiters();
         *state.lock().unwrap() = super::RefreshState::Idle;
 
-        let leader_b =
-            super::access_token_with_state(&store, &client, &endpoint, &state, false);
+        let leader_b = super::access_token_with_state(&store, &client, &endpoint, &state, false);
         tokio::pin!(leader_b);
         assert!(futures_poll_once(leader_b.as_mut()).is_none());
 
@@ -329,9 +328,7 @@ fn waiter_detects_aba_inflight_replacement_and_rebinds_to_new_flight() {
     server.join().unwrap();
 }
 
-fn futures_poll_once<F: std::future::Future>(
-    mut fut: std::pin::Pin<&mut F>,
-) -> Option<F::Output> {
+fn futures_poll_once<F: std::future::Future>(mut fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
     let waker = std::task::Waker::noop();
     let mut cx = std::task::Context::from_waker(waker);
     match fut.as_mut().poll(&mut cx) {

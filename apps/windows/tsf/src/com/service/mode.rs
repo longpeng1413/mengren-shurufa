@@ -13,9 +13,20 @@ use qingjian_ipc::SwitchKeys;
 use qingjian_ipc::protocol::InputSettings;
 
 use super::TextService_Impl;
+use super::connection::DisconnectReason;
 use crate::com::key::preserved;
 use crate::com::log::log;
-use crate::com::mode::{self, ModeButton, sink};
+use crate::com::mode::{self, ModeButton, ModeState, sink};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ModeSyncState {
+    #[default]
+    Synced,
+    LocalDirty {
+        english: bool,
+        vietnamese: bool,
+    },
+}
 
 /// 激活后多久内忽略系统写回的转换模式：msctf 在 TIP 激活后约 200–300 ms 会把 profile 存的
 /// 转换模式写回 compartment，不忽略的话它会被当成用户点了任务栏、改掉全局模式。
@@ -37,10 +48,12 @@ impl TextService_Impl {
             });
         self.mode_state
             .set_settings(english_mode, switch_keys, third);
-        // 关掉内置英文模式时立刻回中文，别停在一个再也切不回去的英文状态（Server 那份也跟着回中文）。
-        if !english_mode && self.mode_state.english() {
-            self.mode_state.set_english(false);
-            self.refresh_mode_indicator();
+        if !english_mode {
+            self.mode_sync.set(ModeSyncState::Synced);
+            if self.mode_state.english() {
+                self.mode_state.set_english(false);
+                self.refresh_mode_indicator();
+            }
         }
         if was_enabled != english_mode && self.is_active() {
             if english_mode {
@@ -162,16 +175,93 @@ impl TextService_Impl {
         }
     }
 
-    /// 用户在这个应用里切了模式（切换键、语言栏按钮、右键菜单）：改状态、刷指示器，报给 Server 成为全局模式。
-    pub(super) fn set_english_mode(&self, english: bool) {
-        if self.switch_mode(english) {
-            self.refresh_mode_indicator();
-            self.report_mode();
+    pub(super) fn has_dirty_mode(&self) -> bool {
+        matches!(self.mode_sync.get(), ModeSyncState::LocalDirty { .. })
+    }
+
+    pub(super) fn flush_dirty_mode(&self) -> bool {
+        let ModeSyncState::LocalDirty {
+            english,
+            vietnamese,
+        } = self.mode_sync.get()
+        else {
+            return true;
+        };
+        let result = self
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .map(|client| client.mode_changed(english, vietnamese));
+        match result {
+            Some(Ok(())) => {
+                self.mode_sync.set(ModeSyncState::Synced);
+                true
+            }
+            Some(Err(error)) => {
+                log(format_args!(
+                    "上报中英模式失败，保留本地待同步状态: {error}"
+                ));
+                self.disconnect(DisconnectReason::TransientIo);
+                false
+            }
+            None => false,
         }
     }
 
-    /// 跟上 Server 的全局模式（别的应用切过、点了悬浮状态条）：改状态、刷指示器，不再回报。
+    pub(super) fn apply_local_mode_change(
+        &self,
+        update_compartments: bool,
+        mutate: impl FnOnce(&ModeState),
+    ) -> bool {
+        if !self.mode_state.enabled() {
+            return false;
+        }
+        self.commit_pending();
+        mutate(&self.mode_state);
+        if update_compartments {
+            self.refresh_mode_indicator();
+        } else {
+            self.mode_state.notify();
+        }
+        let english = self.mode_state.english();
+        let vietnamese = self.mode_state.vietnamese();
+        log(if english {
+            "切到英文模式"
+        } else if vietnamese {
+            "切到越南语模式"
+        } else {
+            "切到中文模式"
+        });
+        self.mode_sync.set(ModeSyncState::LocalDirty {
+            english,
+            vietnamese,
+        });
+        self.flush_dirty_mode();
+        true
+    }
+
+    pub(super) fn set_english_mode(&self, english: bool) {
+        if !self.mode_state.enabled() {
+            if english {
+                log("内置英文模式已关闭，忽略切到英文");
+            }
+            return;
+        }
+        self.apply_local_mode_change(true, |state| state.set_english(english));
+    }
+
+    pub(super) fn switch_chinese_foreign(&self) {
+        self.apply_local_mode_change(true, ModeState::switch_chinese_foreign);
+    }
+
+    pub(super) fn switch_foreign(&self) {
+        self.apply_local_mode_change(true, ModeState::switch_foreign);
+    }
+
     pub(super) fn adopt_mode(&self, english: bool, vietnamese: Option<bool>) {
+        if self.has_dirty_mode() {
+            return;
+        }
         let vietnamese = vietnamese.unwrap_or_else(|| self.mode_state.vietnamese());
         if (english != self.mode_state.english() || vietnamese != self.mode_state.vietnamese())
             && self.switch_mode(english)
@@ -183,8 +273,10 @@ impl TextService_Impl {
         }
     }
 
-    /// 向 Server 取一次全局模式跟上，顺路取回按键行为设置与菜单状态；没连着就什么都不做。
     pub(super) fn sync_mode_from_server(&self) {
+        if !self.flush_dirty_mode() {
+            return;
+        }
         let reply = self
             .engine
             .borrow_mut()
@@ -200,19 +292,15 @@ impl TextService_Impl {
             }
             Some(Err(error)) => {
                 log(format_args!("同步中英模式失败，断开，下一键重连: {error}"));
-                self.disconnect();
+                self.disconnect(DisconnectReason::TransientIo);
             }
             None => {}
         }
     }
 
-    /// 用户点了任务栏中 / 英、按了系统 Ctrl + Space：只更新按钮，不回写 compartment（在它自己的 `OnChange` 里写会报
-    /// 0x8000FFFF），报给 Server。
+    // OnChange 回写 compartment 报 0x8000FFFF。
     fn follow_system_mode(&self, english: bool) {
-        if self.switch_mode(english) {
-            self.mode_state.notify();
-            self.report_mode();
-        }
+        self.apply_local_mode_change(false, |state| state.set_english(english));
     }
 
     /// 两条路共用：先把组着的内容原样落定，再改状态。返回是否真的改了。
@@ -256,6 +344,7 @@ impl TextService_Impl {
     /// 组句中才真有东西要落定（`commit_pending` 自己会判），没在组句时这条是空转。
     pub(super) fn set_focus(&self, foreground: bool) {
         if !foreground {
+            self.key_tap.reset();
             self.commit_pending();
             crate::com::composition::report_privacy(&self.engine, false);
             self.shared.set_context_reported(false);
@@ -331,7 +420,6 @@ impl TextService_Impl {
         }
     }
 
-    /// 本线程得到 / 失去键盘焦点。得到：补连接，跟上全局模式（别的应用里可能刚切过）。
     pub(super) fn set_thread_focus(&self, foreground: bool) {
         if self.shared.foreground() == foreground {
             return;
@@ -339,19 +427,29 @@ impl TextService_Impl {
         self.shared.set_foreground(foreground);
         // AdviseKeyEventSink 会在 Activate 尚未准备好 thread_mgr 时同步获焦；连接由 Activate 随后补上。
         if foreground && self.thread_mgr.borrow().is_some() {
-            self.ensure_connected();
-            self.sync_mode_from_server();
+            let was_connected = self.engine.borrow().is_some();
+            if !self.ensure_connected() {
+                return;
+            }
+            if self.has_dirty_mode() {
+                self.flush_dirty_mode();
+            } else if was_connected {
+                self.sync_mode_from_server();
+            }
         }
     }
 
-    /// 把用户切出的模式报给 Server，成为全局模式。
     pub(super) fn report_mode(&self) {
         let english = self.mode_state.english();
         let vietnamese = self.mode_state.vietnamese();
-        if let Some(client) = self.engine.borrow_mut().as_mut()
-            && let Err(error) = client.mode_changed(english, vietnamese)
-        {
+        let result = self
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .map(|client| client.mode_changed(english, vietnamese));
+        if let Some(Err(error)) = result {
             log(format_args!("上报中英模式失败: {error}"));
+            self.disconnect(DisconnectReason::TransientIo);
         }
     }
 
@@ -458,14 +556,25 @@ impl TextService_Impl {
 
 #[cfg(test)]
 mod tests {
-    use windows::core::ComObject;
+    use std::thread;
+    use std::time::Instant;
+
+    use qingjian_ipc::protocol::{
+        ClientMessage, InputSettings, ServerMessage, SessionId, read_message, write_message,
+    };
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+        PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows::core::{ComObject, HSTRING};
 
     use super::super::TextService;
+    use super::ModeSyncState;
+    use crate::client::EngineClient;
+    use crate::client::pipe::connect;
 
-    /// 组句中被切走（点到命令行这类抢焦点的窗口）而 Server 又连不上：本地组句状态也得清掉。
-    /// 不清的话 `would_eat` 一直当在组句、功能键全被吃掉，看着就是「输入法停了」。
-    /// 连得上时 `commit_pending` 还会把拼音原样落进文档，那条走
-    /// `service/document.rs` 与 Server 侧 `focus_leave_commits_raw_pinyin`，不在这里重复。
     #[test]
     fn losing_focus_while_composing_clears_the_local_state() {
         let service: ComObject<TextService> = TextService::new().into();
@@ -475,5 +584,96 @@ mod tests {
             !service.shared.composing(),
             "失焦后不该还当作在组句，否则功能键一直被吃掉"
         );
+    }
+
+    #[test]
+    fn local_dirty_blocks_adopt_mode_until_flushed() {
+        let service: ComObject<TextService> = TextService::new().into();
+        service.set_english_mode(true);
+        assert!(service.mode_state.english());
+        assert_eq!(
+            service.mode_sync.get(),
+            ModeSyncState::LocalDirty {
+                english: true,
+                vietnamese: false,
+            }
+        );
+
+        service.adopt_mode(false, None);
+        assert!(service.mode_state.english());
+        assert!(service.has_dirty_mode());
+
+        let pipe_name = format!(
+            r"\\.\pipe\qingjian-tsf-mode-sync-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        );
+        let wide = HSTRING::from(pipe_name.as_str());
+        let server_handle = unsafe {
+            CreateNamedPipeW(
+                &wide,
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                16 * 1024,
+                16 * 1024,
+                0,
+                None,
+            )
+        };
+        assert!(!server_handle.is_invalid());
+        let raw_server = server_handle.0 as usize;
+
+        let server_thread = thread::spawn(move || {
+            let handle = HANDLE(raw_server as *mut core::ffi::c_void);
+            let _ = unsafe { ConnectNamedPipe(handle, None) };
+            let mut file = unsafe {
+                use std::os::windows::io::FromRawHandle;
+                std::fs::File::from_raw_handle(handle.0)
+            };
+            let _open: Option<ClientMessage> = read_message(&mut file).unwrap();
+            write_message(
+                &mut file,
+                &ServerMessage::SessionOpened {
+                    session: SessionId(3),
+                    input: InputSettings::default(),
+                },
+            )
+            .unwrap();
+            let mode_msg: Option<ClientMessage> = read_message(&mut file).unwrap();
+            let _ = unsafe { DisconnectNamedPipe(HANDLE(raw_server as *mut core::ffi::c_void)) };
+            mode_msg
+        });
+
+        let stream = connect(&pipe_name).unwrap();
+        let (client, _) = EngineClient::open(stream, SessionId(3), None).unwrap();
+        *service.engine.borrow_mut() = Some(client);
+
+        assert!(service.flush_dirty_mode());
+        assert_eq!(service.mode_sync.get(), ModeSyncState::Synced);
+
+        let received = server_thread.join().unwrap();
+        assert_eq!(
+            received,
+            Some(ClientMessage::ModeChanged {
+                session: SessionId(3),
+                english: true,
+                vietnamese: false,
+            })
+        );
+
+        service.adopt_mode(false, None);
+        assert!(!service.mode_state.english());
+    }
+
+    #[test]
+    fn switch_foreign_respects_english_mode_guard() {
+        let service: ComObject<TextService> = TextService::new().into();
+        service.apply_mode_settings(false, qingjian_ipc::SwitchKeys::default());
+        service.switch_chinese_foreign();
+        service.switch_foreign();
+        assert!(!service.mode_state.english());
+        assert!(!service.mode_state.vietnamese());
+        assert_eq!(service.mode_sync.get(), ModeSyncState::Synced);
     }
 }

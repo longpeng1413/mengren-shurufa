@@ -14,9 +14,13 @@ pub const PROVIDER_NONE: &str = "none";
 pub const PROVIDER_OFFLINE: &str = "offline";
 /// 豆包流式语音识别（火山引擎），走云端。
 pub const PROVIDER_VOLCENGINE: &str = "volcengine";
+pub const PROVIDER_GOOGLE: &str = "google";
 
 /// 豆包按时长计费的资源 ID（缺省）。
 pub const DEFAULT_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-transcribe";
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
+pub const DEFAULT_GEMINI_API_KEY_ENV: &str = "QINGJIAN_GEMINI_VOICE_API_KEY";
 
 /// 离线语音模型：Qwen3-ASR 0.6B int8（Windows 默认，支持原生热词与高精中英混说）。
 pub const OFFLINE_MODEL_QWEN3: &str = "qwen3-asr-0.6b";
@@ -71,10 +75,37 @@ pub struct VoiceConfig {
     /// 本机离线语音模型 ID（Windows 默认 `qwen3-asr-0.6b`，支持 `sensevoice`）。
     #[serde(default = "default_offline_model")]
     pub offline_model: String,
+
+    #[serde(default)]
+    pub gemini_api_key: Option<String>,
+
+    #[serde(default = "default_gemini_api_key_env")]
+    pub gemini_api_key_env: String,
+
+    #[serde(default = "default_gemini_model")]
+    pub gemini_model: String,
+
+    #[serde(default)]
+    pub gemini_base_url: String,
+
+    #[serde(default = "default_gemini_mode")]
+    pub gemini_mode: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_gemini_api_key_env() -> String {
+    DEFAULT_GEMINI_API_KEY_ENV.to_owned()
+}
+
+fn default_gemini_model() -> String {
+    DEFAULT_GEMINI_MODEL.to_owned()
+}
+
+fn default_gemini_mode() -> String {
+    "verbatim".to_owned()
 }
 
 fn default_offline_model() -> String {
@@ -104,6 +135,11 @@ impl Default for VoiceConfig {
             auto_learn: true,
             smooth_colloquial: false,
             offline_model: default_offline_model(),
+            gemini_api_key: None,
+            gemini_api_key_env: default_gemini_api_key_env(),
+            gemini_model: default_gemini_model(),
+            gemini_base_url: String::new(),
+            gemini_mode: default_gemini_mode(),
         }
     }
 }
@@ -129,22 +165,24 @@ impl VoiceConfig {
         }
     }
 
-    /// 服务开没开：`offline` / `volcengine` 之外的都当关。
+    /// 服务开没开：`offline` / `volcengine` / `google` 之外的都当关。
     pub fn enabled(&self) -> bool {
         matches!(
             self.provider.as_str(),
-            PROVIDER_OFFLINE | PROVIDER_VOLCENGINE
+            PROVIDER_OFFLINE | PROVIDER_VOLCENGINE | PROVIDER_GOOGLE
         )
     }
 
-    /// 是不是本机离线。
     pub fn is_offline(&self) -> bool {
         self.provider == PROVIDER_OFFLINE
     }
 
-    /// 是不是豆包云端。
     pub fn is_volcengine(&self) -> bool {
         self.provider == PROVIDER_VOLCENGINE
+    }
+
+    pub fn is_google(&self) -> bool {
+        self.provider == PROVIDER_GOOGLE
     }
 
     /// 密钥：配置里的优先，其次环境变量；都没配返回 `None`。
@@ -157,11 +195,25 @@ impl VoiceConfig {
             .or_else(|| std::env::var(&self.api_key_env).ok())
             .filter(|k| !k.trim().is_empty())
     }
+
+    pub fn resolve_gemini_api_key(&self) -> Option<String> {
+        self.gemini_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .or_else(|| std::env::var(&self.gemini_api_key_env).ok())
+            .filter(|k| !k.trim().is_empty())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE, VoiceConfig};
+    use super::{
+        DEFAULT_GEMINI_API_KEY_ENV, DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, PROVIDER_GOOGLE,
+        PROVIDER_NONE, PROVIDER_OFFLINE, PROVIDER_VOLCENGINE, VoiceConfig,
+    };
+    use crate::config::transfer::{export_settings, import_settings};
 
     #[test]
     fn default_is_off_and_parses_all_providers() {
@@ -169,11 +221,20 @@ mod tests {
         assert_eq!(config.provider, PROVIDER_NONE);
         assert!(!config.enabled());
         assert_eq!(config.hold_ms, 400);
+        assert_eq!(config.gemini_api_key, None);
+        assert_eq!(config.gemini_api_key_env, DEFAULT_GEMINI_API_KEY_ENV);
+        assert_eq!(config.gemini_model, DEFAULT_GEMINI_MODEL);
+        assert_eq!(config.gemini_base_url, "");
+        assert_eq!(config.gemini_mode, "verbatim");
+        assert_eq!(
+            DEFAULT_GEMINI_BASE_URL,
+            "https://generativelanguage.googleapis.com"
+        );
         assert_eq!(
             serde_json::from_str::<VoiceConfig>(&serde_json::to_string(&config).unwrap()).unwrap(),
             config
         );
-        for provider in [PROVIDER_OFFLINE, PROVIDER_VOLCENGINE] {
+        for provider in [PROVIDER_OFFLINE, PROVIDER_VOLCENGINE, PROVIDER_GOOGLE] {
             let json = format!(r#"{{"provider":"{provider}"}}"#);
             let parsed: VoiceConfig = serde_json::from_str(&json).unwrap();
             assert!(parsed.enabled());
@@ -184,6 +245,103 @@ mod tests {
         assert!(unknown.calibration_enabled);
         assert!(unknown.use_user_words);
         assert!(unknown.auto_learn);
+    }
+
+    #[test]
+    fn voice_config_isolates_volcengine_and_gemini_keys_and_scrubs_on_export() {
+        let key_field = "api_key";
+        let gemini_key_field = "gemini_api_key";
+        let legacy_val = ["volc", "secret", "123"].join("-");
+        let legacy_toml = format!(
+            "\
+provider = \"volcengine\"
+{key_field} = \"{legacy_val}\"
+"
+        );
+        let legacy: VoiceConfig = toml::from_str(&legacy_toml).unwrap();
+        assert!(legacy.is_volcengine());
+        assert!(!legacy.is_google());
+        assert_eq!(legacy.gemini_api_key, None);
+        assert_eq!(legacy.gemini_api_key_env, DEFAULT_GEMINI_API_KEY_ENV);
+        assert_eq!(legacy.gemini_model, DEFAULT_GEMINI_MODEL);
+        assert_eq!(legacy.gemini_base_url, "");
+        assert_eq!(legacy.gemini_mode, "verbatim");
+
+        let only_volc = VoiceConfig {
+            provider: PROVIDER_VOLCENGINE.to_owned(),
+            api_key: Some("  volc-key  ".to_owned()),
+            api_key_env: "MENGREN_TEST_VOLC_KEY_NEVER_SET".to_owned(),
+            gemini_api_key: None,
+            gemini_api_key_env: "MENGREN_TEST_GEMINI_KEY_NEVER_SET".to_owned(),
+            ..VoiceConfig::default()
+        };
+        assert_eq!(only_volc.resolve_api_key().as_deref(), Some("volc-key"));
+        assert_eq!(only_volc.resolve_gemini_api_key(), None);
+
+        let only_google = VoiceConfig {
+            provider: PROVIDER_GOOGLE.to_owned(),
+            api_key: None,
+            api_key_env: "MENGREN_TEST_VOLC_KEY_NEVER_SET".to_owned(),
+            gemini_api_key: Some("  gemini-key  ".to_owned()),
+            gemini_api_key_env: "MENGREN_TEST_GEMINI_KEY_NEVER_SET".to_owned(),
+            ..VoiceConfig::default()
+        };
+        assert!(only_google.enabled());
+        assert!(only_google.is_google());
+        assert!(!only_google.is_volcengine());
+        assert_eq!(only_google.resolve_api_key(), None);
+        assert_eq!(
+            only_google.resolve_gemini_api_key().as_deref(),
+            Some("gemini-key")
+        );
+
+        let blank_gemini = VoiceConfig {
+            gemini_api_key: Some("   ".to_owned()),
+            gemini_api_key_env: "MENGREN_TEST_GEMINI_KEY_NEVER_SET".to_owned(),
+            ..VoiceConfig::default()
+        };
+        assert_eq!(blank_gemini.resolve_gemini_api_key(), None);
+
+        let local_volc = ["local", "volc", "secret"].join("-");
+        let local_gemini = ["local", "gemini", "secret"].join("-");
+        let local_toml = format!(
+            "\
+[voice]
+provider = \"google\"
+{key_field} = \"{local_volc}\"
+{gemini_key_field} = \"{local_gemini}\"
+gemini_model = \"gemini-3.5-transcribe\"
+gemini_mode = \"verbatim\"
+"
+        );
+        let exported = export_settings(&local_toml).expect("export settings");
+        assert!(!exported.contains(&local_volc));
+        assert!(!exported.contains(&local_gemini));
+        assert!(exported.contains("gemini_model = \"gemini-3.5-transcribe\""));
+
+        let foreign_volc = ["foreign", "volc", "secret"].join("-");
+        let foreign_gemini = ["foreign", "gemini", "secret"].join("-");
+        let incoming_toml = format!(
+            "\
+[voice]
+provider = \"google\"
+{key_field} = \"{foreign_volc}\"
+{gemini_key_field} = \"{foreign_gemini}\"
+gemini_mode = \"clean\"
+"
+        );
+        let merged = import_settings(&local_toml, &incoming_toml).expect("import settings");
+        assert!(merged.contains(&local_volc));
+        assert!(merged.contains(&local_gemini));
+        assert!(!merged.contains(&foreign_volc));
+        assert!(!merged.contains(&foreign_gemini));
+        let parsed: crate::Config = toml::from_str(&merged).unwrap();
+        assert_eq!(parsed.voice.api_key.as_deref(), Some(local_volc.as_str()));
+        assert_eq!(
+            parsed.voice.gemini_api_key.as_deref(),
+            Some(local_gemini.as_str())
+        );
+        assert_eq!(parsed.voice.gemini_mode, "clean");
     }
 
     #[test]

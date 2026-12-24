@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn recent_is_seven_rolling_days_and_month_starts_on_the_first() {
-        // 2026-10-15 是周四：近 7 天是 10-09 到 10-15，不管周几
+        // 该测试日为周四：近 7 天按滚动窗口取 10-09 到 10-15
         let today = date("2026-10-15");
         let days: BTreeMap<Date, Usage> = [
             ("2026-09-30", 1),

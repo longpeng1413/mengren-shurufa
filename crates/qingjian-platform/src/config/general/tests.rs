@@ -161,8 +161,7 @@ fn files_written_before_the_code_key_keep_their_wubi() {
 
 #[test]
 fn the_old_wubi_scheme_spelling_still_turns_wubi_on() {
-    // 2026-09-16 之前五笔是 `scheme = "wubi86"`（单选）。升级后两个轴都得跟上，
-    // 否则老配置会变成「拼音关 + 形码关」，一个字都打不出来。
+    // 旧版配置里五笔曾用 scheme = "wubi86"（单选），升级后两轴须同步
     let general = GeneralConfig {
         scheme: "wubi86".to_owned(),
         ..GeneralConfig::default()

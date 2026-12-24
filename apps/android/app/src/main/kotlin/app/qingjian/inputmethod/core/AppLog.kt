@@ -25,11 +25,18 @@ object AppLog {
 
     fun logDir(context: Context): File = File(context.filesDir, "logs")
 
+    fun benchLogDir(context: Context): File {
+        val dir = context.getExternalFilesDir("logs") ?: logDir(context)
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
     /** 应用进程一起来调一次（[app.qingjian.inputmethod.QingjianApp]）。 */
     fun init(context: Context) {
         if (ready) return
         ready = runCatching { Native.initLogging(logDir(context).absolutePath) }.isSuccess
         if (!ready) return
+        runCatching { Native.initVoiceBenchLog(benchLogDir(context).path) }
         Native.setVerboseLog(prefs(context).getBoolean(KEY_VERBOSE, false))
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, error ->

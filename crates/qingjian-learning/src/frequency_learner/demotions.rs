@@ -31,12 +31,7 @@ impl FrequencyLearner {
         skipped
     }
 
-    pub(super) fn render_demoted(&self) -> String {
-        let mut rows: Vec<(&String, &String, &u32)> = self
-            .demoted
-            .iter()
-            .flat_map(|(input, texts)| texts.iter().map(move |(text, count)| (input, text, count)))
-            .collect();
+    pub(super) fn format_demoted(mut rows: Vec<(String, String, u32)>) -> String {
         rows.sort();
         let mut out = String::from("# 青简候选降权：输入串\t词\t降了几次\n");
         for (input, text, count) in rows {

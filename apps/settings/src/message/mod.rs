@@ -94,6 +94,7 @@ pub enum Message {
     VoiceRemoveModel,
     /// 语音设置页：清除豆包密钥。
     VoiceClearKey,
+    VoiceClearGeminiKey,
     /// 展开 / 收起「关于」页的数据来源。
     ToggleSources,
     /// 选一个程序，从它复制的内容不进剪贴板历史。

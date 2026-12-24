@@ -14,7 +14,7 @@ mod resample;
 use std::slice;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -26,21 +26,15 @@ use self::error::{CaptureError, CaptureErrorKind};
 use self::format::StreamFormat;
 use self::gain::VoiceGain;
 use self::resample::Resampler;
-use crate::dispatch::{Capture, CaptureFactory, SAMPLE_RATE};
+use crate::dispatch::{Capture, CaptureFactory, CaptureStatus, SAMPLE_RATE};
 
-/// 取包间隔：20 ms 约 320 个 16 kHz 采样，识别实时性足够。
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
-/// 等录音线程打开设备的上限。正常几十毫秒；驱动卡住时不让 Router 线程一直等。
-const START_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// 建录音源工厂，交给 [`crate::dispatch::Router::set_voice_capture`]。
-/// 每次调用开一段新录音；失败返回给用户看的原因。
 pub fn capture_factory() -> CaptureFactory {
     Arc::new(|| {
         let (pcm_tx, pcm_rx) = mpsc::channel::<Vec<i16>>();
         let (level_tx, level_rx) = mpsc::channel::<f32>();
-        let (status_tx, status_rx) = mpsc::channel::<Result<(), String>>();
+        let (status_tx, status_rx) = mpsc::channel::<CaptureStatus>();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = Arc::clone(&stop);
         thread::Builder::new()
@@ -50,45 +44,38 @@ pub fn capture_factory() -> CaptureFactory {
                 tracing::warn!(%error, "cannot spawn voice capture thread");
                 tr("mic").to_owned()
             })?;
-        match status_rx.recv_timeout(START_TIMEOUT) {
-            Ok(Ok(())) => Ok(Capture {
-                pcm: pcm_rx,
-                level: Some(level_rx),
-                stop,
-                failure: Some(status_rx),
-            }),
-            Ok(Err(message)) => Err(message),
-            Err(RecvTimeoutError::Timeout) => {
-                stop.store(true, Ordering::Relaxed);
-                tracing::warn!(
-                    timeout_ms = START_TIMEOUT.as_millis() as u64,
-                    "voice capture did not start in time"
-                );
-                Err(tr("mic_timeout").to_owned())
-            }
-            Err(RecvTimeoutError::Disconnected) => Err(tr("mic").to_owned()),
-        }
+        Ok(Capture {
+            pcm: pcm_rx,
+            level: Some(level_rx),
+            stop,
+            status: Some(status_rx),
+        })
     })
 }
 
-/// 录音线程主体：初始化 COM，录到 `stop`；开始前出错经 `status` 报打不开，开始后出错报中断。
 fn run(
     pcm: &Sender<Vec<i16>>,
     level: &Sender<f32>,
-    status: &Sender<Result<(), String>>,
+    status: &Sender<CaptureStatus>,
     stop: &AtomicBool,
 ) {
-    // WASAPI 是 COM 接口，线程各自初始化；用 MTA 免得消息泵。
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
     let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     if let Err(error) = initialized.ok() {
         let error = CaptureError::from_windows("CoInitializeEx", &error, CaptureErrorKind::Failed);
         tracing::warn!(%error, "voice capture failed");
-        let _ = status.send(Err(error.message()));
+        if !stop.load(Ordering::Relaxed) {
+            let _ = status.send(CaptureStatus::Failed(error.message()));
+        }
         return;
     }
     if let Err(error) = unsafe { capture(pcm, level, status, stop) } {
         tracing::warn!(%error, "voice capture failed");
-        let _ = status.send(Err(error.message()));
+        if !stop.load(Ordering::Relaxed) {
+            let _ = status.send(CaptureStatus::Failed(error.message()));
+        }
     }
     unsafe { CoUninitialize() };
 }
@@ -109,17 +96,30 @@ struct Stats {
 unsafe fn capture(
     pcm: &Sender<Vec<i16>>,
     level: &Sender<f32>,
-    status: &Sender<Result<(), String>>,
+    status: &Sender<CaptureStatus>,
     stop: &AtomicBool,
 ) -> Result<(), CaptureError> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let opened = unsafe { device::open() }?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let client = &opened.client;
     let capture: IAudioCaptureClient = unsafe { client.GetService() }.map_err(|error| {
         CaptureError::from_windows("GetService", &error, CaptureErrorKind::Failed)
     })?;
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     unsafe { client.Start() }
         .map_err(|error| CaptureError::from_windows("Start", &error, CaptureErrorKind::Failed))?;
-    let _ = status.send(Ok(()));
+    if stop.load(Ordering::Relaxed) {
+        let _ = unsafe { client.Stop() };
+        return Ok(());
+    }
+    let _ = status.send(CaptureStatus::Started);
     let started = Instant::now();
     tracing::info!(device = %opened.name, format = %opened.format, "voice capture started");
 

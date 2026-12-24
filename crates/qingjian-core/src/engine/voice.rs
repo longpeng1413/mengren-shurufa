@@ -312,9 +312,37 @@ impl Engine {
         words
     }
 
-    /// 检查用户是否刚删掉了语音上屏的错词/单字，并手打了同音/近音词来纠正。
+    /// 壳告知：语音上屏后用户执行了删除/选区删除（仅推进语音自学习追踪，不污染 `recent_commits`）。
+    pub fn note_voice_delete(&mut self) {
+        if self.private {
+            return;
+        }
+        if let Some(trace) = &mut self.voice_trace {
+            if trace.is_expired() {
+                self.voice_trace = None;
+            } else {
+                trace.note_backspace();
+            }
+        }
+    }
+
+    /// 壳告知：本次起组句瞬间宿主存在高亮选区文本（仅对紧接着的这一次上屏有效，空串或过长自动忽略）。
+    pub fn note_selection_replace(&mut self, selected: &str) {
+        if self.private {
+            return;
+        }
+        if let Some(trace) = &mut self.voice_trace {
+            if trace.is_expired() {
+                self.voice_trace = None;
+            } else {
+                trace.set_replaced_selection(selected);
+            }
+        }
+    }
+
+    /// 检查用户是否刚删掉了语音上屏的错词/单字，并手打了同音/近音词或英文词来纠正。
     pub(super) fn maybe_learn_voice_correction(&mut self, typed_text: &str) {
-        if self.learner.is_muted() || !self.voice_calib_config.auto_learn {
+        if self.private || self.learner.is_muted() || !self.voice_calib_config.auto_learn {
             self.voice_trace = None;
             return;
         }
@@ -332,6 +360,7 @@ impl Engine {
                 .as_ref()
                 .and_then(|pinyin| trace.match_correction(typed_text, pinyin, lm))
         };
+        trace.clear_replaced_selection();
         if let Some((wrong, right)) = learned {
             let count = self.voice_learner.record_correction(&wrong, &right);
             tracing::info!(count, "Recorded voice correction");

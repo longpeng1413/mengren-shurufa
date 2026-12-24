@@ -86,7 +86,19 @@ apps/macos/scripts/bundle.sh --install        # mac 壳装到 ~/Library/Input Me
 - **发布工具已按平台独立适配（2026-11-09，用于 0.4.5）。** `mengren/release.py` 必须用 `--platform android` / `--platform windows` 指明本次发版平台（两端都发写两次），只校验、只上传所选平台的新包；签名索引以 GitHub latest 上一版已验签索引为底稿，把本版加在最前，其他平台原有版本、下载地址和摘要原样保留。混合版本的客户端挑选由 `qingjian-update` 的测试覆盖，要求见 `docs/notes/release.md`。
 - 通过相关检查后，沿用 `mengren/release.py` 的源码导出、隐私扫描、独立公开历史追加、签名和草稿附件校验流程。脚本须保留 GitHub 独立修改，遇同文件冲突先合并，禁止覆盖或强推。
 - 更新仅来自猛人仓库，信任猛人专用公钥。签名私钥、安卓签名备份、私人说明和早期设计素材不公开；私钥在 `mengren/private/` 以 DPAPI 加密保存，不打印、不提交，不换掉已安装 APK 的签名。
-- 每次新包成功并校验后，本机安装包目录每个平台只留最新包，旧包送回收站。2026-11-12 用户明确：旧版 GitHub 上都有，`target\release-dist`、`target\installer` 的旧安装包、核对用下载也只留最新一版（`build.ps1` / `release.py` 已自动清）；`target\debug` 超过 30 GB 或 target 超过 40 GB 就清编译缓存。`D:\mengren-dev`（纯英文路径辅助目录）一并定期检查：`target` 超过 5 GB、`target-relay` 超过 2 GB 就清；`sdk`（安卓 SDK/NDK）与 `shurufa`（指向本仓库的目录联接）不删。发布附件用 ASCII 拼音名；用户设置和已安装目录不能作为旧包清理。发布工具的本机维护（如临时文件清理）记录在 `mengren/开发笔记.md`，不作为软件版本更新，也不默认发布到 GitHub。
+- 每次新包成功并校验后，本机安装包目录每个平台只留最新包，旧包送回收站。2026-11-12 用户明确：旧版 GitHub 上都有，`target\release-dist`、`target\installer` 的旧安装包、核对用下载也只留最新一版（`build.ps1` / `release.py` 已自动清）；本机编译缓存的硬上限、分域锁、低空间熔断与受保护红线一律按下方 `## 编译缓存上限与强制清理铁律` 执行。发布附件用 ASCII 拼音名；用户设置和已安装目录不能作为旧包清理。发布工具的本机维护（如临时文件清理）记录在 `mengren/开发笔记.md`，不作为软件版本更新，也不默认发布到 GitHub。
+
+## 编译缓存上限与强制清理铁律
+
+- **单项与总计硬上限**（与 `D:\mengren-dev\cleanup-cache.ps1`、`verify-mengren-shurufa.mjs` 强制同源一致）：
+  - `D:\猛人输入法开发\target\debug`：**硬上限 12 GB**（超过即清）。
+  - `D:\猛人输入法开发\target` 总计：**硬上限 20 GB**（超过即按序清理 `debug` → `i686-pc-windows-msvc` / `aarch64-linux-android` / `doc` / `tmp` → `release\{deps,incremental,build,.fingerprint,examples}`，严格保留 `release\*.exe`、`installer`、`release-dist`、`privacy-audit`、`public-release`、`release-data`）。
+  - `D:\mengren-dev\target`（Android Rust 缓存）：**硬上限 4 GB**（超过即清）。
+  - `D:\mengren-dev\target-relay`：**硬上限 1.5 GB**（超过即清）。
+- **D 盘剩余空间安全底线（紧急熔断）**：只要 D 盘可用空间 **< 25 GB**，无论上述各单项是否超标，立即强制清理全部当前未被进程占用的纯编译缓存。
+- **分域锁隔离规则**：清理 `D:\猛人输入法开发\target`（及 `target-relay`）时仅因正在运行的 `cargo`/`rustc`/`lld-link`/`link`/`cl` 跳过，**严禁被常驻闲置的 `GradleDaemon`/`KotlinCompileDaemon` 一刀切拦截**；清理 `D:\mengren-dev\target` 时再单独检查 Gradle/NDK 占用。
+- **受保护目录红线**：`D:\mengren-dev\sdk`、`D:\mengren-dev\shurufa`（目录联接）、`target\release\qingjian-release-sign.exe`、`target\installer`、`target\release-dist`、`target\privacy-audit`、`target\public-release` 永久禁止清理。
+- **强制执行时机**：`mengren/build.ps1` 末尾、`verify-mengren-shurufa.mjs` 的 `doctor`（超标报红，严格只读）与 `cleanup`、开机自启快捷方式与每 2 小时定时任务，以及任何大型 `cargo test` / 验收收尾后必须巡检清理。
 
 ## 早期恢复开发记录
 

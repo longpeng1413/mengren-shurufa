@@ -17,9 +17,21 @@ object KeyboardLayout {
     private val PUNCTUATION = mapOf('，' to ',', '。' to '.', '？' to '?', '！' to '!', '：' to ':')
 
     /** 中文键盘的一个标点键（[full] 是全角的样子），见 [Key.Text.punct]。 */
-    fun punct(full: Char, fullWidth: Boolean, weight: Float = 1f): Key.Text {
+    fun punct(full: Char, fullWidth: Boolean, weight: Float = 1f, flick: Char? = null): Key.Text {
         val half = PUNCTUATION.getValue(full)
-        return Key.Text(if (fullWidth) full.toString() else half.toString(), weight, punct = half)
+        val flickHalf = flick?.let(PUNCTUATION::getValue)
+        val hint = if (flick != null && flickHalf != null) {
+            if (fullWidth) flick.toString() else flickHalf.toString()
+        } else {
+            ""
+        }
+        return Key.Text(
+            if (fullWidth) full.toString() else half.toString(),
+            weight,
+            punct = half,
+            hint = hint,
+            hintPunct = flickHalf,
+        )
     }
 
     /** 不在组句时拼音列里放的标点；、和 … 没有对应的半角键，总是全角。 */
@@ -48,9 +60,9 @@ object KeyboardLayout {
     private fun bottomRow(first: Key, second: Key, chinese: Boolean, fullWidth: Boolean = true) = listOf(
         first,
         second,
-        if (chinese) punct('，', fullWidth) else Key.Text(","),
+        if (chinese) punct('，', fullWidth, flick = '！') else Key.Text(",", hint = "!"),
         Key.Space(),
-        if (chinese) punct('。', fullWidth) else Key.Text("."),
+        if (chinese) punct('。', fullWidth, flick = '？') else Key.Text(".", hint = "?"),
         Key.Language,
         Key.Enter(),
     )

@@ -221,3 +221,79 @@ fn phrase_v2_file_updates_the_watched_snapshot() {
     drop(router);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn voice_learned_self_write_is_skipped_and_external_edit_reloads_without_flush() {
+    use qingjian_core::VoiceLearner;
+
+    struct SentinelLearner;
+    impl VoiceLearner for SentinelLearner {
+        fn record_correction(&mut self, _: &str, _: &str) -> u32 {
+            2
+        }
+        fn active_rules(&self) -> Vec<(String, String)> {
+            vec![("测试甲".to_owned(), "测试乙".to_owned())]
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("qingjian-voice-reload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_path = dir.join("config.toml");
+    std::fs::write(&config_path, "").unwrap();
+    let config = Config::load(&config_path).unwrap();
+    let dict = Dictionary::parse(
+        "测\tce\t100\n试\tshi\t100\n甲\tjia\t100\n乙\tyi\t100\n反\tfan\t100\n攻\tgong\t100\n返\tfan\t100\n工\tgong\t100\n",
+    )
+    .unwrap();
+    let mut engine = Engine::new(dict);
+    engine.set_voice_learner(Box::new(SentinelLearner));
+    let mut router = Router::new(engine, RouterConfig::from(&config));
+    router.watch_config(
+        &config,
+        config_path,
+        dir.clone(),
+        DataDirs {
+            user_root: Some(dir.clone()),
+            ..DataDirs::default()
+        },
+    );
+
+    let learned_path = qingjian_learning::voice_learned_path(&dir);
+    qingjian_learning::write_atomic_async(learned_path.clone(), "反攻\t返工\t2\n".to_owned());
+    qingjian_learning::flush_blocking();
+    let self_mtime = mtime(&learned_path);
+    assert!(self_mtime.is_some());
+    assert_eq!(
+        qingjian_learning::last_written_mtime(&learned_path),
+        self_mtime
+    );
+
+    poll(&mut router);
+    assert_eq!(
+        router.reload.as_ref().unwrap().voice_learned_mtime,
+        self_mtime
+    );
+    assert_eq!(router.engine.preview_voice("测试甲"), "测试乙");
+    assert_eq!(router.engine.preview_voice("反攻"), "反攻");
+
+    let lexicon_path = qingjian_learning::voice_lexicon_path(&dir);
+    std::fs::write(&lexicon_path, "梦人 => 猛人\n").unwrap();
+    modified_at(&lexicon_path, 500);
+    poll(&mut router);
+    assert_eq!(router.engine.preview_voice("测试甲"), "测试乙");
+    assert_eq!(router.engine.preview_voice("梦人"), "猛人");
+
+    std::fs::write(&learned_path, "反攻\t返工\t2\n").unwrap();
+    modified_at(&learned_path, 900);
+    poll(&mut router);
+    assert_eq!(
+        router.reload.as_ref().unwrap().voice_learned_mtime,
+        mtime(&learned_path)
+    );
+    assert_eq!(router.engine.preview_voice("测试甲"), "测试甲");
+    assert_eq!(router.engine.preview_voice("反攻"), "返工");
+
+    drop(router);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

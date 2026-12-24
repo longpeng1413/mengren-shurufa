@@ -140,12 +140,7 @@ struct OverlayApp {
 impl App for OverlayApp {
     type Message = ();
 
-    fn view(
-        &self,
-        ui: &mut Ui<()>,
-        _scale: f32,
-        _size: (u32, u32),
-    ) -> Result<NodeId, RenderError> {
+    fn view(&self, ui: &mut Ui<()>, _scale: f32, _size: (u32, u32)) -> Result<NodeId, RenderError> {
         self.builds.set(self.builds.get() + 1);
         let theme = WidgetTheme::new(WidgetColors::LIGHT, 1.0);
         let block = ui.scene().node(
@@ -233,7 +228,10 @@ fn an_active_overlay_forces_a_full_rebuild_on_scroll() {
     let frame = runner
         .frame(1.0, size, now + Duration::from_millis(2))
         .unwrap();
-    assert!(frame.is_some(), "scroll with an overlay must paint a new frame");
+    assert!(
+        frame.is_some(),
+        "scroll with an overlay must paint a new frame"
+    );
     assert!(
         runner.app().builds.get() > built,
         "an active overlay must disable retained scrolling and rebuild"
@@ -341,5 +339,8 @@ fn a_virtual_list_builds_rows_for_first_entry_and_a_grown_window() {
         runner.app().built_rows.get() >= 60,
         "growing the window should build the newly visible rows at once"
     );
-    assert!(runner.app().builds.get() > built, "the list must rebuild on growth");
+    assert!(
+        runner.app().builds.get() > built,
+        "the list must rebuild on growth"
+    );
 }

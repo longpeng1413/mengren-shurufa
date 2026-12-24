@@ -7,7 +7,7 @@ use crate::ipc::Work;
 use qingjian_platform::foreground::InputFocus;
 use qingjian_platform::{KeyCombo, VoiceConfig, VoiceHotkey, global_hotkey};
 use std::sync::{
-    Mutex,
+    Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc::Sender,
 };
@@ -25,8 +25,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
     MSLLHOOKSTRUCT, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_XBUTTONDOWN,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
 };
 
 pub static LISTENING: AtomicBool = AtomicBool::new(false);
@@ -54,14 +54,33 @@ struct State {
     last_tap: Option<(u32, Instant)>,
 }
 
-/// 右 Ctrl 的虚拟键码。
 const VK_RCONTROL: u32 = 0xA3;
-/// 右 Shift 的虚拟键码。
 const VK_RSHIFT: u32 = 0xA1;
-/// 按下到松开不超过它才算轻点。
 const TAP_MAX: Duration = Duration::from_millis(300);
-/// 上一次轻点松开到这一次按下不超过它才算双击。
 const DOUBLE_GAP: Duration = Duration::from_millis(400);
+const fn physical_bit(vk: u32) -> u8 {
+    match vk {
+        0xA4 | 0xA5 => 1 << (vk - 0xA4),
+        0xA2 | 0xA3 => 4 << (vk - 0xA2),
+        0xA0 | 0xA1 => 16 << (vk - 0xA0),
+        0x5B | 0x5C => 64 << (vk - 0x5B),
+        _ => 0,
+    }
+}
+fn query_vk_down(vk: u32) -> bool {
+    unsafe { GetAsyncKeyState(vk as i32) < 0 }
+}
+fn query_actual_modifiers() -> u8 {
+    [0xA4, 0xA5, 0xA2, 0xA3, 0xA0, 0xA1, 0x5B, 0x5C]
+        .into_iter()
+        .fold(0, |mask, vk| {
+            if query_vk_down(vk) {
+                mask | physical_bit(vk)
+            } else {
+                mask
+            }
+        })
+}
 fn combo(value: Option<KeyCombo>) -> Option<Combo> {
     let value = value?;
     let m = value.modifiers;
@@ -83,39 +102,74 @@ impl State {
         self.tap_press = None;
         self.last_tap = None;
     }
+    fn reconcile_modifiers(&mut self, actual: u8, active_vk: Option<u32>) {
+        // WH_KEYBOARD_LL 早于 GetAsyncKeyState 更新，保留当前键位
+        let keep = actual | active_vk.map_or(0, physical_bit);
+        let dropped = self.modifiers & !keep;
+        self.modifiers &= keep;
+        if dropped != 0 {
+            if self
+                .pending
+                .is_some_and(|(key, _)| physical_bit(key) & dropped != 0)
+            {
+                self.pending = None;
+            }
+            if let Some(held) = self.held_voice
+                && physical_bit(held) & dropped != 0
+            {
+                self.release(held);
+            }
+            if self
+                .tap_press
+                .is_some_and(|(key, _)| physical_bit(key) & dropped != 0)
+            {
+                self.tap_press = None;
+            }
+        }
+    }
+    #[cfg(test)]
     fn key(&mut self, vk: u32, down: bool, injected: bool, now: Instant) -> bool {
+        let actual = self.modifiers;
+        let vk_was_down = self.swallowed.contains(&vk);
+        self.key_with_actual(vk, down, injected, now, actual, vk_was_down)
+    }
+    fn key_with_actual(
+        &mut self,
+        vk: u32,
+        down: bool,
+        injected: bool,
+        now: Instant,
+        actual_modifiers: u8,
+        vk_was_down: bool,
+    ) -> bool {
         if injected {
             return false;
         }
+        self.reconcile_modifiers(actual_modifiers, Some(vk));
         if let Some(index) = self.swallowed.iter().position(|k| *k == vk) {
             if !down {
                 self.swallowed.swap_remove(index);
                 self.release(vk);
+                return true;
             }
-            return true;
+            if vk_was_down {
+                return true;
+            }
+            self.swallowed.swap_remove(index);
+            self.release(vk);
         }
-        let physical = match vk {
-            0xA4 | 0xA5 => 1 << (vk - 0xA4),
-            0xA2 | 0xA3 => 4 << (vk - 0xA2),
-            0xA0 | 0xA1 => 16 << (vk - 0xA0),
-            0x5B | 0x5C => 64 << (vk - 0x5B),
-            _ => 0,
-        };
+        let physical = physical_bit(vk);
         if physical != 0 {
-            // 按住说话时系统对触发键的自动连发不交给程序：连发的「Alt 按下」排在遮罩之后，Claude 这类
-            // Electron 程序当成又单独按了一次 Alt，松开就进菜单模式，删除键、空格被菜单吃掉（2026-11-20 实测）
+            // 吞掉按住说话时的触发键连发，避免 Electron 误判为独立 Alt 激活菜单。
             if down && self.modifiers & physical != 0 && self.held_voice == Some(vk) {
                 return true;
             }
             let tap_key = matches!(vk, VK_RCONTROL | VK_RSHIFT);
             if down && self.modifiers & physical == 0 {
-                // 新按下的修饰键：只有「什么都没按着时按右 Ctrl / 右 Shift」才可能是轻点
                 self.tap_press = (tap_key && self.modifiers == 0).then_some((vk, now));
                 if !tap_key {
                     self.last_tap = None;
                 }
-                // 说话用的键已经按住（右 Alt / Win）时又按了别的修饰键（如 Win 后接 Shift 准备截图）：
-                // 这是组合键，不是说话；已经开录的也收掉，免得把键盘噪声识别成「Okay.」上屏。
                 if self.held_voice.is_some_and(|held| held != vk) {
                     self.cancel_hold();
                 }
@@ -124,7 +178,6 @@ impl State {
                 self.tap_released(vk, now);
             }
             if down {
-                // 按住触发键时又按了别的修饰键（如 Win 后接 Shift 准备截图）：这是组合键，不是说话
                 if self.modifiers & physical == 0 && self.pending.is_some_and(|(key, _)| key != vk)
                 {
                     self.pending = None;
@@ -155,9 +208,6 @@ impl State {
         self.pending = None;
         self.tap_press = None;
         self.last_tap = None;
-        // 按住说话期间敲了别的键（Ctrl+Alt+V 呼出剪贴板、Alt+Tab、随手打字）：不是说话。
-        // 只清 pending 不够——长按阈值很短时语音可能已经开录，那一段会把按键和底噪识别成
-        // 「Okay.」这类词写进输入框（2026-11-29 用 1Password 粘密码时实测）。
         if self.held_voice.is_some_and(|held| held != vk) {
             self.cancel_hold();
         }
@@ -183,8 +233,6 @@ impl State {
         let _ = self.work.send(work);
         true
     }
-    /// 按住触发键期间点了鼠标或滚了滚轮（右 Ctrl + 点击多选、Ctrl + 滚轮缩放）：不是说话。
-    /// 已经开录的也收掉，免得点完别的窗口后把这段静音识别结果写进去。
     fn mouse(&mut self) {
         self.pending = None;
         self.tap_press = None;
@@ -193,8 +241,6 @@ impl State {
             self.cancel_hold();
         }
     }
-    /// 右 Ctrl / 右 Shift 松开：单独、快速、没触发语音的算一次轻点，同一个键两次轻点挨得够近就触发
-    /// （右 Ctrl 开翻译窗口，右 Shift 原地翻译）。这两个键本身照常放行。
     fn tap_released(&mut self, vk: u32, now: Instant) {
         let voiced = self.held_voice == Some(vk);
         let tapped = self.tap_press.take().filter(|(key, start)| {
@@ -225,13 +271,15 @@ impl State {
             let _ = self.work.send(Work::VoiceKey { down: false });
         }
     }
-    /// 收掉已经开始的按住说话：这次按键是别的快捷键 / 普通打字，不是听写。
-    /// 只发取消、不补发抬键——物理松开触发键时 `held_voice` 已经空了，不会再多发一次结束。
     fn cancel_hold(&mut self) {
         if self.held_voice.take().is_some() {
             tracing::info!("voice hold cancelled by another key or click");
             let _ = self.work.send(Work::VoiceCancel);
         }
+    }
+    fn tick_with_actual(&mut self, now: Instant, actual_modifiers: u8) -> bool {
+        self.reconcile_modifiers(actual_modifiers, None);
+        self.tick(now)
     }
     fn tick(&mut self, now: Instant) -> bool {
         if let Some((vk, start)) = self.pending
@@ -311,6 +359,8 @@ pub fn reconfigure(voice: &VoiceConfig, translator: TranslatorKeys) {
         .as_mut()
     {
         state.configure(voice, translator);
+        state.swallowed.clear();
+        state.reconcile_modifiers(query_actual_modifiers(), None);
     }
 }
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -320,19 +370,31 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
             if code == HC_ACTION as i32 && l.0 != 0 && (l.0 as *const KBDLLHOOKSTRUCT).is_aligned()
             {
                 let k = unsafe { &*(l.0 as *const KBDLLHOOKSTRUCT) };
-                if w.0 == WM_KEYDOWN as usize || w.0 == WM_SYSKEYDOWN as usize {
-                    crate::lookup::key(k.vkCode);
+                let down = w.0 == WM_KEYDOWN as usize || w.0 == WM_SYSKEYDOWN as usize;
+                let up = w.0 == WM_KEYUP as usize || w.0 == WM_SYSKEYUP as usize;
+                let injected = k.flags.contains(LLKHF_INJECTED);
+                if down {
+                    crate::lookup::on_key_down(k.vkCode);
+                } else if up {
+                    crate::lookup::on_key_up(k.vkCode);
                 }
+                let (actual_modifiers, vk_was_down) = if injected {
+                    (0, false)
+                } else {
+                    (query_actual_modifiers(), query_vk_down(k.vkCode))
+                };
                 let (swallow, mask) = STATE
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_mut()
                     .map_or((false, false), |s| {
-                        let swallow = s.key(
+                        let swallow = s.key_with_actual(
                             k.vkCode,
-                            w.0 == WM_KEYDOWN as usize || w.0 == WM_SYSKEYDOWN as usize,
-                            k.flags.contains(LLKHF_INJECTED),
+                            down,
+                            injected,
                             Instant::now(),
+                            actual_modifiers,
+                            vk_was_down,
                         );
                         (swallow, std::mem::take(&mut s.mask))
                     });
@@ -378,20 +440,18 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
     )
 }
 pub fn tick_hold() {
+    let actual = query_actual_modifiers();
     let fired = STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
-        .is_some_and(|s| s.tick(Instant::now()));
+        .is_some_and(|s| s.tick_with_actual(Instant::now(), actual));
     if fired {
         send_mask();
     }
 }
 
-/// 补发遮罩键：系统看到「修饰键之间夹了别的键」，松开 Win 不弹开始菜单、松开 Alt 不激活菜单栏。
-///
-/// 未分配的虚拟键 0xE8 管得住开始菜单与经典菜单栏，管不住新版记事本这类 WinUI 程序的访问键模式（实测），
-/// Alt 按着时再补按一下没按着的那侧 Ctrl。与 DLL 的 `com::key::mask` 同一做法；注入的键本钩子不理。
+/// 补发未分配键 0xE8（Alt 按住时补发对侧 Ctrl），防止松开 Win/Alt 触发开始菜单或 WinUI 访问键。
 fn send_mask() {
     let held = |key: VIRTUAL_KEY| unsafe { GetAsyncKeyState(key.0.into()) } < 0;
     let mut inputs = tap(VIRTUAL_KEY(0xe8)).to_vec();
@@ -428,16 +488,11 @@ fn tap(key: VIRTUAL_KEY) -> [INPUT; 2] {
     [input(extended), input(extended | KEYEVENTF_KEYUP)]
 }
 
-/// 旧 DLL 未取走待上屏文本时，向仍持有焦点的窗口投递 Unicode。全段作为一批键消息，避免分段后焦点转移。
-pub fn insert_voice(target: InputFocus, text: &str) -> VoiceInsertResult {
-    if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-        .iter()
-        .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
-    {
-        return VoiceInsertResult::Busy;
-    }
-    let keys: Vec<_> = text
-        .encode_utf16()
+const VOICE_SEND_CHUNK: usize = 64;
+const VOICE_CHUNK_GAP: Duration = Duration::from_millis(1);
+
+fn encode_unicode_inputs(text: &str) -> Vec<INPUT> {
+    text.encode_utf16()
         .flat_map(|unit| {
             [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -450,22 +505,140 @@ pub fn insert_voice(target: InputFocus, text: &str) -> VoiceInsertResult {
                 },
             })
         })
-        .collect();
+        .collect()
+}
+
+fn voice_sender() -> &'static Sender<(InputFocus, Vec<INPUT>)> {
+    static SENDER: OnceLock<Sender<(InputFocus, Vec<INPUT>)>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(InputFocus, Vec<INPUT>)>();
+        if let Err(error) = std::thread::Builder::new()
+            .name("qingjian-voice-send".to_owned())
+            .spawn(move || {
+                for (target, keys) in rx {
+                    send_chunked(target, &keys);
+                }
+            })
+        {
+            tracing::warn!(%error, "cannot spawn voice send worker");
+        }
+        tx
+    })
+}
+
+fn send_chunked(target: InputFocus, keys: &[INPUT]) {
+    deliver_chunks_with(
+        keys,
+        || InputFocus::current() == Some(target),
+        |chunk| {
+            let written = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
+            if written as usize != chunk.len() {
+                tracing::warn!(
+                    written,
+                    expected = chunk.len(),
+                    "Unicode input chunk delivery failed"
+                );
+                return false;
+            }
+            true
+        },
+        || std::thread::sleep(VOICE_CHUNK_GAP),
+    );
+}
+
+fn deliver_chunks_with(
+    keys: &[INPUT],
+    mut focus_matches: impl FnMut() -> bool,
+    mut send_batch: impl FnMut(&[INPUT]) -> bool,
+    mut pause: impl FnMut(),
+) -> bool {
+    let mut chunks = keys.chunks(VOICE_SEND_CHUNK).peekable();
+    while let Some(chunk) = chunks.next() {
+        if !focus_matches() {
+            return false;
+        }
+        if !send_batch(chunk) {
+            return false;
+        }
+        if chunks.peek().is_some() {
+            pause();
+        }
+    }
+    true
+}
+
+pub fn insert_voice(target: InputFocus, text: &str) -> VoiceInsertResult {
+    if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .iter()
+        .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
+    {
+        return VoiceInsertResult::Busy;
+    }
+    let keys = encode_unicode_inputs(text);
     if InputFocus::current() != Some(target) {
         return VoiceInsertResult::Failed;
     }
-    let written = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) };
-    if written as usize == keys.len() {
+    if keys.len() <= VOICE_SEND_CHUNK {
+        let written = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) };
+        if written as usize == keys.len() {
+            VoiceInsertResult::Sent
+        } else {
+            tracing::warn!(
+                written,
+                expected = keys.len(),
+                "Unicode input delivery failed"
+            );
+            VoiceInsertResult::Failed
+        }
+    } else if voice_sender().send((target, keys)).is_ok() {
         VoiceInsertResult::Sent
     } else {
-        tracing::warn!(
-            written,
-            expected = keys.len(),
-            "Unicode input delivery failed"
-        );
         VoiceInsertResult::Failed
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::{VOICE_SEND_CHUNK, deliver_chunks_with, encode_unicode_inputs};
+
+    #[test]
+    fn long_text_splits_into_64_event_chunks_and_aborts_on_focus_loss() {
+        let keys = encode_unicode_inputs(&"中".repeat(70));
+        assert_eq!(keys.len(), 140);
+
+        let mut sizes = Vec::new();
+        let mut pauses = 0usize;
+        let ok = deliver_chunks_with(
+            &keys,
+            || true,
+            |chunk| {
+                sizes.push(chunk.len());
+                true
+            },
+            || pauses += 1,
+        );
+        assert!(ok);
+        assert_eq!(sizes, vec![VOICE_SEND_CHUNK, VOICE_SEND_CHUNK, 12]);
+        assert_eq!(pauses, 2);
+
+        let mut checks = 0usize;
+        let mut sent_before_abort = 0usize;
+        let aborted = deliver_chunks_with(
+            &keys,
+            || {
+                checks += 1;
+                checks <= 2
+            },
+            |_| {
+                sent_before_abort += 1;
+                true
+            },
+            || {},
+        );
+        assert!(!aborted);
+        assert_eq!(sent_before_abort, 2);
+    }
+}

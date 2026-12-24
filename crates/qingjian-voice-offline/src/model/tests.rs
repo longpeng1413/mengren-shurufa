@@ -104,3 +104,57 @@ fn delete_cooperates_with_cross_process_download_lock() {
     assert!(!model.dir().exists());
     assert!(!root.exists());
 }
+
+#[test]
+fn cleanup_scoped_to_active_download_root() {
+    let root_a = temp_root("cleanup-active-a");
+    let root_b = temp_root("cleanup-active-b");
+    let model_a = small_model(&root_a);
+    let model_b = small_model(&root_b);
+    for (root, model) in [(&root_a, &model_a), (&root_b, &model_b)] {
+        std::fs::create_dir_all(model.dir()).unwrap();
+        std::fs::create_dir_all(root.join("sensevoice-old")).unwrap();
+        std::fs::write(model.dir().join("model.int8.onnx.part"), b"ab").unwrap();
+    }
+
+    let guard_a = super::download::RunningGuard::acquire(&root_a).unwrap();
+    assert!(SpeechModel::downloading());
+    assert!(super::download::running_under(&root_a));
+    assert!(!super::download::running_under(&root_b));
+    assert!(matches!(
+        super::download::RunningGuard::acquire(&root_a),
+        Err(crate::OfflineError::Busy)
+    ));
+    let guard_b = super::download::RunningGuard::acquire(&root_b).unwrap();
+    drop(guard_b);
+
+    let future = SystemTime::now() + SpeechModel::PARTIAL_RETENTION + Duration::from_secs(60);
+    model_a.cleanup(future);
+    assert!(
+        root_a.join("sensevoice-old").exists(),
+        "active download root must skip cleanup"
+    );
+    assert!(
+        model_a.dir().join("model.int8.onnx.part").exists(),
+        "active download partial must be preserved"
+    );
+
+    model_b.cleanup(future);
+    assert!(
+        !root_b.join("sensevoice-old").exists(),
+        "unrelated root must not be blocked by active download on another root"
+    );
+    assert!(
+        !model_b.dir().join("model.int8.onnx.part").exists(),
+        "unrelated root stale partial must be removed"
+    );
+
+    drop(guard_a);
+    assert!(!super::download::running_under(&root_a));
+    model_a.cleanup(future);
+    assert!(!root_a.join("sensevoice-old").exists());
+    assert!(!model_a.dir().join("model.int8.onnx.part").exists());
+
+    model_a.delete().unwrap();
+    model_b.delete().unwrap();
+}

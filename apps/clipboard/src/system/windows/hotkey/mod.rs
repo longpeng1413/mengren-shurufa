@@ -6,7 +6,5 @@ pub(super) mod suspend;
 #[cfg(test)]
 mod tests;
 
-pub(super) use hook::{
-    HookGuard, HookSlot, WM_APP_HOOK_HOTKEY, reset_pressed, sync, uninstall,
-};
+pub(super) use hook::{HookGuard, HookSlot, WM_APP_HOOK_HOTKEY, reset_pressed, sync, uninstall};
 pub(super) use suspend::{SUSPEND_TIMEOUT, SuspendAction, SuspendState};

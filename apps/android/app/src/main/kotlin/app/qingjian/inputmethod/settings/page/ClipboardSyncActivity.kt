@@ -2,14 +2,116 @@ package app.qingjian.inputmethod.settings.page
 
 import android.app.AlertDialog
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.View
 import android.widget.EditText
+import android.widget.TextView
 import app.qingjian.inputmethod.R
 import app.qingjian.inputmethod.clipboard.sync.ClipboardSync
 import app.qingjian.inputmethod.core.Native
 import org.json.JSONObject
 import app.qingjian.inputmethod.cloud.SecretStore
+
+internal data class SyncPeerSnapshot(
+    val id: String,
+    val name: String,
+    val fileSelected: Boolean,
+    val status: String = "",
+    val rttMs: Int? = null,
+    val lastSeen: Long = 0L,
+    val relay: Boolean = false,
+    val persistent: Boolean = false,
+)
+
+internal data class SyncNearbySnapshot(
+    val id: String,
+    val name: String,
+    val model: String,
+    val address: String,
+)
+
+internal data class SyncPeerStructure(
+    val id: String,
+    val name: String,
+    val fileSelected: Boolean,
+)
+
+internal data class SyncNearbyStructure(
+    val id: String,
+    val name: String,
+    val model: String,
+    val address: String,
+)
+
+internal data class ClipboardSyncStructure(
+    val enabled: Boolean,
+    val showBatteryOpt: Boolean = false,
+    val lanFileEnabled: Boolean = false,
+    val receivedFileCount: Int = 0,
+    val privateSendMode: String = "",
+    val status: String? = null,
+    val showingCode: String? = null,
+    val deviceName: String = "",
+    val relayEnabled: Boolean = false,
+    val relayUrl: String = "",
+    val relayTokenSaved: Boolean = false,
+    val peers: List<SyncPeerStructure> = emptyList(),
+    val nearby: List<SyncNearbyStructure> = emptyList(),
+    val relayPeers: List<String> = emptyList(),
+)
+
+internal fun extractClipboardSyncStructure(
+    enabled: Boolean,
+    showBatteryOpt: Boolean = false,
+    lanFileEnabled: Boolean = false,
+    receivedFileCount: Int = 0,
+    privateSendMode: String = "",
+    status: String? = null,
+    showingCode: String? = null,
+    deviceName: String = "",
+    relayEnabled: Boolean = false,
+    relayUrl: String = "",
+    relayTokenSaved: Boolean = false,
+    relayConnected: Boolean = false,
+    peers: List<SyncPeerSnapshot> = emptyList(),
+    nearby: List<SyncNearbySnapshot> = emptyList(),
+    relayPeers: List<String> = emptyList(),
+): ClipboardSyncStructure {
+    if (!enabled) return ClipboardSyncStructure(enabled = false)
+    val paired = HashSet<String>(peers.size)
+    val peerStructures = peers.map { peer ->
+        paired += peer.id
+        SyncPeerStructure(id = peer.id, name = peer.name, fileSelected = peer.fileSelected)
+    }
+    val nearbyStructures = nearby.mapNotNull { device ->
+        if (device.id in paired) null
+        else SyncNearbyStructure(id = device.id, name = device.name, model = device.model, address = device.address)
+    }
+    val remotePeers = if (relayEnabled) relayPeers.filter { it !in paired } else emptyList()
+    return ClipboardSyncStructure(
+        enabled = true,
+        showBatteryOpt = showBatteryOpt,
+        lanFileEnabled = lanFileEnabled,
+        receivedFileCount = receivedFileCount,
+        privateSendMode = privateSendMode,
+        status = status,
+        showingCode = showingCode,
+        deviceName = deviceName,
+        relayEnabled = relayEnabled,
+        relayUrl = relayUrl,
+        relayTokenSaved = relayTokenSaved,
+        peers = peerStructures,
+        nearby = nearbyStructures,
+        relayPeers = remotePeers,
+    )
+}
+
+internal fun shouldRebuildClipboardSync(
+    previous: ClipboardSyncStructure?,
+    current: ClipboardSyncStructure,
+): Boolean = previous == null || previous != current
 
 /** 局域网同步页：总开关、设备名、已配对和附近的设备、配对。服务只在开关打开时运行。 */
 class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
@@ -17,6 +119,13 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
 
     private var showingCode: String? = null
     private var status: String? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val peerStateViews = mutableMapOf<String, TextView>()
+    private var relayStatusView: TextView? = null
+    private var lastStructure: ClipboardSyncStructure? = null
+    private val pendingRebuild = Runnable {
+        if (!isFinishing && !isDestroyed) rebuild()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         ClipboardSync.apply(this)
@@ -29,10 +138,11 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
         (application as app.qingjian.inputmethod.QingjianApp).clipboardWatcher.capture()
         ClipboardSync.poke(this)
         runCatching { Native.clipboardSyncWatch(true) }
-        rebuild()
+        refreshInPlaceOrRebuild()
     }
 
     override fun onStop() {
+        main.removeCallbacks(pendingRebuild)
         ClipboardSync.removeListener(this)
         runCatching { Native.clipboardSyncWatch(false) }
         if (showingCode != null) {
@@ -42,27 +152,153 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
         super.onStop()
     }
 
+    override fun onDestroy() {
+        main.removeCallbacks(pendingRebuild)
+        super.onDestroy()
+    }
+
     override fun onSyncEvent(type: String, event: JSONObject) {
         when (type) {
-            "nearby", "lan_file", "private_started", "private_delivery" -> rebuild()
+            "nearby", "lan_file", "private_started", "private_delivery" -> refreshInPlaceOrRebuild()
             "phrases" -> {
                 status = getString(R.string.phrases_sync_received, event.optInt("count"))
-                rebuild()
+                scheduleRebuild()
             }
             "paired" -> {
                 showingCode = null
                 status = getString(R.string.sync_paired_ok, event.optString("name"))
-                rebuild()
+                scheduleRebuild()
             }
             "pair_failed" -> {
                 showingCode = null
                 status = getString(R.string.sync_pair_failed)
-                rebuild()
+                scheduleRebuild()
             }
         }
     }
 
+    private fun scheduleRebuild() {
+        if (isFinishing || isDestroyed) return
+        main.removeCallbacks(pendingRebuild)
+        main.post(pendingRebuild)
+    }
+
+    private fun updateTextIfChanged(view: TextView?, text: String) {
+        if (view != null && view.text.toString() != text) {
+            view.text = text
+        }
+    }
+
+    private fun relayStatusText(devices: JSONObject?): String =
+        getString(if (devices?.optBoolean("relay_connected") == true) R.string.sync_relay_connected else R.string.sync_relay_disconnected)
+
+    private fun formatPeerState(peer: JSONObject, id: String): String {
+        val delivery = ClipboardSync.privateDelivery(id)?.let {
+            getString(if (it) R.string.private_delivery_received else R.string.private_delivery_unconfirmed)
+        }
+        return listOfNotNull(peerState(peer), delivery).joinToString(" · ")
+    }
+
+    private fun buildStructure(
+        devices: JSONObject?,
+        on: Boolean = ClipboardSync.enabled(this),
+        showBatteryOpt: Boolean = run {
+            val power = getSystemService(android.os.PowerManager::class.java)
+            power != null && !power.isIgnoringBatteryOptimizations(packageName)
+        },
+        lanFileEnabled: Boolean = Native.lanFileEnabled(),
+        receivedFileCount: Int = app.qingjian.inputmethod.clipboard.files.LanFiles.received(this).size,
+        privateSendMode: String = app.qingjian.inputmethod.clipboard.sync.PrivateSend.mode(this),
+        deviceName: String = ClipboardSync.deviceName(this),
+    ): ClipboardSyncStructure {
+        if (!on) return extractClipboardSyncStructure(enabled = false)
+        val relayEnabled = prefs.getBoolean(ClipboardSync.KEY_RELAY_ENABLED, false)
+        val relayUrl = prefs.getString(ClipboardSync.KEY_RELAY_URL, "").orEmpty()
+        val relayTokenSaved = prefs.contains(ClipboardSync.KEY_RELAY_TOKEN)
+        val peers = mutableListOf<SyncPeerSnapshot>()
+        val peerArray = devices?.optJSONArray("peers")
+        if (peerArray != null) {
+            for (i in 0 until peerArray.length()) {
+                val peer = peerArray.getJSONObject(i)
+                peers += SyncPeerSnapshot(
+                    id = peer.getString("id"),
+                    name = peer.getString("name"),
+                    fileSelected = peer.optBoolean("file_selected"),
+                    status = peer.optString("status"),
+                    rttMs = if (peer.isNull("rtt_ms")) null else peer.optInt("rtt_ms", -1).takeIf { it >= 0 },
+                    lastSeen = peer.optLong("last_seen", 0L),
+                    relay = peer.optBoolean("relay"),
+                    persistent = peer.optBoolean("persistent"),
+                )
+            }
+        }
+        val nearby = mutableListOf<SyncNearbySnapshot>()
+        val nearbyArray = devices?.optJSONArray("nearby")
+        if (nearbyArray != null) {
+            for (i in 0 until nearbyArray.length()) {
+                val device = nearbyArray.getJSONObject(i)
+                nearby += SyncNearbySnapshot(
+                    id = device.getString("id"),
+                    name = device.getString("name"),
+                    model = device.optString("model"),
+                    address = device.getString("address"),
+                )
+            }
+        }
+        val relayPeers = mutableListOf<String>()
+        val relayArray = devices?.optJSONArray("relay_peers")
+        if (relayArray != null) {
+            for (i in 0 until relayArray.length()) {
+                relayPeers += relayArray.getString(i)
+            }
+        }
+        return extractClipboardSyncStructure(
+            enabled = true,
+            showBatteryOpt = showBatteryOpt,
+            lanFileEnabled = lanFileEnabled,
+            receivedFileCount = receivedFileCount,
+            privateSendMode = privateSendMode,
+            status = status,
+            showingCode = showingCode,
+            deviceName = deviceName,
+            relayEnabled = relayEnabled,
+            relayUrl = relayUrl,
+            relayTokenSaved = relayTokenSaved,
+            relayConnected = devices?.optBoolean("relay_connected") == true,
+            peers = peers,
+            nearby = nearby,
+            relayPeers = relayPeers,
+        )
+    }
+
+    private fun refreshInPlaceOrRebuild() {
+        if (isFinishing || isDestroyed) return
+        val on = ClipboardSync.enabled(this)
+        val devices = if (on) runCatching { Native.clipboardSyncDevices() }.getOrNull()?.let(::JSONObject) else null
+        val current = buildStructure(devices, on = on)
+        if (shouldRebuildClipboardSync(lastStructure, current)) {
+            scheduleRebuild()
+            return
+        }
+        if (!current.enabled) return
+        updateTextIfChanged(relayStatusView, relayStatusText(devices))
+        val peers = devices?.optJSONArray("peers") ?: return
+        for (i in 0 until peers.length()) {
+            val peer = peers.getJSONObject(i)
+            val id = peer.getString("id")
+            val view = peerStateViews[id]
+            if (view == null) {
+                scheduleRebuild()
+                return
+            }
+            updateTextIfChanged(view, formatPeerState(peer, id))
+        }
+    }
+
     override fun content(): List<View> {
+        main.removeCallbacks(pendingRebuild)
+        peerStateViews.clear()
+        relayStatusView = null
         val on = ClipboardSync.enabled(this)
         val views = mutableListOf<View>(
             ui.group(
@@ -78,9 +314,13 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
                 },
             ),
         )
-        if (!on) return views
+        if (!on) {
+            lastStructure = ClipboardSyncStructure(enabled = false)
+            return views
+        }
         val power = getSystemService(android.os.PowerManager::class.java)
-        if (power != null && !power.isIgnoringBatteryOptimizations(packageName)) {
+        val showBatteryOpt = power != null && !power.isIgnoringBatteryOptimizations(packageName)
+        if (showBatteryOpt) {
             views += ui.group(null, ui.action(R.string.sync_battery_opt_title, getString(R.string.sync_battery_opt_note)) {
                 val intent = android.content.Intent(
                     android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
@@ -93,8 +333,9 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
                 }
             })
         }
+        val lanFileEnabled = Native.lanFileEnabled()
         val fileRows = mutableListOf<View>(
-            ui.toggle(R.string.file_title, R.string.file_limit, Native.lanFileEnabled()) {
+            ui.toggle(R.string.file_title, R.string.file_limit, lanFileEnabled) {
                 if (!Native.lanFileConfigure("", it)) status = getString(R.string.file_failed)
                 rebuild()
             },
@@ -120,7 +361,8 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
             app.qingjian.inputmethod.clipboard.sync.PrivateReceive.autoFillEnabled(this)) {
             prefs.edit().putBoolean(app.qingjian.inputmethod.clipboard.sync.PrivateReceive.KEY_AUTO_FILL, it).apply()
         })
-        val privateIndex = app.qingjian.inputmethod.clipboard.sync.PrivateSend.MODES.indexOf(app.qingjian.inputmethod.clipboard.sync.PrivateSend.mode(this)).coerceAtLeast(0)
+        val privateSendMode = app.qingjian.inputmethod.clipboard.sync.PrivateSend.mode(this)
+        val privateIndex = app.qingjian.inputmethod.clipboard.sync.PrivateSend.MODES.indexOf(privateSendMode).coerceAtLeast(0)
         views += ui.group(null,
             ui.row(getString(R.string.private_title), privateModes[privateIndex]).apply {
                 setOnClickListener { AlertDialog.Builder(this@ClipboardSyncActivity).setTitle(R.string.private_title)
@@ -132,7 +374,6 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
             ui.row(getString(R.string.private_send), getString(R.string.private_note)).apply {
                 setOnClickListener { app.qingjian.inputmethod.clipboard.sync.PrivateSend.manual(this@ClipboardSyncActivity) }
             })
-        // 配对结果放在最上面：放到页面最后要滚动才看得见，以为没配上
         status?.let { views += ui.footnote(it) }
         val name = ClipboardSync.deviceName(this)
         views += ui.group(
@@ -145,6 +386,15 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
             },
         )
         val devices = runCatching { Native.clipboardSyncDevices() }.getOrNull()?.let(::JSONObject)
+        lastStructure = buildStructure(
+            devices = devices,
+            on = true,
+            showBatteryOpt = showBatteryOpt,
+            lanFileEnabled = lanFileEnabled,
+            receivedFileCount = received.size,
+            privateSendMode = privateSendMode,
+            deviceName = name,
+        )
         views += relaySettings(devices)
         val peers = devices?.optJSONArray("peers")
         val nearby = devices?.optJSONArray("nearby")
@@ -155,12 +405,11 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
                 val peer = peers.getJSONObject(i)
                 val id = peer.getString("id")
                 paired += id
-                if (Native.lanFileEnabled()) rows += ui.toggle(peer.getString("name"), getString(R.string.file_allow),peer.optBoolean("file_selected"),null) { Native.lanFileConfigure(id,it); rebuild() }
-                val delivery = ClipboardSync.privateDelivery(id)?.let {
-                    getString(if (it) R.string.private_delivery_received else R.string.private_delivery_unconfirmed)
-                }
-                val state = listOfNotNull(peerState(peer), delivery).joinToString(" · ")
-                rows += ui.row(peer.getString("name"), state).apply { setOnClickListener { confirmUnpair(id, peer.getString("name")) } }
+                if (lanFileEnabled) rows += ui.toggle(peer.getString("name"), getString(R.string.file_allow), peer.optBoolean("file_selected"), null) { Native.lanFileConfigure(id, it); rebuild() }
+                val state = formatPeerState(peer, id)
+                val peerRow = ui.row(peer.getString("name"), state).apply { setOnClickListener { confirmUnpair(id, peer.getString("name")) } }
+                (peerRow.getChildAt(1) as? TextView)?.let { peerStateViews[id] = it }
+                rows += peerRow
             }
             views += ui.group(getString(R.string.sync_paired), rows)
         }
@@ -205,6 +454,8 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
 
     private fun relaySettings(devices: JSONObject?): View {
         val tokenSaved = prefs.contains(ClipboardSync.KEY_RELAY_TOKEN)
+        val statusRow = ui.row(getString(R.string.sync_relay_status), relayStatusText(devices))
+        relayStatusView = statusRow.getChildAt(1) as? TextView
         return ui.group(R.string.sync_relay_title,
             ui.toggle(R.string.sync_relay_enabled, R.string.sync_relay_note, prefs.getBoolean(ClipboardSync.KEY_RELAY_ENABLED, false)) {
                 prefs.edit().putBoolean(ClipboardSync.KEY_RELAY_ENABLED, it).apply()
@@ -229,7 +480,7 @@ class ClipboardSyncActivity : PageActivity(), ClipboardSync.Listener {
                 prefs.edit().remove(ClipboardSync.KEY_RELAY_TOKEN).apply()
                 ClipboardSync.restart(this); rebuild()
             },
-            ui.row(getString(R.string.sync_relay_status), getString(if (devices?.optBoolean("relay_connected") == true) R.string.sync_relay_connected else R.string.sync_relay_disconnected)),
+            statusRow,
         )
     }
 

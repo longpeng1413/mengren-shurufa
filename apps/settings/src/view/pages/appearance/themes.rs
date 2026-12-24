@@ -89,13 +89,10 @@ pub fn cards(ui: &mut Ui<Message>, page: &Page) -> Result<NodeId, RenderError> {
             height - page.px(TILE_PADDING * 2.0),
         );
         // 固定倍率：卡片宽窄只走缩略图缩放，不让全尺寸预览跟着每个像素重栅格。
-        let image = settings.previews.borrow_mut().fitted(
-            &theme,
-            true,
-            3,
-            page.scale * 0.5,
-            fit,
-        );
+        let image = settings
+            .previews
+            .borrow_mut()
+            .fitted(&theme, true, 3, page.scale * 0.5, fit);
         let mut tile_children = Vec::new();
         if let Some(pixmap) = image {
             tile_children.push(picture(ui, pixmap)?);

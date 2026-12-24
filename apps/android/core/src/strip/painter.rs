@@ -191,17 +191,18 @@ impl StripPainter {
             .filter(|&idx| idx >= start && idx < end)
             .collect();
 
-        Ok(self.finish_rendered(
-            rendered,
-            background,
-            start,
-            window_x,
-            content_width,
-            covered_left,
-            &emoji,
-            false,
-        )
-        .with_covered_right(covered_right))
+        Ok(self
+            .finish_rendered(
+                rendered,
+                background,
+                start,
+                window_x,
+                content_width,
+                covered_left,
+                &emoji,
+                false,
+            )
+            .with_covered_right(covered_right))
     }
 
     fn ensure_measured(
@@ -327,8 +328,16 @@ impl StripPainter {
         let raw_w = rendered.pixmap.width();
         let height = rendered.pixmap.height();
         let (width, pixels) = cap_pixmap_width(rendered.pixmap, MAX_STRIP_BITMAP_WIDTH);
-        let content_width = if empty_rows { width } else { full_width.max(width) };
-        let covered_right = if empty_rows { width as i32 } else { raw_w.min(width) as i32 };
+        let content_width = if empty_rows {
+            width
+        } else {
+            full_width.max(width)
+        };
+        let covered_right = if empty_rows {
+            width as i32
+        } else {
+            raw_w.min(width) as i32
+        };
         let hits = rendered
             .hits
             .iter()
@@ -409,8 +418,7 @@ fn select_window_slice(layout: &CachedLayout, scroll_x: i32, visible_width: i32)
     }
     let total_w = layout.content_width as f32;
     let max_span = (MAX_STRIP_BITMAP_WIDTH as f32 - layout.side_padding - 8.0).max(64.0);
-    let target_span = (TARGET_WINDOW_WIDTH as f32 - layout.side_padding)
-        .clamp(64.0, max_span);
+    let target_span = (TARGET_WINDOW_WIDTH as f32 - layout.side_padding).clamp(64.0, max_span);
     if total_w <= TARGET_WINDOW_WIDTH as f32 {
         return (0, n);
     }
@@ -442,10 +450,9 @@ fn select_window_slice(layout: &CachedLayout, scroll_x: i32, visible_width: i32)
 
     // 在剩余的 target_span 预算内向左右两侧对称扩展 overscan 预渲染候选。
     loop {
-        let can_left = start > 0
-            && (layout.cells[end - 1].1 - layout.cells[start - 1].0) <= target_span;
-        let can_right = end < n
-            && (layout.cells[end].1 - layout.cells[start].0) <= target_span;
+        let can_left =
+            start > 0 && (layout.cells[end - 1].1 - layout.cells[start - 1].0) <= target_span;
+        let can_right = end < n && (layout.cells[end].1 - layout.cells[start].0) <= target_span;
         match (can_left, can_right) {
             (true, true) => {
                 let left_room = vis_left - layout.cells[start].0;

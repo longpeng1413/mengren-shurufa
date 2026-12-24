@@ -3,11 +3,11 @@
 mod nearby;
 mod pending_code;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::event::SyncEvent;
 use super::link::Link;
@@ -19,8 +19,18 @@ use crate::peers::PeerBook;
 pub use nearby::Nearby;
 pub(super) use pending_code::PendingCode;
 
+pub(in crate::service) const VOICE_DEDUP_WINDOW: Duration = Duration::from_secs(3);
+const MAX_RECENT_VOICE: usize = 16;
+
+pub(in crate::service) struct RecentVoice {
+    pub(in crate::service) device_id: String,
+    pub(in crate::service) text: String,
+    pub(in crate::service) at: Instant,
+}
+
 pub(crate) struct Shared {
     pub(in crate::service) phrases: Mutex<Option<super::phrases::PhraseState>>,
+    pub(in crate::service) flick_symbols: Mutex<super::flick_symbols::FlickSymbolsState>,
     pub(in crate::service) files: Mutex<super::files::Policy>,
 
     pub identity: Identity,
@@ -78,6 +88,12 @@ pub(crate) struct Shared {
 
     pub private_vault: std::sync::Arc<crate::private::PrivateVault>,
 
+    pub(in crate::service) recent_voice: Mutex<VecDeque<RecentVoice>>,
+
+    pub(in crate::service) voice_asr_handler: Mutex<Option<super::voice_asr::VoiceAsrHandler>>,
+
+    pub(in crate::service) peer_caps: Mutex<HashMap<String, u32>>,
+
     events: Sender<SyncEvent>,
 }
 
@@ -93,6 +109,7 @@ impl Shared {
     ) -> Self {
         Self {
             phrases: Mutex::new(None),
+            flick_symbols: Mutex::new(super::flick_symbols::FlickSymbolsState::default()),
             files: Mutex::default(),
             identity,
             name,
@@ -119,6 +136,9 @@ impl Shared {
             stop: Arc::new(AtomicBool::new(false)),
             sessions: super::session::SessionHub::default(),
             private_vault: std::sync::Arc::new(crate::private::PrivateVault::default()),
+            recent_voice: Mutex::new(VecDeque::with_capacity(MAX_RECENT_VOICE)),
+            voice_asr_handler: Mutex::new(None),
+            peer_caps: Mutex::new(HashMap::new()),
             events,
         }
     }
@@ -164,6 +184,35 @@ impl Shared {
         if changed {
             self.emit(SyncEvent::NearbyChanged);
         }
+    }
+
+    pub(in crate::service) fn record_voice_if_fresh(&self, device_id: &str, text: &str) -> bool {
+        self.record_voice_if_fresh_at(device_id, text, Instant::now())
+    }
+
+    pub(in crate::service) fn record_voice_if_fresh_at(
+        &self,
+        device_id: &str,
+        text: &str,
+        now: Instant,
+    ) -> bool {
+        let mut recent = lock(&self.recent_voice);
+        recent.retain(|entry| now.saturating_duration_since(entry.at) < VOICE_DEDUP_WINDOW);
+        if recent
+            .iter()
+            .any(|entry| entry.device_id == device_id && entry.text == text)
+        {
+            return false;
+        }
+        while recent.len() >= MAX_RECENT_VOICE {
+            recent.pop_front();
+        }
+        recent.push_back(RecentVoice {
+            device_id: device_id.to_owned(),
+            text: text.to_owned(),
+            at: now,
+        });
+        true
     }
 
     /// 界面退出后事件没人收，丢掉就好。

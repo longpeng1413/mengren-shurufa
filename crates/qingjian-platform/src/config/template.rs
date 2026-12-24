@@ -353,13 +353,20 @@ enabled = false
 
 [voice]
 # 语音识别：默认关闭。offline 用本机离线模型（不联网、不收费，首次要从 GitHub 下载约 229 MB 模型），
-# volcengine 用豆包流式识别（要 API Key、按用量计费，嘈杂环境与长句更稳）；none 不启用。
+# volcengine 用豆包流式识别，google 用 Google Gemini 语音识别（均需独立 API Key）；none 不启用。
 provider = "none"
 # 豆包计费方式：volc.seedasr.sauc.duration 按时长 / volc.seedasr.sauc.concurrent 按并发 / volc.seedasr.auc 文件版
 resource_id = "volc.seedasr.sauc.duration"
 # 豆包 API Key：可留空并设 QINGJIAN_VOICE_API_KEY 环境变量；设置页填的写进配置同目录的 .env
 # api_key = ""
 api_key_env = "QINGJIAN_VOICE_API_KEY"
+# Google Gemini 语音 API Key（与豆包密钥独立）；可留空并设 QINGJIAN_GEMINI_VOICE_API_KEY 环境变量
+# gemini_api_key = ""
+gemini_api_key_env = "QINGJIAN_GEMINI_VOICE_API_KEY"
+# Google Gemini 语音模型、自定义接口地址（留空用官方默认地址）与转写模式（verbatim 逐字）
+gemini_model = "gemini-3.5-transcribe"
+# gemini_base_url = ""
+gemini_mode = "verbatim"
 # 按住右 Alt、右 Ctrl 或 Win 键多久开始录音（毫秒）
 # hotkey = "right_alt"  # right_alt / right_ctrl / win / shortcut / none
 hold_ms = 400

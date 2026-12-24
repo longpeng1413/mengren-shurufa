@@ -18,6 +18,7 @@ mod transcriber;
 pub use config::OfflineConfig;
 pub use error::OfflineError;
 pub use model::{DownloadProgress, ModelFile, OfflineModelKind, SpeechModel};
+pub use shared::TrimUrgency;
 pub use transcriber::OfflineTranscriber;
 
 use std::time::{Duration, Instant};
@@ -25,6 +26,10 @@ use std::time::{Duration, Instant};
 /// 删除模型、换模型前放掉进程里加载着的识别器。
 pub fn release_shared() {
     shared::release();
+}
+
+pub fn trim_shared_async(urgency: TrimUrgency) -> bool {
+    shared::trim_async(urgency)
 }
 
 /// 现在内存里有没有加载着模型。
@@ -66,6 +71,15 @@ pub fn transcribe(
     shared::touch();
     drop(recognizer);
     text
+}
+
+pub fn transcribe_with_hotwords(
+    config: &OfflineConfig,
+    sample_rate: u32,
+    samples: &[i16],
+    hotwords: &[String],
+) -> Result<String, OfflineError> {
+    transcriber::transcribe_blocking(config, sample_rate, samples, hotwords)
 }
 
 /// 引擎库报的版本（诊断用）。
@@ -158,4 +172,28 @@ fn rejects_bad_rates_before_loading_the_library() {
         transcribe(&config, 0, &[]),
         Err(OfflineError::Decode(_))
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn transcribe_with_hotwords_rejects_bad_rate_and_fast_returns_empty_audio() {
+    let model = SpeechModel::new(std::path::Path::new("missing-hotwords-test-model"));
+    let config = OfflineConfig::new(model, None);
+    let hotwords = vec!["币安".to_owned(), "猛人输入法".to_owned()];
+
+    for rate in [0, 7_999, 192_001, u32::MAX] {
+        assert!(matches!(
+            transcribe_with_hotwords(&config, rate, &[100i16; 160], &hotwords),
+            Err(OfflineError::Decode(_))
+        ));
+        assert!(matches!(
+            transcribe_with_hotwords(&config, rate, &[], &hotwords),
+            Err(OfflineError::Decode(_))
+        ));
+    }
+
+    assert_eq!(
+        transcribe_with_hotwords(&config, 16_000, &[], &hotwords).unwrap(),
+        ""
+    );
 }

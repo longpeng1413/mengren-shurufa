@@ -7,15 +7,14 @@
 use std::time::Instant;
 
 use windows::Win32::Foundation::{FALSE, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_BACK, VK_CAPITAL, VK_LSHIFT, VK_PACKET, VK_RSHIFT, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_BACK, VK_CAPITAL, VK_DELETE, VK_PACKET};
 use windows::Win32::UI::TextServices::{ITfContext, ITfKeyEventSink_Impl};
 use windows::core::{BOOL, GUID, Ref, Result};
 
-use qingjian_ipc::protocol::{KeyEvent, KeyOutcome};
+use qingjian_ipc::protocol::{EditSignalKind, KeyEvent, KeyOutcome};
 
 use super::TextService_Impl;
+use super::connection::DisconnectReason;
 use super::next::Next;
 use crate::client::KeyReply;
 use crate::com::composition::preedit_string;
@@ -50,11 +49,26 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
             if !self.shared.composing()
                 && !self.shared.translating()
                 && !event.modifiers.has_command_key()
-                && vk == u32::from(VK_BACK.0)
+                && let Some(kind) = edit_signal_kind(vk)
                 && self.ensure_connected()
             {
-                // 非组句状态按退格时顺便通知 Server 计数（放行给应用原生删字），供语音自学习追踪
-                let _ = self.query_key(&pic, event);
+                let supports_v10 = self
+                    .input_settings
+                    .get()
+                    .is_some_and(|input| input.server_protocol >= 10);
+                if supports_v10 {
+                    let result = self
+                        .engine
+                        .borrow_mut()
+                        .as_mut()
+                        .map(|client| client.edit_signal(kind));
+                    if let Some(Err(error)) = result {
+                        crate::com::log::warn(format_args!("Could not send edit signal: {error}"));
+                        self.disconnect(DisconnectReason::TransientIo);
+                    }
+                } else if kind == EditSignalKind::Backspace {
+                    let _ = self.query_key(&pic, event);
+                }
             }
             if let Some(eat) = self.preflight_digit(&pic, event) {
                 self.refresh_poll_timer();
@@ -91,7 +105,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnTestKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
         crate::com::ffi::ffi_guard_result(|| {
-            self.note_key_up(wparam.0 as u32);
+            let vk = wparam.0 as u32;
+            if vk == u32::from(VK_PACKET.0) {
+                return Ok(FALSE);
+            }
+            self.note_key_up(vk);
             self.refresh_poll_timer();
             Ok(FALSE)
         })
@@ -99,7 +117,11 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
     fn OnKeyUp(&self, _pic: Ref<ITfContext>, wparam: WPARAM, _lparam: LPARAM) -> Result<BOOL> {
         crate::com::ffi::ffi_guard_result(|| {
-            self.note_key_up(wparam.0 as u32);
+            let vk = wparam.0 as u32;
+            if vk == u32::from(VK_PACKET.0) {
+                return Ok(FALSE);
+            }
+            self.note_key_up(vk);
             self.refresh_poll_timer();
             Ok(FALSE)
         })
@@ -176,14 +198,11 @@ impl TextService_Impl {
     }
 
     fn note_key_down(&self, vk: u32, lparam: LPARAM) {
-        let shift = [VK_SHIFT, VK_LSHIFT, VK_PACKET, VK_RSHIFT]
-            .iter()
-            .any(|code| vk == u32::from(code.0));
-        if !shift && self.key_tap.take_pending_shift() && self.mode_state.switch_keys().shift {
-            self.commit_pending();
-            self.mode_state.switch_chinese_foreign();
-            self.refresh_mode_indicator();
-            self.report_mode();
+        if !is_shift_vk(vk)
+            && self.key_tap.take_pending_shift()
+            && self.mode_state.switch_keys().shift
+        {
+            self.switch_chinese_foreign();
         }
         self.key_tap
             .key_down(vk, lparam, self.mode_state.tap_keys());
@@ -194,32 +213,22 @@ impl TextService_Impl {
             self.mode_state.notify();
         }
         if self.key_tap.key_up(vk, self.mode_state.tap_keys()) {
-            let shift = [VK_SHIFT, VK_LSHIFT, VK_PACKET, VK_RSHIFT]
-                .iter()
-                .any(|code| vk == u32::from(code.0));
-            if shift {
+            if is_shift_vk(vk) {
                 if !self.mode_state.third_enabled() {
                     if self.mode_state.switch_keys().shift {
                         self.set_english_mode(!self.mode_state.english());
                     }
                 } else if self.key_tap.double_shift(true) {
-                    self.commit_pending();
-                    self.mode_state.switch_foreign();
-                    self.refresh_mode_indicator();
-                    self.report_mode();
+                    self.switch_foreign();
                 }
             } else if self.mode_state.third_enabled() {
-                self.commit_pending();
-                self.mode_state.switch_chinese_foreign();
-                self.refresh_mode_indicator();
-                self.report_mode();
+                self.switch_chinese_foreign();
             } else {
                 self.set_english_mode(!self.mode_state.english());
             }
         }
     }
 
-    /// 轮询取走超过 400 ms、没有第二下的 Shift；只有配置勾了单击 Shift 才切模式。
     pub(super) fn resolve_pending_shift(&self) {
         if !self.key_tap.resolve_shift() {
             return;
@@ -227,10 +236,7 @@ impl TextService_Impl {
         if !self.mode_state.switch_keys().shift {
             return;
         }
-        self.commit_pending();
-        self.mode_state.switch_chinese_foreign();
-        self.refresh_mode_indicator();
-        self.report_mode();
+        self.switch_chinese_foreign();
     }
 
     /// 这个键吃不吃，与 Router 的分派对齐；`OnTestKeyDown` 用，无副作用。判定见 [`eats_key`]。
@@ -335,16 +341,17 @@ impl TextService_Impl {
             self.shared.privacy(context)
         });
         let privacy = key_privacy(cached);
-        let mut guard = self.engine.borrow_mut();
-        let client = guard.as_mut()?;
-        // 组句被应用终止过：先让 Server 清掉残留的拼音（文本已在文档里，交出的丢弃）。
-        let response = (|| {
-            client.set_private(privacy)?;
-            if self.shared.take_server_stale() {
-                client.commit()?;
-            }
-            client.key(event)
-        })();
+        let response = {
+            let mut guard = self.engine.borrow_mut();
+            let client = guard.as_mut()?;
+            (|| {
+                client.set_private(privacy)?;
+                if self.shared.take_server_stale() {
+                    client.commit()?;
+                }
+                client.key(event)
+            })()
+        };
         Some(match response {
             Ok(KeyReply::Result(response)) => {
                 // 「只在候选窗口」模式应用里不放行内拼音（那一行由 Server 画在候选窗口顶部）。
@@ -374,10 +381,7 @@ impl TextService_Impl {
             }
             Err(error) => {
                 crate::com::log::warn(format_args!("Could not forward key event: {error}"));
-                *guard = None;
-                self.last_connect_failure.set(Some(Instant::now()));
-                self.launch_grace_until.set(None);
-                self.shared.end_composing();
+                self.disconnect(DisconnectReason::TransientIo);
                 Next::Abort
             }
         })
@@ -522,6 +526,19 @@ fn eats_key(
         .is_some_and(|c| c.is_ascii_punctuation() || c.is_ascii_digit())
 }
 
+fn is_shift_vk(vk: u32) -> bool {
+    matches!(vk, 0x10 | 0xA0 | 0xA1)
+}
+
+fn edit_signal_kind(vk: u32) -> Option<EditSignalKind> {
+    if vk == u32::from(VK_BACK.0) {
+        Some(EditSignalKind::Backspace)
+    } else if vk == u32::from(VK_DELETE.0) {
+        Some(EditSignalKind::Delete)
+    } else {
+        None
+    }
+}
 
 // 未确认的可编辑上下文按普通输入排队，避免异步复位清掉首键。
 fn key_privacy(cached: Option<bool>) -> bool {

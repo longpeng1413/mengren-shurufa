@@ -1,8 +1,10 @@
 //! 语音无感自学习追踪测试：退格改打、句中单字上下文、中英混排、私密隔离与零退格防误学。
 
-use super::{MemoryVoiceLearner, MockLm, han_candidate, test_dict};
+use std::sync::{Arc, Mutex};
+
+use super::{MemoryVoiceLearner, MockLm, english_candidate, han_candidate, test_dict};
 use crate::voice_calib::VoiceLexicon;
-use crate::{Candidate, CandidateKind, Engine, EngineSession};
+use crate::{Candidate, CandidateKind, Engine, EngineSession, Learner};
 
 #[test]
 fn auto_learn_captures_backspace_and_homophone_retype() {
@@ -332,4 +334,260 @@ fn single_char_middle_correction_shrinks_leading_particle_from_three_char_word()
     assert_eq!(learned.len(), 1);
     assert_eq!(learned[0].0, "是别");
     assert_eq!(learned[0].1, "识别");
+}
+
+#[test]
+fn note_voice_delete_learns_without_polluting_recent_commits() {
+    #[derive(Default)]
+    struct RetractionSpy {
+        unrecorded: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Learner for RetractionSpy {
+        fn record(&mut self, _candidate: &Candidate) {}
+
+        fn weight(&self, _text: &str) -> u32 {
+            0
+        }
+
+        fn unrecord(&mut self, text: &str) {
+            self.unrecorded.lock().unwrap().push(text.to_owned());
+        }
+    }
+
+    let spy = RetractionSpy::default();
+    let unrecorded_ref = spy.unrecorded.clone();
+    let voice_learner = MemoryVoiceLearner::default();
+    let rules_ref = voice_learner.rules.clone();
+
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_learner(Box::new(spy))
+        .with_voice_learner(Box::new(voice_learner));
+
+    engine.set_input("mengren");
+    engine.commit(&han_candidate("梦人", &["meng", "ren"]));
+
+    engine.note_voice_delete();
+    engine.note_voice_delete();
+    engine.set_input("mengren");
+    engine.commit(&han_candidate("猛人", &["meng", "ren"]));
+    assert!(
+        unrecorded_ref.lock().unwrap().is_empty(),
+        "note_voice_delete must not touch recent_commits"
+    );
+
+    let cand = han_candidate("猛人", &["meng", "ren"]);
+    for expected_count in 1..=2 {
+        assert_eq!(engine.commit_voice("打开梦人"), "打开梦人");
+        engine.note_voice_delete();
+        engine.note_voice_delete();
+        engine.commit(&cand);
+        assert_eq!(rules_ref.lock().unwrap()[0].2, expected_count);
+    }
+    assert_eq!(engine.commit_voice("打开梦人"), "打开猛人");
+}
+
+#[test]
+fn selection_replace_learns_han_single_char_and_english_after_two_hits() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    let cand_fangong = han_candidate("返工", &["fan", "gong"]);
+    for _ in 0..2 {
+        assert_eq!(engine.commit_voice("又要反攻了"), "又要反攻了");
+        engine.note_selection_replace("反攻");
+        engine.commit(&cand_fangong);
+    }
+    assert_eq!(engine.commit_voice("又要反攻了"), "又要返工了");
+
+    let cand_yizhanshi = han_candidate("一站式", &["yi", "zhan", "shi"]);
+    for _ in 0..2 {
+        assert_eq!(engine.commit_voice("提供一站是服务"), "提供一站是服务");
+        engine.note_selection_replace("一站是");
+        engine.commit(&cand_yizhanshi);
+    }
+    assert_eq!(engine.commit_voice("提供一站是服务"), "提供一站式服务");
+
+    for _ in 0..2 {
+        assert_eq!(engine.commit_voice("用Cloud写代码"), "用Cloud写代码");
+        engine.note_selection_replace("Cloud");
+        engine.commit(&english_candidate("Claude"));
+    }
+    assert_eq!(engine.commit_voice("用Cloud写代码"), "用Claude写代码");
+
+    for _ in 0..2 {
+        assert_eq!(engine.commit_voice("打开Kettle仓库"), "打开Kettle仓库");
+        engine.note_selection_replace("Kettle");
+        engine.set_input("GitHub");
+        assert_eq!(engine.take_raw(), "GitHub");
+    }
+    assert_eq!(engine.commit_voice("打开Kettle仓库"), "打开GitHub仓库");
+
+    let cand_meng = han_candidate("猛", &["meng"]);
+    for _ in 0..2 {
+        assert_eq!(engine.commit_voice("某人交易时最牛逼"), "某人交易时最牛逼");
+        engine.note_selection_replace("某");
+        engine.commit(&cand_meng);
+    }
+    assert_eq!(engine.commit_voice("某人交易时最牛逼"), "猛人交易时最牛逼");
+
+    let learned = rules_ref.lock().unwrap();
+    assert!(
+        learned
+            .iter()
+            .any(|(w, r, c)| w == "反攻" && r == "返工" && *c == 2)
+    );
+    assert!(
+        learned
+            .iter()
+            .any(|(w, r, c)| w == "一站是" && r == "一站式" && *c == 2)
+    );
+    assert!(
+        learned
+            .iter()
+            .any(|(w, r, c)| w == "Cloud" && r == "Claude" && *c == 2)
+    );
+    assert!(
+        learned
+            .iter()
+            .any(|(w, r, c)| w == "Kettle" && r == "GitHub" && *c == 2)
+    );
+    assert!(
+        learned
+            .iter()
+            .any(|(w, r, c)| w == "某人" && r == "猛人" && *c == 2)
+    );
+}
+
+#[test]
+fn zero_backspace_and_no_selection_never_mislearns_han_or_english() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    engine.commit_voice("用AI测试工具。");
+    engine.commit(&han_candidate("安装", &["an", "zhuang"]));
+
+    engine.commit_voice("又要反攻了");
+    engine.commit(&han_candidate("返工", &["fan", "gong"]));
+
+    engine.commit_voice("用Cloud写代码");
+    engine.commit(&english_candidate("Claude"));
+    engine.set_input("Claude");
+    assert_eq!(engine.take_raw(), "Claude");
+
+    assert!(
+        rules_ref.lock().unwrap().is_empty(),
+        "no backspace and no selection must never learn: {:?}",
+        rules_ref.lock().unwrap()
+    );
+}
+
+#[test]
+fn protected_two_letter_ai_never_learns_even_with_selection_or_delete() {
+    use crate::voice_calib::is_valid_learned_rule;
+
+    assert!(!is_valid_learned_rule("AI", "安装"));
+    assert!(!is_valid_learned_rule("ai", "Claude"));
+    assert!(!is_valid_learned_rule("OK", "OKX"));
+
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    engine.commit_voice("用AI测试工具");
+    engine.note_selection_replace("AI");
+    engine.commit(&han_candidate("安装", &["an", "zhuang"]));
+
+    engine.commit_voice("用AI测试工具");
+    engine.note_selection_replace("AI");
+    engine.set_input("Claude");
+    engine.take_raw();
+
+    engine.commit_voice("测试AI");
+    engine.note_backspace();
+    engine.note_backspace();
+    engine.commit(&han_candidate("安装", &["an", "zhuang"]));
+
+    assert!(
+        rules_ref.lock().unwrap().is_empty(),
+        "AI must never be learned as wrong: {:?}",
+        rules_ref.lock().unwrap()
+    );
+}
+
+#[test]
+fn english_mixed_single_char_near_and_symbol_trace_hygiene() {
+    let learner = MemoryVoiceLearner::default();
+    let rules_ref = learner.rules.clone();
+    let mut engine = Engine::new(test_dict())
+        .with_language_model(Box::new(MockLm))
+        .with_voice_learner(Box::new(learner));
+
+    engine.commit_voice("打开扣得。");
+    engine.note_backspace();
+    engine.note_backspace();
+    engine.note_backspace();
+    engine.set_input("Claude");
+    engine.take_raw();
+
+    engine.commit_voice("看黑线");
+    engine.note_backspace();
+    engine.note_backspace();
+    engine.set_input("K线");
+    engine.take_raw();
+
+    engine.commit_voice("打开悠悠远程");
+    for _ in 0..4 {
+        engine.note_backspace();
+    }
+    engine.set_input("UU远程");
+    engine.take_raw();
+
+    engine.commit_voice("某人交易时最牛逼");
+    engine.note_backspace();
+    engine.commit(&han_candidate("猛", &["meng"]));
+
+    engine.commit_voice("打开Cloud和梦人");
+    engine.note_selection_replace("Cloud");
+    let symbol = Candidate {
+        text: "😀".to_owned(),
+        kind: CandidateKind::Emoji,
+        syllables: Vec::new(),
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    engine.commit(&symbol);
+    engine.commit(&english_candidate("Claude"));
+    assert!(
+        !rules_ref
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(w, _, _)| w == "Cloud"),
+        "stale selection must be cleared after non-text commit"
+    );
+    engine.note_backspace();
+    engine.note_backspace();
+    engine.commit(&han_candidate("猛人", &["meng", "ren"]));
+
+    let learned = rules_ref.lock().unwrap();
+    assert!(learned.iter().any(|(w, r, _)| w == "扣得" && r == "Claude"));
+    assert!(learned.iter().any(|(w, r, _)| w == "黑线" && r == "K线"));
+    assert!(
+        learned
+            .iter()
+            .any(|(w, r, _)| w == "悠悠远程" && r == "UU远程")
+    );
+    assert!(learned.iter().any(|(w, r, _)| w == "某人" && r == "猛人"));
+    assert!(learned.iter().any(|(w, r, _)| w == "梦人" && r == "猛人"));
 }

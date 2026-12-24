@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
+use std::time::SystemTime;
 
 use qingjian_core::Language;
 use qingjian_core::storage::write_atomic_str;
@@ -55,10 +56,14 @@ struct State {
 
     in_flight_seq: Option<u64>,
 
+    in_flight_path: Option<PathBuf>,
+
+    last_written: HashMap<PathBuf, Option<SystemTime>>,
+
     worker_dead: bool,
 
     #[cfg(test)]
-    paused: bool,
+    paused: usize,
 }
 
 pub(super) struct PersistQueue {
@@ -83,9 +88,11 @@ impl PersistQueue {
                 jobs: HashMap::new(),
                 next_seq: 0,
                 in_flight_seq: None,
+                in_flight_path: None,
+                last_written: HashMap::new(),
                 worker_dead: false,
                 #[cfg(test)]
-                paused: false,
+                paused: 0,
             }),
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
@@ -174,16 +181,22 @@ impl PersistQueue {
                     .min()
                     .unwrap_or(seq),
             );
+            state.in_flight_path = Some(path.clone());
             let pending = std::mem::take(&mut state.order);
             let mut jobs = std::mem::take(&mut state.jobs);
             drop(state);
+            let mut written = Vec::with_capacity(pending.len() + 1);
             for pending_path in pending {
                 if let Some((pending_job, _, _)) = jobs.remove(&pending_path) {
                     execute_caught(&pending_path, pending_job);
+                    let mtime = file_mtime(&pending_path);
+                    written.push((pending_path, mtime));
                 }
             }
             execute_caught(&path, job);
-            complete(shared);
+            let mtime = file_mtime(&path);
+            written.push((path, mtime));
+            complete_batch(shared, written);
         } else if let Some((prior, _, last_seq)) = state.jobs.get_mut(&path) {
             merge(prior, job, snapshot);
             *last_seq = seq;
@@ -199,6 +212,33 @@ impl PersistQueue {
         let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
         let target = state.next_seq;
         self.wait_through(state, target);
+    }
+
+    pub(super) fn is_path_pending(&self, path: &Path) -> bool {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.jobs.contains_key(path) || state.in_flight_path.as_deref() == Some(path)
+    }
+
+    pub(super) fn last_written_mtime(&self, path: &Path) -> Option<SystemTime> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.last_written.get(path).copied().flatten()
+    }
+
+    pub(super) fn record_written(&self, path: PathBuf, mtime: Option<SystemTime>) {
+        let mut state = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.last_written.insert(path, mtime);
     }
 
     fn wait_through(&self, mut state: std::sync::MutexGuard<'_, State>, target: u64) {
@@ -237,7 +277,7 @@ impl PersistQueue {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        state.paused = true;
+        state.paused += 1;
         PauseGuard { queue: self }
     }
 }
@@ -256,8 +296,10 @@ impl Drop for PauseGuard<'_> {
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        state.paused = false;
-        self.queue.inner.work_cv.notify_one();
+        state.paused = state.paused.saturating_sub(1);
+        if state.paused == 0 {
+            self.queue.inner.work_cv.notify_one();
+        }
     }
 }
 
@@ -361,16 +403,44 @@ impl Drop for WorkerExit<'_> {
         let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.worker_dead = true;
         state.in_flight_seq = None;
+        state.in_flight_path = None;
         self.0.done_cv.notify_all();
     }
 }
 
-fn complete(shared: &Shared) {
-    shared
-        .state
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .in_flight_seq = None;
+pub(super) fn file_mtime(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+}
+
+pub(super) fn write_atomic_logged(path: &Path, content: &str) {
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        tracing::warn!(path = %path.display(), %error, "Failed to create directory for atomic persistence");
+        return;
+    }
+    if let Err(error) = write_atomic_str(path, content) {
+        tracing::warn!(path = %path.display(), %error, "Background atomic persistence failed");
+    }
+}
+
+fn complete(shared: &Shared, path: PathBuf, mtime: Option<SystemTime>) {
+    let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.last_written.insert(path, mtime);
+    state.in_flight_seq = None;
+    state.in_flight_path = None;
+    shared.done_cv.notify_all();
+}
+
+fn complete_batch(shared: &Shared, written: Vec<(PathBuf, Option<SystemTime>)>) {
+    let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+    for (path, mtime) in written {
+        state.last_written.insert(path, mtime);
+    }
+    state.in_flight_seq = None;
+    state.in_flight_path = None;
     shared.done_cv.notify_all();
 }
 
@@ -390,7 +460,7 @@ fn worker_loop(shared: &Shared) {
             let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 #[cfg(test)]
-                if state.paused {
+                if state.paused > 0 {
                     state = shared
                         .work_cv
                         .wait(state)
@@ -401,6 +471,7 @@ fn worker_loop(shared: &Shared) {
                     && let Some((job, first_seq, _)) = state.jobs.remove(&path)
                 {
                     state.in_flight_seq = Some(first_seq);
+                    state.in_flight_path = Some(path.clone());
                     shared.done_cv.notify_all();
                     break (path, job);
                 }
@@ -411,22 +482,15 @@ fn worker_loop(shared: &Shared) {
             }
         };
         execute_caught(&path, job);
-        complete(shared);
+        let mtime = file_mtime(&path);
+        complete(shared, path, mtime);
     }
 }
 
 fn execute_job(path: &Path, job: FileJob) {
     match job {
         FileJob::AtomicWrite(content) => {
-            if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty())
-                && let Err(error) = std::fs::create_dir_all(parent)
-            {
-                tracing::warn!(path = %path.display(), %error, "Failed to create directory for atomic persistence");
-                return;
-            }
-            if let Err(error) = write_atomic_str(path, &content) {
-                tracing::warn!(path = %path.display(), %error, "Background atomic persistence failed");
-            }
+            write_atomic_logged(path, &content);
         }
         FileJob::UsageAppend(lines, failed) => {
             if let Err(error) = usage_stats::append_raw(path, &lines) {

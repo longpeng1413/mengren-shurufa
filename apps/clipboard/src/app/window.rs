@@ -297,8 +297,7 @@ impl App for ClipboardApp {
                     if self.visible
                         && self.editing.is_none()
                         && !Arc::ptr_eq(&self.items, &rows)
-                        && (self.search.text(), self.filter)
-                            == (query.text.as_str(), query.filter)
+                        && (self.search.text(), self.filter) == (query.text.as_str(), query.filter)
                     {
                         self.accept_items(rows);
                         changed = true;
@@ -308,15 +307,14 @@ impl App for ClipboardApp {
                     if !self.visible
                         || self.editing.is_some()
                         || query.generation != self.query_generation
-                        || (self.search.text(), self.filter)
-                            != (query.text.as_str(), query.filter)
+                        || (self.search.text(), self.filter) != (query.text.as_str(), query.filter)
                     {
                         continue;
                     }
                     tracing::warn!("Clipboard cache query failed; reading synchronously");
-                    let result = self
-                        .store
-                        .search(self.search.text(), self.filter, super::SHOWN_ITEMS);
+                    let result =
+                        self.store
+                            .search(self.search.text(), self.filter, super::SHOWN_ITEMS);
                     changed |= self.accept_search(result);
                 }
                 Ok(super::cache::Result::Assets {

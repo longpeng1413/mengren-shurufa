@@ -1,11 +1,7 @@
-//! 一段识别的后台线程：先拿到（必要时加载）识别器；
-//! 非自回归模型（SenseVoice）每隔 [`PARTIAL_EVERY`] 重识别出中间结果，
-//! 自回归模型（Qwen3-ASR）取消短句抢跑预览，整句直出或满 7s 大停顿/超长切段后增量发 `Partial`。
-
 use std::ffi::CString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use qingjian_core::TranscriptEvent;
@@ -15,7 +11,7 @@ use super::segmenter::{
     Segmenter, has_any_sound, has_tail_speech, normalize_low_gain, trim_edge_silence,
 };
 use crate::recognizer::Recognizer;
-use crate::{OfflineConfig, shared};
+use crate::{OfflineConfig, OfflineError, shared};
 
 pub fn run(
     config: OfflineConfig,
@@ -40,6 +36,10 @@ pub fn run(
             return;
         }
     };
+    if cancelled.load(Ordering::Relaxed) {
+        drop(recognizer);
+        return;
+    }
     let hotwords: Vec<String> = hotwords_csv
         .as_deref()
         .and_then(|c| c.to_str().ok())
@@ -66,6 +66,76 @@ pub fn run(
     // 先续命再释放识别器引用，避免长录音结束瞬间 strong_count == 1 被 reaper 误卸载。
     shared::touch();
     drop(recognizer);
+}
+
+pub(crate) fn transcribe_blocking(
+    config: &OfflineConfig,
+    sample_rate: u32,
+    samples: &[i16],
+    hotwords: &[String],
+) -> Result<String, OfflineError> {
+    crate::recognizer::validate_sample_rate(sample_rate)?;
+    if samples.is_empty() {
+        return Ok(String::new());
+    }
+    let recognizer = shared::acquire(config)?;
+    let kind = config.model.kind();
+    let result = transcribe_with_decoder(
+        &*recognizer,
+        kind.is_autoregressive(),
+        kind.supports_hotwords(),
+        sample_rate,
+        samples,
+        hotwords,
+    );
+    shared::touch();
+    drop(recognizer);
+    result
+}
+
+fn prepare_hotwords(
+    supports_hotwords: bool,
+    hotwords: &[String],
+) -> (Option<CString>, Vec<String>) {
+    if !supports_hotwords {
+        return (None, Vec::new());
+    }
+    let cleaned: Vec<String> = hotwords
+        .iter()
+        .map(|w| w.replace([',', '\0', '\r', '\n'], "").trim().to_owned())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return (None, Vec::new());
+    }
+    match CString::new(cleaned.join(",")) {
+        Ok(csv) => (Some(csv), cleaned),
+        Err(_) => (None, Vec::new()),
+    }
+}
+
+fn transcribe_with_decoder<D: Decoder>(
+    recognizer: &D,
+    autoregressive: bool,
+    supports_hotwords: bool,
+    sample_rate: u32,
+    samples: &[i16],
+    hotwords: &[String],
+) -> Result<String, OfflineError> {
+    let (hotwords_csv, cleaned_hotwords) = prepare_hotwords(supports_hotwords, hotwords);
+    let (events, _rx) = mpsc::channel();
+    let mut session = Session {
+        recognizer,
+        hotwords_csv,
+        hotwords: cleaned_hotwords,
+        autoregressive,
+        audio: Segmenter::new(sample_rate),
+        events,
+        last_partial: String::new(),
+        decoded_samples: 0,
+        decoded_at: Instant::now(),
+    };
+    session.transcribe_all(samples)
 }
 
 trait Decoder {
@@ -101,10 +171,8 @@ struct Session<'a, D: Decoder> {
 
     events: Sender<TranscriptEvent>,
 
-    /// 上次交回的中间结果，没变就不重复交。
     last_partial: String,
 
-    /// 上次识别时当前段有多少采样；没新录音就不重识别。
     decoded_samples: usize,
 
     decoded_at: Instant,
@@ -124,7 +192,6 @@ impl<D: Decoder> Session<'_, D> {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return,
             }
-            // 加载模型或识别期间攒下的录音一次收完
             while let Ok(command) = commands.try_recv() {
                 finished |= self.apply(command);
             }
@@ -213,7 +280,6 @@ impl<D: Decoder> Session<'_, D> {
         true
     }
 
-    /// 收一条指令，回是不是说完了。
     fn apply(&mut self, command: Command) -> bool {
         match command {
             Command::Audio(samples) => {
@@ -224,7 +290,6 @@ impl<D: Decoder> Session<'_, D> {
         }
     }
 
-    /// 仅非自回归模型出定时预览，返回 `false` 表示事件接收端已断开可立即退出。
     fn partial(&mut self, cancelled: &AtomicBool) -> bool {
         if self.autoregressive {
             return true;
@@ -251,16 +316,11 @@ impl<D: Decoder> Session<'_, D> {
         true
     }
 
-    /// 识别一块；取消或出错时回 `None`（这段到此为止）。
     fn decode(&self, samples: &[f32], cancelled: &AtomicBool) -> Option<String> {
         if cancelled.load(Ordering::Relaxed) {
             return None;
         }
-        let rate = self.audio.sample_rate();
-        if self.autoregressive && !has_any_sound(samples, rate) {
-            return Some(String::new());
-        }
-        match self.decode_prepared(samples, true, cancelled) {
+        match self.decode_checked(samples, cancelled) {
             Ok(text) => Some(text),
             Err(error) => {
                 tracing::warn!(%error, "offline decode failed");
@@ -272,8 +332,56 @@ impl<D: Decoder> Session<'_, D> {
         }
     }
 
-    /// 自回归模型先裁剪首尾静音，再按需低增益归一化；
-    /// 仅在 `allow_retry` 为真且未取消时，检测到热词回声幻觉后立即无热词重试挽回原话。
+    fn decode_checked(
+        &self,
+        samples: &[f32],
+        cancelled: &AtomicBool,
+    ) -> Result<String, OfflineError> {
+        let rate = self.audio.sample_rate();
+        if self.autoregressive && !has_any_sound(samples, rate) {
+            return Ok(String::new());
+        }
+        self.decode_prepared(samples, true, cancelled)
+    }
+
+    fn transcribe_all(&mut self, samples: &[i16]) -> Result<String, OfflineError> {
+        let cancelled = AtomicBool::new(false);
+        let chunk_len = (self.audio.sample_rate() as usize / 10).max(1);
+        for chunk in samples.chunks(chunk_len) {
+            self.audio.push(chunk);
+            loop {
+                let cut = if self.autoregressive {
+                    self.audio.split_on_pause()
+                } else {
+                    self.audio.split_off()
+                };
+                let Some(cut) = cut else {
+                    break;
+                };
+                let text = self.decode_checked(&cut.samples, &cancelled)?;
+                self.audio.append_done_with_cut(&text, cut.kind);
+            }
+        }
+        let current = self.audio.current().to_vec();
+        let rate = self.audio.sample_rate();
+        if matches!(
+            reuse_partial_on_finish(
+                self.autoregressive,
+                self.audio.has_done(),
+                &current,
+                rate,
+                self.audio.speech_peak(),
+                0,
+                "",
+            ),
+            Some(ReuseKind::DoneOnly)
+        ) {
+            return Ok(self.audio.text_with(""));
+        }
+        let tail = self.decode_checked(&current, &cancelled)?;
+        Ok(self.audio.text_with(&tail))
+    }
+
     fn decode_prepared(
         &self,
         samples: &[f32],
@@ -421,7 +529,6 @@ fn is_hotword_echo(text: &str, audio_secs: f32, hotwords: &[String]) -> bool {
         && (chars > max_reasonable || audio_secs <= 2.5 || prefix_echo)
 }
 
-/// 非自回归模型（SenseVoice）说话途中重识别间隔。
 const PARTIAL_EVERY: Duration = Duration::from_millis(450);
 
 /// 自回归模型（Qwen3-ASR）轮询间隔：及时捕捉 900ms 停顿切句，利用换气间隙提前算出前段。
@@ -470,3 +577,108 @@ fn reuse_partial_on_finish(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod blocking_tests {
+    use std::ffi::CStr;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{Decoder, transcribe_with_decoder};
+    use crate::OfflineError;
+    use crate::transcriber::segmenter::AUTOREGRESSIVE_MAX_SEGMENT;
+
+    struct ScriptedDecoder {
+        calls: AtomicUsize,
+        hotwords_seen: Mutex<Vec<Option<String>>>,
+        replies: Mutex<Vec<String>>,
+    }
+
+    impl ScriptedDecoder {
+        fn new(replies: &[&str]) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                hotwords_seen: Mutex::new(Vec::new()),
+                replies: Mutex::new(replies.iter().map(|s| (*s).to_owned()).collect()),
+            }
+        }
+    }
+
+    impl Decoder for ScriptedDecoder {
+        fn decode_with_hotwords(
+            &self,
+            _sample_rate: u32,
+            _samples: &[f32],
+            hotwords_csv: Option<&CStr>,
+        ) -> Result<String, OfflineError> {
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.hotwords_seen.lock().unwrap().push(
+                hotwords_csv
+                    .and_then(|c| c.to_str().ok())
+                    .map(str::to_owned),
+            );
+            let replies = self.replies.lock().unwrap();
+            Ok(replies
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| replies.last().cloned().unwrap_or_default()))
+        }
+    }
+
+    #[test]
+    fn blocking_transcribe_recovers_hotword_echo_and_joins_forced_segments() {
+        let hotwords = vec![
+            "币安".to_owned(),
+            "OKX".to_owned(),
+            "UU远程".to_owned(),
+            "猛人交易".to_owned(),
+            "Claude".to_owned(),
+        ];
+
+        let silent_decoder = ScriptedDecoder::new(&["不应该解码"]);
+        let silent = transcribe_with_decoder(
+            &silent_decoder,
+            true,
+            true,
+            1_000,
+            &vec![0i16; 1_500],
+            &hotwords,
+        )
+        .unwrap();
+        assert!(silent.is_empty());
+        assert_eq!(silent_decoder.calls.load(Ordering::SeqCst), 0);
+
+        let echo_decoder = ScriptedDecoder::new(&[
+            "币安，OKX，UU远程，猛人交易，Claude。",
+            "帮我打开自定义短语设置。",
+        ]);
+        let recovered = transcribe_with_decoder(
+            &echo_decoder,
+            true,
+            true,
+            1_000,
+            &vec![8_000i16; 1_500],
+            &hotwords,
+        )
+        .unwrap();
+        assert_eq!(recovered, "帮我打开自定义短语设置。");
+        assert_eq!(echo_decoder.calls.load(Ordering::SeqCst), 2);
+        let seen = echo_decoder.hotwords_seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![Some("币安,OKX,UU远程,猛人交易,Claude".to_owned()), None]
+        );
+
+        let rate = 100usize;
+        let total = AUTOREGRESSIVE_MAX_SEGMENT * rate + 50;
+        let quiet_at = (AUTOREGRESSIVE_MAX_SEGMENT - 2) * rate;
+        let mut speech = vec![8_000i16; total];
+        speech[quiet_at..quiet_at + 10].fill(0);
+        let join_decoder =
+            ScriptedDecoder::new(&["爱喝自制的刘奶奶榴莲牛奶的。", "骨质疏松症患者。"]);
+        let joined =
+            transcribe_with_decoder(&join_decoder, true, false, rate as u32, &speech, &hotwords)
+                .unwrap();
+        assert_eq!(joined, "爱喝自制的刘奶奶榴莲牛奶的骨质疏松症患者。");
+    }
+}

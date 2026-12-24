@@ -6,6 +6,7 @@
 //! 低级鼠标 / 键盘钩子（[`crate::hotkey`]）只把左键按下、松开转发给图标线程，别的键与滚轮让图标收起；
 //! 认手势、看窗口、画图标都在图标线程上做，钩子回调里不碰别的窗口，免得拖慢全系统的输入。
 
+mod gate;
 mod gesture;
 mod hover;
 mod icon;
@@ -23,7 +24,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_RBUTTONDOWN, WM_XBUTTONDOWN,
 };
 
-/// 划词翻译开着没有。
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 static PRIVATE: AtomicBool = AtomicBool::new(false);
@@ -31,7 +31,7 @@ static PRIVATE: AtomicBool = AtomicBool::new(false);
 pub(crate) fn set_private(private: bool) {
     if PRIVATE.swap(private, Ordering::AcqRel) != private && private {
         hide();
-        watch::close_ctrl_card();
+        watch::invalidate(true);
     }
 }
 
@@ -39,7 +39,6 @@ pub(crate) fn is_private() -> bool {
     PRIVATE.load(Ordering::Acquire)
 }
 
-/// 图标正显示着。
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 
 /// 图标窗口的句柄；图标线程没起来时为 0。
@@ -47,9 +46,6 @@ static ICON: AtomicIsize = AtomicIsize::new(0);
 
 /// 悬停取词方式（[`hover_code`] 的编码）：图标线程起来时按它开定时器，免得启动时发的消息落空。
 static HOVER: AtomicUsize = AtomicUsize::new(0);
-
-/// 按住 Ctrl 期间按过别的键（Ctrl+C 这类快捷键）：这次按 Ctrl 不算悬停取词。松开 Ctrl 时清掉。
-static OTHER_KEY: AtomicBool = AtomicBool::new(false);
 
 /// 起图标线程（进程启动时一次）；开关关着时线程闲着不占什么。
 pub fn start() {
@@ -67,11 +63,12 @@ pub fn set_enabled(on: bool) {
 /// 配置热加载时由钩子配置调：告诉图标线程悬停取词开没开、用哪种方式。
 pub fn set_hover(mode: HoverMode) {
     let code = hover_code(mode);
-    HOVER.store(code, Ordering::Release);
+    if HOVER.swap(code, Ordering::AcqRel) != code {
+        watch::invalidate(true);
+    }
     post(icon::MSG_HOVER, code, 0);
 }
 
-/// 悬停方式与消息参数互转。
 fn hover_code(mode: HoverMode) -> usize {
     match mode {
         HoverMode::Off => 0,
@@ -88,17 +85,28 @@ fn hover_mode(code: usize) -> HoverMode {
     }
 }
 
-/// 键盘钩子：按了键就收起图标；按的不是 Ctrl 就记下，这次按 Ctrl 不算悬停取词。
-pub fn key(vk: u32) {
-    if !matches!(vk, 0x11 | 0xA2 | 0xA3) {
-        OTHER_KEY.store(true, Ordering::Release);
-        watch::close_ctrl_card();
-    }
+pub fn on_key_down(vk: u32) {
+    watch::on_key_down(vk);
     hide();
+}
+
+pub fn on_key_up(vk: u32) {
+    watch::on_key_up(vk);
 }
 
 /// 鼠标钩子：左键按下 / 松开交给图标线程认手势，别的键与滚轮收起图标。`time` 是系统给的毫秒时间。
 pub fn mouse(message: u32, x: i32, y: i32, time: u32) {
+    if matches!(
+        message,
+        WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_XBUTTONDOWN
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+    ) {
+        watch::on_mouse_activity();
+    }
     if !ENABLED.load(Ordering::Acquire) {
         return;
     }
@@ -128,7 +136,6 @@ fn pack(x: i32, y: i32) -> isize {
     ((y as i16 as u16 as isize) << 16) | (x as i16 as u16 as isize)
 }
 
-/// [`pack`] 的反操作。
 fn unpack(l: isize) -> (i32, i32) {
     (
         i32::from(l as u16 as i16),

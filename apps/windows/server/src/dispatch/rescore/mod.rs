@@ -127,21 +127,32 @@ impl Router {
 
     /// DLL 送来聚焦会话的光标前文：给 Engine 当前文，缓存里按旧前文记的「要打分的」作废，重新攒一次并重新计时。
     /// 组句已经结束 / 不是聚焦会话的丢掉。
-    pub(super) fn set_surrounding(&mut self, session: SessionId, text: String) {
-        if self.is_private()
-            || self.focused != Some(session)
-            || self.engine.composition().is_empty()
+    pub(super) fn set_surrounding(
+        &mut self,
+        session: SessionId,
+        text: String,
+        selected: Option<String>,
+    ) {
+        let session_private = self.sessions.get(&session).is_some_and(|info| info.private);
+        if self.is_private() || session_private {
+            return;
+        }
+        let owns_focus = self.focused == Some(session)
+            || (self.focused.is_none() && self.sessions.contains_key(&session));
+        if let Some(sel) = selected.as_deref().filter(|s| !s.is_empty())
+            && owns_focus
         {
+            self.engine.note_selection_replace(sel);
+        }
+        if self.focused != Some(session) || self.engine.composition().is_empty() {
             return;
         }
         self.surrounding_before = text.clone();
         self.engine
             .set_rescoring_context((!text.is_empty()).then_some(text));
         if matches!(self.composed, Some(Composed::Candidates { .. })) {
-            // 查一次只为按新前文重新记下要打分的文本，候选顺序此刻不变
             let _ = self.engine.query();
             self.schedule_rescoring();
-            // 云联想也在等这份前文：带着新上下文重发，作废在飞的空上下文请求（worker 端有防抖）
             self.refresh_prediction();
         }
     }
@@ -180,6 +191,9 @@ impl Router {
         self.advance_translator_window();
         self.advance_in_place();
         self.poll_config_reload();
+        if self.last_flush.elapsed() >= super::LEARNING_FLUSH_INTERVAL {
+            self.flush_learning();
+        }
     }
 
     /// 防抖到点就发请求；在等结果就收一次，收到了重查并重画当前页。

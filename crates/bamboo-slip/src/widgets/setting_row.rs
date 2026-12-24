@@ -19,6 +19,8 @@ const SPOTLIGHT_FADE: Duration = Duration::from_millis(700);
 pub struct SettingRow<'a> {
     title: &'a str,
 
+    id: Option<&'a str>,
+
     detail: Option<&'a str>,
 
     info: Option<&'a str>,
@@ -37,6 +39,7 @@ impl<'a> SettingRow<'a> {
     pub fn new(title: &'a str) -> Self {
         Self {
             title,
+            id: None,
             detail: None,
             info: None,
             control: None,
@@ -44,6 +47,11 @@ impl<'a> SettingRow<'a> {
             stacked: false,
             keywords: &[],
         }
+    }
+
+    pub fn id(mut self, id: &'a str) -> Self {
+        self.id = Some(id);
+        self
     }
 
     /// 标题下面一行次要色的说明；能不写就不写。
@@ -90,7 +98,8 @@ impl<'a> SettingRow<'a> {
 
     /// 行登记成可搜索项（标题与 ⓘ 全文），key 由标题派生；应用醒目标出它时铺一层底色。
     pub fn build<M>(self, ui: &mut Ui<M>, theme: &WidgetTheme) -> Result<NodeId, RenderError> {
-        let key = ui.key(("row", self.title));
+        let id = self.id.unwrap_or(self.title);
+        let key = ui.key(("row", id));
         let owned: Vec<NodeId> = self.control.iter().chain(&self.below).copied().collect();
         ui.searchable(key, (self.title, self.info), &owned, self.keywords);
         let spot = spotlight(ui, theme, key, (-2.0, 8.0))?;
@@ -98,7 +107,7 @@ impl<'a> SettingRow<'a> {
         let mut title = label(ui, theme, self.title, theme.font.size, 500, colors.text)?;
         if let Some(text) = self.info {
             let link = ui.info_link(self.title);
-            let mark = info_with_link(ui, theme, ("info", self.title), text, link)?;
+            let mark = info_with_link(ui, theme, ("info", id), text, link)?;
             title = ui.scene().node(
                 Style {
                     align_items: AlignItems::CENTER,
@@ -221,4 +230,64 @@ pub(super) fn spotlight<M>(
     )?;
     ui.fade(node, key.child("spot"), SPOTLIGHT_FADE, Easing::Ease);
     Ok(node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SettingRow;
+    use crate::fonts::FontLibrary;
+    use crate::scene::Visual;
+    use crate::text::TextPainter;
+    use crate::ui::{Interaction, Ui};
+    use crate::widgets::{WidgetColors, WidgetTheme};
+    use taffy::Style;
+
+    #[test]
+    fn setting_row_id_avoids_duplicate_keys_and_resets_per_frame() {
+        let mut interaction = Interaction::<()>::new();
+        let theme = WidgetTheme::new(WidgetColors::LIGHT, 1.0);
+        let mut text = TextPainter::new(FontLibrary::system("zh-CN").unwrap());
+
+        let mut ui = Ui::new(&interaction);
+        let a = SettingRow::new("相同标题")
+            .info("说明一")
+            .build(&mut ui, &theme)
+            .unwrap();
+        let b = SettingRow::new("相同标题")
+            .info("说明二")
+            .build(&mut ui, &theme)
+            .unwrap();
+        let root = ui
+            .scene()
+            .node(Style::default(), Visual::Group, &[a, b])
+            .unwrap();
+        assert_eq!(ui.take_searchables().len(), 2);
+        let (mut scene, elements) = ui.finish();
+        scene.layout(root, &mut text).unwrap();
+        interaction.attach(&scene, root, elements).unwrap();
+        assert_eq!(interaction.duplicate_key_count(), 2);
+        assert_eq!(Ui::new(&interaction).duplicate_key_count(), 2);
+
+        let mut ui = Ui::new(&interaction);
+        let a = SettingRow::new("相同标题")
+            .id("row-a")
+            .info("说明一")
+            .build(&mut ui, &theme)
+            .unwrap();
+        let b = SettingRow::new("相同标题")
+            .id("row-b")
+            .info("说明二")
+            .build(&mut ui, &theme)
+            .unwrap();
+        let root = ui
+            .scene()
+            .node(Style::default(), Visual::Group, &[a, b])
+            .unwrap();
+        assert_eq!(ui.take_searchables().len(), 2);
+        let (mut scene, elements) = ui.finish();
+        scene.layout(root, &mut text).unwrap();
+        interaction.attach(&scene, root, elements).unwrap();
+        assert_eq!(interaction.duplicate_key_count(), 0);
+        assert_eq!(Ui::new(&interaction).duplicate_key_count(), 0);
+    }
 }

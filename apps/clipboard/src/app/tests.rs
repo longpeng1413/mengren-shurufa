@@ -202,3 +202,28 @@ fn disconnected_cache_worker_waits_before_respawning() {
     drop(app);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn reconnect_signal_debounces_burst_and_allows_after_two_seconds() {
+    use std::time::{Duration, Instant};
+
+    let mut app = app_with_memory_store();
+    let (tx, rx) = mpsc::channel();
+    app.signals = Some(rx);
+    for _ in 0..4 {
+        tx.send(system::Signal::Reconnect).unwrap();
+    }
+    assert!(app.wake());
+    assert_eq!(app.reconnect_count, 1);
+
+    let first_at = app.last_reconnect_at.unwrap();
+    assert!(!app.try_reconnect_at(first_at + Duration::from_millis(1999)));
+    assert!(app.try_reconnect_at(first_at + Duration::from_secs(2)));
+    assert!(!app.try_reconnect_at(first_at + Duration::from_secs(2) + Duration::from_millis(50)));
+
+    app.last_reconnect_at = Instant::now().checked_sub(Duration::from_secs(3));
+    tx.send(system::Signal::Reconnect).unwrap();
+    tx.send(system::Signal::Reconnect).unwrap();
+    assert!(app.wake());
+    assert_eq!(app.reconnect_count, 2);
+}

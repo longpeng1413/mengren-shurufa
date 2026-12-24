@@ -34,6 +34,14 @@ impl RelayStream {
             unread: std::io::Cursor::new(Vec::new()),
         })
     }
+
+    pub(crate) fn read_timeout(&self) -> std::io::Result<Option<Duration>> {
+        self.socket.get_ref().tcp().read_timeout()
+    }
+
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.socket.get_ref().tcp().set_read_timeout(timeout)
+    }
 }
 
 impl Read for RelayStream {

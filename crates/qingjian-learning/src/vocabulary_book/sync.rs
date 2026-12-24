@@ -32,7 +32,11 @@ pub(super) struct DiskVocabState {
     pub(super) external_updated: bool,
 }
 
-pub(super) fn apply_op(entries: &mut BTreeMap<Key, VocabularyEntry>, dirty: &mut bool, op: VocabOp) {
+pub(super) fn apply_op(
+    entries: &mut BTreeMap<Key, VocabularyEntry>,
+    dirty: &mut bool,
+    op: VocabOp,
+) {
     match op {
         VocabOp::Exposure(k, date) => {
             *dirty = true;

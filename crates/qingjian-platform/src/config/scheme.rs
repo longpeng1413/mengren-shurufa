@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn the_old_wubi_spelling_means_turn_the_pinyin_side_off() {
-        // 2026-09-16 之前五笔是 `scheme = "wubi86"`，那时它是一个单选的方案
+        // 旧版配置里五笔曾用单选拼写 scheme = "wubi86"
         assert_eq!("wubi86".parse::<Scheme>(), Ok(Scheme::Off));
         assert_eq!("wubi".parse::<Scheme>(), Ok(Scheme::Off));
         assert!(!Scheme::Off.is_on());

@@ -6,8 +6,12 @@ import android.content.Context
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import app.qingjian.inputmethod.core.AppLog
 import app.qingjian.inputmethod.core.Native
 import app.qingjian.inputmethod.core.store.ClipboardStore
+import app.qingjian.inputmethod.settings.FlickSymbolsSnapshot
+import app.qingjian.inputmethod.settings.FlickSymbolsStore
+import app.qingjian.inputmethod.settings.FlickSymbolsSyncSummary
 import app.qingjian.inputmethod.settings.Settings
 import kotlin.concurrent.thread
 import org.json.JSONObject
@@ -25,7 +29,7 @@ object ClipboardSync {
     const val KEY_NEON = "clipboard_sync_neon"
     const val KEY_DEVICE_NAME = "clipboard_device_name"
 
-    private const val POLL_MILLIS = 200
+    private const val POLL_MILLIS = 5_000
 
     /** 界面的监听：霓虹灯和设备页。主线程回调。 */
     interface Listener {
@@ -102,7 +106,22 @@ object ClipboardSync {
         return JSONObject().put("enabled", prefs.getBoolean(KEY_RELAY_ENABLED, false)).put("url", prefs.getString(KEY_RELAY_URL, "").orEmpty()).put("token", token).toString()
     }
 
+    private fun seedFlickSymbols(context: Context) {
+        val local = FlickSymbolsStore.loadLocal(context)
+        val updatedJson = runCatching {
+            Native.clipboardSyncSeedFlickSymbols(
+                ClipboardStore.userDir(context),
+                FlickSymbolsStore.toJson(local),
+            )
+        }.onFailure {
+            AppLog.warn("clipboardSyncSeedFlickSymbols failed: ${it.javaClass.simpleName}")
+        }.getOrNull() ?: return
+        val remote = FlickSymbolsStore.fromJson(updatedJson) ?: return
+        FlickSymbolsStore.applyRemoteSnapshot(context, remote)
+    }
+
     private fun start(context: Context) {
+        seedFlickSymbols(context)
         val limit = Settings.load(context).clipboardLimit
         val started = runCatching {
             Native.clipboardSyncStart(ClipboardStore.userDir(context), deviceName(context), Build.MODEL.orEmpty(), limit, relayConfig(context))
@@ -146,7 +165,6 @@ object ClipboardSync {
         }
     }
 
-    /** 本机内容变了。 */
     fun changed() {
         if (running) {
             runCatching { Native.clipboardSyncChanged() }
@@ -154,12 +172,40 @@ object ClipboardSync {
         }
     }
 
-    /** 本机自定义短语变了。 */
     fun phrasesChanged() {
         if (running) {
             runCatching { Native.clipboardSyncPhrasesChanged() }
                 .onFailure { app.qingjian.inputmethod.core.AppLog.warn("clipboardSyncPhrasesChanged failed: ${it.javaClass.simpleName}") }
         }
+    }
+
+    fun publishFlickSymbols(context: Context, snapshot: FlickSymbolsSnapshot): Boolean {
+        val appContext = context.applicationContext
+        if (enabled(appContext)) apply(appContext)
+        return runCatching {
+            Native.clipboardSyncUpdateFlickSymbols(
+                ClipboardStore.userDir(appContext),
+                FlickSymbolsStore.toJson(snapshot),
+            )
+        }.onFailure {
+            AppLog.warn("clipboardSyncUpdateFlickSymbols failed: ${it.javaClass.simpleName}")
+        }.getOrDefault(false)
+    }
+
+    fun syncFlickSymbolsNow(context: Context): FlickSymbolsSyncSummary? {
+        val appContext = context.applicationContext
+        if (!enabled(appContext)) return null
+        apply(appContext)
+        if (!running) return null
+        val json = runCatching { Native.clipboardSyncSyncFlickSymbolsNow() }
+            .onFailure {
+                AppLog.warn("clipboardSyncSyncFlickSymbolsNow failed: ${it.javaClass.simpleName}")
+            }.getOrNull() ?: return null
+        val summary = FlickSymbolsStore.parseSyncSummary(json) ?: return null
+        if (summary.updatedLocal && summary.snapshot != null) {
+            FlickSymbolsStore.applyRemoteSnapshot(appContext, summary.snapshot)
+        }
+        return summary
     }
 
     /** 切回前台或弹出键盘时主动唤醒双向同步。 */
@@ -198,6 +244,9 @@ object ClipboardSync {
             val json = runCatching { Native.clipboardSyncPoll(POLL_MILLIS) }.getOrNull() ?: continue
             val event = runCatching { JSONObject(json) }.getOrNull() ?: continue
             val type = event.optString("type")
+            if (type == "flick_symbols") {
+                FlickSymbolsStore.fromJson(json)?.let { FlickSymbolsStore.applyRemoteSnapshot(context, it) }
+            }
             if (type == "finished" && !event.isNull("text")) putOnClipboard(context, event.getString("text"), self)
             if (type == "finished" && !event.isNull("image")) {
                 val uri = app.qingjian.inputmethod.clipboard.ClipboardImageProvider.uriOf(event.getString("image"))
@@ -210,7 +259,6 @@ object ClipboardSync {
                 }
             }
             main.post {
-                // 重启服务之后丢弃旧 poller 已投递的回调，避免迟到事件污染当前状态。
                 if (!running || poller !== self) return@post
                 if (type == "private_started") privateDeliveries.clear()
                 if (type == "private_delivery") {

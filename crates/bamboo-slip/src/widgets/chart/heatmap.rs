@@ -68,6 +68,31 @@ impl Heatmap {
         ((width - ROW_LABEL_WIDTH + GAP) / columns - GAP).max(4.0)
     }
 
+    pub fn cell_center(
+        rect: (f32, f32, f32, f32),
+        scale: f32,
+        columns: usize,
+        rows: usize,
+        column: usize,
+        row: usize,
+    ) -> Option<(f32, f32)> {
+        if columns == 0 || rows == 0 || column >= columns || row >= rows {
+            return None;
+        }
+        let left = ROW_LABEL_WIDTH * scale;
+        let top = COLUMN_LABEL_HEIGHT * scale;
+        let gap = GAP * scale;
+        let step = (rect.2 - left + gap) / columns as f32;
+        let cell = step - gap;
+        if cell <= 0.0 {
+            return None;
+        }
+        Some((
+            rect.0 + left + column as f32 * step + cell / 2.0,
+            rect.1 + top + row as f32 * step + cell / 2.0,
+        ))
+    }
+
     pub fn build<M>(
         self,
         ui: &mut Ui<M>,
@@ -319,6 +344,39 @@ mod tests {
         assert_eq!(grid.hit((25.9, 18.0)), None);
         assert_eq!(grid.hit((37.0, 29.0)), Some((1, 1)));
         assert_eq!(grid.hit((26.0 + 53.0 * 11.0, 18.0)), None);
+    }
+
+    #[test]
+    fn cell_center_hits_target_cells_and_rejects_out_of_bounds() {
+        for scale in [1.0_f32, 2.0_f32] {
+            let cell = 8.0 * scale;
+            let gap = super::GAP * scale;
+            let step = cell + gap;
+            let left = super::ROW_LABEL_WIDTH * scale;
+            let top = super::COLUMN_LABEL_HEIGHT * scale;
+            let (width, height) = content_size(left, top, step, gap, 53, 7);
+            let rect = (120.0, 64.0, width, height);
+            let grid = GridGeometry {
+                cell,
+                step,
+                left,
+                top,
+                rows: 7,
+                columns: 53,
+            };
+            for (column, row) in [(0, 0), (50, 2), (52, 6)] {
+                let (x, y) = super::Heatmap::cell_center(rect, scale, 53, 7, column, row).unwrap();
+                assert_eq!(grid.hit((x - rect.0, y - rect.1)), Some((column, row)));
+            }
+            assert_eq!(super::Heatmap::cell_center(rect, scale, 0, 7, 0, 0), None);
+            assert_eq!(super::Heatmap::cell_center(rect, scale, 53, 0, 0, 0), None);
+            assert_eq!(super::Heatmap::cell_center(rect, scale, 53, 7, 53, 0), None);
+            assert_eq!(super::Heatmap::cell_center(rect, scale, 53, 7, 0, 7), None);
+            assert_eq!(
+                super::Heatmap::cell_center((0.0, 0.0, left, height), scale, 53, 7, 0, 0),
+                None
+            );
+        }
     }
 
     struct MapApp {

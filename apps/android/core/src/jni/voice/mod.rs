@@ -76,6 +76,23 @@ pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceWarmup<'lo
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceTrimMemory<'local>(
+    _env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    urgent: jboolean,
+    min_idle_ms: jlong,
+) -> jboolean {
+    crate::jni::jni_guard(|| {
+        let min_idle = u64::try_from(min_idle_ms).unwrap_or(0);
+        if crate::voice::trim_offline_memory(urgent != JNI_FALSE, min_idle) {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_app_qingjian_inputmethod_core_Native_voiceStart<'local>(
     _env: JNIEnv<'local>,
     _this: JObject<'local>,
@@ -162,6 +179,7 @@ fn settings_of(env: &mut JNIEnv<'_>, settings: &JString<'_>) -> Option<VoiceSett
     let json = env.get_string(settings).map(String::from).ok()?;
     let settings: VoiceSettings = serde_json::from_str(&json).ok()?;
     qingjian_core::log_secrets::register(&settings.api_key);
+    qingjian_core::log_secrets::register(&settings.gemini_api_key);
     Some(settings)
 }
 

@@ -12,11 +12,12 @@ use super::super::round::{Watcher, peer_name, remember_new_ip};
 use super::super::state::{Shared, now_millis};
 use super::super::{device_id_of, lock};
 use super::{
-    FRAME_ACK, FRAME_FULL_SYNC_REQ, FRAME_FULL_SYNC_WANT, FRAME_METADATA, FRAME_PHRASES_DATA,
-    FRAME_PHRASES_DIGEST, FRAME_PHRASES_V2_DATA, FRAME_PHRASES_V2_DIGEST, FRAME_PHRASES_V2_WANT,
-    FRAME_PHRASES_WANT, FRAME_PING, FRAME_PONG, FRAME_PRIVATE, FRAME_PRIVATE_ACK, FRAME_PULL_REQ,
-    FRAME_RECORD, FRAME_VOICE_ACK, FRAME_VOICE_TEXT, MAX_VOICE_TEXT_BYTES, PeerCmd, secret_id_of,
-    stamps_digest, tagged,
+    FRAME_ACK, FRAME_FLICK_SYMBOLS_ACK, FRAME_FLICK_SYMBOLS_SYNC, FRAME_FULL_SYNC_REQ,
+    FRAME_FULL_SYNC_WANT, FRAME_METADATA, FRAME_PHRASES_DATA, FRAME_PHRASES_DIGEST,
+    FRAME_PHRASES_V2_DATA, FRAME_PHRASES_V2_DIGEST, FRAME_PHRASES_V2_WANT, FRAME_PHRASES_WANT,
+    FRAME_PING, FRAME_PONG, FRAME_PRIVATE, FRAME_PRIVATE_ACK, FRAME_PULL_REQ, FRAME_RECORD,
+    FRAME_VOICE_ACK, FRAME_VOICE_ASR_REQ, FRAME_VOICE_ASR_RESP, FRAME_VOICE_TEXT,
+    MAX_VOICE_TEXT_BYTES, PeerCmd, secret_id_of, stamps_digest, tagged,
 };
 use crate::channel::{NOT_PAIRED, accept};
 use crate::error::SyncError;
@@ -97,13 +98,27 @@ pub(crate) fn respond<S: Read + Write>(
                 channel.send(&pong)?;
             }
             FRAME_METADATA => {
+                let prev_caps = lock(&shared.peer_caps)
+                    .get(&device_id)
+                    .copied()
+                    .unwrap_or(0);
                 remote_caps =
                     super::super::metadata::apply_remote_hello(&remote_key, body, shared)?;
-                if remote_caps & super::super::metadata::CAP_PHRASES_V2 != 0 {
+                let voice_caps = super::super::metadata::CAP_VOICE_ASR
+                    | super::super::metadata::CAP_VOICE_ASR_DPCM_DEFLATE;
+                let reply_caps = super::super::metadata::CAP_PHRASES_V2
+                    | super::super::metadata::CAP_FLICK_SYMBOLS
+                    | voice_caps;
+                if remote_caps & reply_caps != 0 {
                     let hello = super::super::metadata::local_hello(shared)?;
                     channel.send(&tagged(FRAME_METADATA, &hello))?;
                 }
                 channel.send(&[FRAME_ACK])?;
+                if (prev_caps & voice_caps) != (remote_caps & voice_caps) {
+                    shared
+                        .sessions
+                        .try_send(&device_id, PeerCmd::RefreshMetadata);
+                }
             }
             FRAME_PHRASES_DIGEST => {
                 if body.len() != 33 || body[0] > 1 {
@@ -154,6 +169,42 @@ pub(crate) fn respond<S: Read + Write>(
                     channel.send(&[FRAME_ACK])?;
                 }
             }
+            FRAME_FLICK_SYMBOLS_SYNC => {
+                if remote_caps & super::super::metadata::CAP_FLICK_SYMBOLS == 0 {
+                    return Err(SyncError::Handshake);
+                }
+                let remote = super::super::flick_symbols::decode_remote(body, now_millis())?;
+                let (reply, updated_snapshot) = {
+                    let book = lock(&shared.book);
+                    if !book.contains(&remote_key) {
+                        drop(book);
+                        let _ = channel.send(NOT_PAIRED);
+                        return Err(SyncError::NotPaired);
+                    }
+                    let mut state = lock(&shared.flick_symbols);
+                    if remote.updated_at_ms > state.snapshot.updated_at_ms {
+                        let _ = super::super::flick_symbols::save_snapshot(
+                            state.directory.as_deref(),
+                            &remote,
+                        )?;
+                        state.snapshot = remote.clone();
+                        (vec![FRAME_FLICK_SYMBOLS_ACK], Some(remote))
+                    } else if state.snapshot.updated_at_ms > remote.updated_at_ms {
+                        let local_bytes = state.snapshot.encode_canonical()?;
+                        (tagged(FRAME_FLICK_SYMBOLS_ACK, &local_bytes), None)
+                    } else {
+                        (vec![FRAME_FLICK_SYMBOLS_ACK], None)
+                    }
+                };
+                channel.send(&reply)?;
+                shared.record_link(&device_id, true);
+                if let Some(snapshot) = updated_snapshot {
+                    shared.emit(SyncEvent::FlickSymbolsReceived { snapshot });
+                    shared
+                        .sessions
+                        .broadcast_except(&device_id, || PeerCmd::PushFlickSymbols);
+                }
+            }
             FRAME_PRIVATE => {
                 let accepted = handle_private_frame(shared, &remote_key, &device_id, body);
                 channel.send(&[FRAME_PRIVATE_ACK, u8::from(accepted)])?;
@@ -168,15 +219,49 @@ pub(crate) fn respond<S: Read + Write>(
                     && let Ok(text) = std::str::from_utf8(body)
                     && !text.trim().is_empty()
                 {
-                    shared.emit(SyncEvent::VoiceTextReceived {
-                        peer: peer.clone(),
-                        text: text.to_owned(),
-                    });
+                    if shared.record_voice_if_fresh(&device_id, text) {
+                        shared.emit(SyncEvent::VoiceTextReceived {
+                            peer: peer.clone(),
+                            text: text.to_owned(),
+                        });
+                    } else {
+                        tracing::info!(
+                            peer = %peer,
+                            chars = text.chars().count(),
+                            "skipped duplicate remote voice text within dedup window"
+                        );
+                    }
                     true
                 } else {
                     false
                 };
                 channel.send(&[FRAME_VOICE_ACK, u8::from(accepted)])?;
+                shared.record_link(&device_id, true);
+            }
+            FRAME_VOICE_ASR_REQ => {
+                if !lock(&shared.book).contains(&remote_key) {
+                    let _ = channel.send(NOT_PAIRED);
+                    return Err(SyncError::NotPaired);
+                }
+                let resp = match super::super::voice_asr::decode_request_body(body) {
+                    Err(err) => super::super::voice_asr::VoiceAsrResponse::error(err.describe()),
+                    Ok(mut req) => {
+                        req.meta.route = if relay {
+                            super::super::voice_bench::VoiceRouteKind::Relay
+                        } else {
+                            super::super::voice_bench::VoiceRouteKind::Lan
+                        };
+                        let handler = lock(&shared.voice_asr_handler).clone();
+                        match handler {
+                            Some(handler) => handler(req),
+                            None => super::super::voice_asr::VoiceAsrResponse::error(
+                                "对方设备未开启电脑语音服务",
+                            ),
+                        }
+                    }
+                };
+                let payload = serde_json::to_vec(&resp)?;
+                channel.send(&tagged(FRAME_VOICE_ASR_RESP, &payload))?;
                 shared.record_link(&device_id, true);
             }
             FRAME_FULL_SYNC_REQ => {

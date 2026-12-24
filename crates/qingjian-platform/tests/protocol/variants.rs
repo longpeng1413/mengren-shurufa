@@ -11,9 +11,9 @@
 use std::io::Cursor;
 
 use qingjian_platform::protocol::{
-    ClientMessage, Frame, IndicatorCommand, IndicatorState, InputSettings, KeyEvent, KeyModifiers,
-    KeyOutcome, PreeditKind, PreeditSegment, ScreenRect, ServerMessage, SessionId, read_message,
-    write_message,
+    ClientMessage, EditSignalKind, Frame, IndicatorCommand, IndicatorState, InputSettings,
+    KeyEvent, KeyModifiers, KeyOutcome, PROTOCOL_VERSION, PreeditKind, PreeditSegment,
+    RemoteVoiceStatusInfo, ScreenRect, ServerMessage, SessionId, read_message, write_message,
 };
 
 /// 一个够用的 `Frame`。字段不全填，`Default` 的部分留默认值——
@@ -73,6 +73,20 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::Surrounding {
             session,
             text: "光标前文".to_owned(),
+            selected: None,
+        },
+        ClientMessage::Surrounding {
+            session,
+            text: String::new(),
+            selected: Some("反攻".to_owned()),
+        },
+        ClientMessage::EditSignal {
+            session,
+            kind: EditSignalKind::Backspace,
+        },
+        ClientMessage::EditSignal {
+            session,
+            kind: EditSignalKind::Delete,
         },
         ClientMessage::Privacy {
             session,
@@ -114,6 +128,14 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::VoiceStop { session },
         ClientMessage::VoiceCancel { session },
         ClientMessage::CloseSession { session },
+        ClientMessage::RemoteVoiceStatus,
+        ClientMessage::RemoteVoiceTranscribe {
+            wav_base64: "UklGRg==".to_owned(),
+            hotwords: vec!["币安".to_owned()],
+            encoding: Some("pcm16_dpcm_deflate".to_owned()),
+            sample_rate: Some(16_000),
+            trace_id: Some("trace-1".to_owned()),
+        },
     ]
 }
 
@@ -133,6 +155,7 @@ fn server_messages() -> Vec<ServerMessage> {
                     combo: Some("ctrl+alt+v".parse().unwrap()),
                     hold_ms: 400,
                 }),
+                server_protocol: PROTOCOL_VERSION,
                 ..InputSettings::default()
             },
         },
@@ -189,6 +212,30 @@ fn server_messages() -> Vec<ServerMessage> {
         ServerMessage::RequestSelection {
             session,
             request: 3,
+        },
+        ServerMessage::RemoteVoiceStatusResult(RemoteVoiceStatusInfo {
+            ready: true,
+            loaded: false,
+            model: "qwen3-asr-0.6b".to_owned(),
+            reason: None,
+        }),
+        ServerMessage::RemoteVoiceResult {
+            ok: true,
+            text: "识别结果".to_owned(),
+            error: None,
+            queue_ms: Some(1),
+            decode_ms: Some(5),
+            infer_ms: Some(120),
+            model_loaded_before: Some(true),
+        },
+        ServerMessage::RemoteVoiceResult {
+            ok: false,
+            text: String::new(),
+            error: Some("offline error".to_owned()),
+            queue_ms: None,
+            decode_ms: None,
+            infer_ms: None,
+            model_loaded_before: None,
         },
     ]
 }
@@ -354,7 +401,8 @@ fn tag_of<T: serde::Serialize>(message: &T) -> String {
     value
         .as_object()
         .and_then(|object| object.keys().next().cloned())
-        .expect("externally tagged 的 JSON 应以变体名为键")
+        .or_else(|| value.as_str().map(str::to_owned))
+        .expect("externally tagged 的 JSON 应以变体名为键或字符串")
 }
 
 #[test]

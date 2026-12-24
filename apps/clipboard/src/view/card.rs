@@ -483,10 +483,11 @@ mod tests {
     #[test]
     fn short_previews_are_compact_and_long_previews_are_bounded() {
         assert!(super::compact_height(ClipKind::Text, "你好", 400.0, 14.0) < 130.0);
-        assert!(
-            super::compact_height(ClipKind::Text, &"长文".repeat(5000), 400.0, 14.0) <= 208.0
+        assert!(super::compact_height(ClipKind::Text, &"长文".repeat(5000), 400.0, 14.0) <= 208.0);
+        assert_eq!(
+            super::compact_height(ClipKind::Image, "", 400.0, 14.0),
+            230.0
         );
-        assert_eq!(super::compact_height(ClipKind::Image, "", 400.0, 14.0), 230.0);
     }
 
     #[test]

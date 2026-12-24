@@ -15,7 +15,13 @@ use card::Card;
 use qingjian_platform::{Config, LookupConfig, windows_text::tr};
 pub use run::run;
 use speech::{MM_MCINOTIFY, SPEEDS, Side, Source, Speech, VOICE_IN};
-use std::{cell::RefCell, collections::VecDeque, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    path::PathBuf,
+    rc::Rc,
+    time::{Instant, SystemTime},
+};
 use translation::{LANGS, Translation};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM},
@@ -50,6 +56,13 @@ const TOGGLE: u32 = WM_APP + 1;
 const TEXT_IN: u32 = WM_APP + 2;
 /// 收到 Server 转来的划词卡片请求（+3 已给联网朗读）。
 const CARD_IN: u32 = WM_APP + 22;
+/// Server 通知撤销悬停取词：`wParam` 为代次，`lParam` 非零时仅清排队不关可见卡片。
+const CARD_CANCEL_HOVER: u32 = WM_APP + 24;
+const _: () = {
+    assert!(CARD_CANCEL_HOVER != CARD_IN);
+    assert!(CARD_CANCEL_HOVER != card::CARD_RESIZE);
+    assert!(CARD_CANCEL_HOVER != card::CARD_ENGAGE);
+};
 const LANG: usize = 1;
 const SWAP: usize = 2;
 const SOURCE: usize = 3;
@@ -158,8 +171,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 enqueue_once(WM_TIMER, w.0);
                 LRESULT(0)
             }
-            WM_CLOSE | WM_SIZE | WM_COMMAND | TOGGLE | TEXT_IN | CARD_IN | VOICE_IN
-            | MM_MCINOTIFY => {
+            WM_CLOSE | WM_SIZE | WM_COMMAND | TOGGLE | TEXT_IN | CARD_IN | CARD_CANCEL_HOVER
+            | VOICE_IN | MM_MCINOTIFY => {
                 EVENTS.with_borrow_mut(|q| q.push_back((msg, w.0, l.0)));
                 LRESULT(0)
             }
@@ -225,11 +238,18 @@ struct Window {
     fitted: Option<(i32, i32)>,
     layout_geometry: Option<(u32, i32, i32)>,
 
-    /// 划词卡片。
     card: Rc<RefCell<Card>>,
 
     /// `[lookup]`：划词翻译开着时进程常驻，随时弹卡片。
     lookup: LookupConfig,
+
+    lookup_config_path: Option<PathBuf>,
+
+    lookup_config_stamp: Option<(SystemTime, u64)>,
+
+    lookup_sync_at: Instant,
+
+    hover_state: lookup::HoverCardState,
 }
 impl Window {
     /// `visible` 为假时只建好窗口不显示（后台预起、只弹卡片）。
@@ -360,6 +380,10 @@ impl Window {
                 )?;
             }
             let lookup = config.lookup;
+            let lookup_config_path = qingjian_platform::dirs::config_path();
+            let lookup_config_stamp = lookup_config_path
+                .as_deref()
+                .and_then(lookup::read_config_stamp);
             let card = Rc::new(RefCell::new(Card::new(
                 config.clone(),
                 lookup.selection || lookup.hover != qingjian_platform::HoverMode::Off,
@@ -380,6 +404,10 @@ impl Window {
                 layout_geometry: None,
                 card,
                 lookup,
+                lookup_config_path,
+                lookup_config_stamp,
+                lookup_sync_at: Instant::now(),
+                hover_state: lookup::HoverCardState::default(),
             };
             this.layout();
             this.render();

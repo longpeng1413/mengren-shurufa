@@ -7,6 +7,12 @@ use super::key::KeyEvent;
 use super::screen_rect::ScreenRect;
 use super::session::SessionId;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EditSignalKind {
+    Backspace,
+    Delete,
+}
+
 /// DLL（客户端，每个应用进程里一个）发给 Server 的消息。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMessage {
@@ -24,7 +30,6 @@ pub enum ClientMessage {
     /// 一次按键，等 Server 回 [`super::ServerMessage::KeyResult`]。
     Key {
         session: SessionId,
-
         event: KeyEvent,
     },
 
@@ -43,12 +48,20 @@ pub enum ClientMessage {
         session: SessionId,
 
         text: String,
+
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected: Option<String>,
+    },
+
+    EditSignal {
+        session: SessionId,
+
+        kind: EditSignalKind,
     },
 
     /// 输入框私密与否变了。
     Privacy {
         session: SessionId,
-
         private: bool,
     },
 
@@ -133,4 +146,72 @@ pub enum ClientMessage {
     CloseSession {
         session: SessionId,
     },
+
+    RemoteVoiceStatus,
+
+    RemoteVoiceTranscribe {
+        wav_base64: String,
+        #[serde(default)]
+        hotwords: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encoding: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sample_rate: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trace_id: Option<String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::{ClientMessage, EditSignalKind};
+    use crate::protocol::{SessionId, read_message, write_message};
+
+    #[test]
+    fn surrounding_without_selected_deserializes_as_none_and_skips_none_on_serialize() {
+        let raw = r#"{"Surrounding":{"session":7,"text":"前文"}}"#;
+        let parsed: ClientMessage = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            parsed,
+            ClientMessage::Surrounding {
+                session: SessionId(7),
+                text: "前文".to_owned(),
+                selected: None,
+            }
+        );
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            serialized["Surrounding"].get("selected").is_none(),
+            "selected=None should be omitted for backward compatibility: {serialized}"
+        );
+    }
+
+    #[test]
+    fn surrounding_with_selected_roundtrips() {
+        let msg = ClientMessage::Surrounding {
+            session: SessionId(8),
+            text: "前文".to_owned(),
+            selected: Some("选中片段".to_owned()),
+        };
+        let mut buf = Vec::new();
+        write_message(&mut buf, &msg).unwrap();
+        let decoded: Option<ClientMessage> = read_message(&mut Cursor::new(buf)).unwrap();
+        assert_eq!(decoded, Some(msg));
+    }
+
+    #[test]
+    fn edit_signal_roundtrips() {
+        for kind in [EditSignalKind::Backspace, EditSignalKind::Delete] {
+            let msg = ClientMessage::EditSignal {
+                session: SessionId(11),
+                kind,
+            };
+            let mut buf = Vec::new();
+            write_message(&mut buf, &msg).unwrap();
+            let decoded: Option<ClientMessage> = read_message(&mut Cursor::new(buf)).unwrap();
+            assert_eq!(decoded, Some(msg));
+        }
+    }
 }
