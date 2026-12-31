@@ -243,6 +243,9 @@ impl Engine {
         // 上屏即收尾：码段清空、回初始态（数字键与「标点先上屏」都走这里）
         self.aux_code = None;
         let buffer_left = !self.composition.is_empty();
+        if !buffer_left {
+            self.composition_started = None;
+        }
         if !self.private {
             match candidate.kind {
                 CandidateKind::Chinese | CandidateKind::Cloud | CandidateKind::Code => {

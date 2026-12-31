@@ -260,7 +260,7 @@ fn poll_once(hwnd: HWND, context: &PollContext) {
         }
         Err(error) => {
             log(format_args!("云联想轮询失败，断开并进入退避: {error}"));
-            super::service::on_transport_error();
+            super::service::on_transport_error(&error);
         }
     }
     reconcile_after_tick(hwnd, context);
@@ -415,7 +415,7 @@ fn sync_mode(context: &PollContext) {
     if let Err(error) = client.set_private(privacy) {
         crate::com::log::warn(format_args!("Could not report protected focus: {error}"));
         drop(guard);
-        super::service::on_transport_error();
+        super::service::on_transport_error(&error);
         return;
     }
     let can_commit = editable.is_some() && !privacy;
@@ -424,7 +424,7 @@ fn sync_mode(context: &PollContext) {
         Err(error) => {
             log(format_args!("同步中英模式失败，断开并进入退避: {error}"));
             drop(guard);
-            super::service::on_transport_error();
+            super::service::on_transport_error(&error);
             return;
         }
     };

@@ -17,6 +17,8 @@ pub struct DataDirs {
     /// 用户数据根目录（个人释义表在它下面；`dicts/` / `codes/` 的父目录）。
     pub user_root: Option<PathBuf>,
 
+    pub local_data: Option<PathBuf>,
+
     /// 随包领域词库目录。
     pub bundled_dicts: Option<PathBuf>,
 
@@ -66,11 +68,14 @@ impl DataDirs {
     }
 }
 
+use super::watch::{BackgroundWatch, SideEffectQueue};
+
 /// 热加载状态。
 pub(crate) struct ConfigReload {
     pub(super) phrase_mtimes: [Option<SystemTime>; 3],
     pub(super) voice_lexicon_mtime: Option<SystemTime>,
     pub(super) voice_learned_mtime: Option<SystemTime>,
+    pub(super) deferred_voice_learned: bool,
     /// `config.toml` 路径。
     pub(super) config_path: PathBuf,
 
@@ -102,6 +107,10 @@ pub(crate) struct ConfigReload {
     /// 已应用的 `[aux_code]`。
     pub(super) applied_aux_code: AuxCodeConfig,
 
+    pub(super) applied_clipboard_enabled: bool,
+
+    pub(super) applied_default_input_method: bool,
+
     /// 已应用的学习语言（`None` 为关）。
     pub(super) applied_language: Option<Language>,
 
@@ -113,9 +122,17 @@ pub(crate) struct ConfigReload {
 
     /// 检查更新：结果写进用户目录的 `update.json`，设置程序的「关于」页读它；拿不到用户目录时没有。
     pub(super) updates: Option<qingjian_update::Checker>,
+
+    pub(super) background_watch: Option<BackgroundWatch>,
+
+    pub(super) side_effects: SideEffectQueue,
 }
 
 impl ConfigReload {
+    pub(crate) fn user_root(&self) -> Option<&std::path::Path> {
+        self.dirs.user_root.as_deref()
+    }
+
     /// 按上次有效配置装配词库，不把用户目录中的学习数据当作词库。
     pub(super) fn load_dictionaries(&self) -> Vec<Dictionary> {
         let dictionaries = extra_dictionaries::load(

@@ -74,6 +74,13 @@ apps/macos/scripts/bundle.sh --install        # mac 壳装到 ~/Library/Input Me
 5. **规范顺序与自学习底线**：固定 `标点归一化 → 口语顺滑（开关）→ 版本号 ITN` 且不因空词库短路（保留 `...`/`..`/`...?`/`etc.,`，不吞句末标点与单句回答）；自学习生效阈值统一为 `2` 次（与双端设置页一致），重启保留 `count == 1` 观察条，停用字仅拦虚词碎片防误删实词，`erased_chars == 0` 绝不触发无退格误学。
 6. **双端一致性**：有效字符过滤统一走 `qingjian_core::is_meaningful_voice_text`；Android 远程语音直输走只读 `previewVoice`（严禁调 `commitVoice` 污染手机本地记录）；Android `PhraseBook` 头部新增顺序保持 `set_voice_phrases_newest_first(true)`，设置页 `count_voice_phrases` 与引擎口径一致。
 
+## Windows TSF / 快捷键与热加载防复发铁律（v0.6.13 实证定稿）
+
+1. **TSF 语音与无活跃组句提交铁律**：焦点语音提交及无活跃组句时的多字符 / 非 ASCII 上屏（覆盖 `SyncMode`、`KeyResult`、`Poll` 与 `preedit = window` 全路径），统一经带无副作用独立 `TransientCompositionSink` 的瞬态 `ITfComposition`（`StartComposition → SetText → move_selection_to_end → EndComposition`，`Drop` 兜底必然收尾，仅在宿主不支持 `ITfContextComposition` 时回退 `InsertTextAtSelection`）；`UpdateSession` 必须保持 `SingleShotCommit` 单次消费，纯无组句上屏严禁在 TSF 写锁内同步走管道上报前文；活跃组句 `SetText` 后无论移光标是否报错都必须 `EndComposition` 并清空句柄；后台或重入断连清场必须经独立 `CloseCompositionSession`（`TF_ES_READWRITE | TF_ES_ASYNC`），严禁受 `privacy_revision` 门控跳过。
+2. **TSF Win32 HRESULT 拆包、分级退避与全入口 `ConnId` 隔离铁律**：`pipe.rs` 转换 `windows::core::Error` 时必须先剥离 `FACILITY_WIN32 (0x8007xxxx)` 高位再传给 `io::Error::from_raw_os_error`，确保 `ERROR_PIPE_BUSY` / `ERROR_SEM_TIMEOUT` 准确识别；任意 `EngineClient` IPC 失败必须先释放 `RefCell` 借用再统一走 `disconnect_for_error`，将超时/忙归类为 `DisconnectReason::ServerBusy` 短退避（严禁全线硬编码 0ms `TransientIo` 或滞留 `aborted` 死管道）；断连退避窗内 `OnTestKeyDown` 必须与 `eats_without_server` 对齐直通，杜绝 Chromium / Electron / 微信死键盘；服务端在单线程 `accept_loop` 分配强类型单调 `ConnId`，并在 `dispatch_conn` 全入口统一拦截旧连接残余/关后消息。
+3. **Win32 `WH_KEYBOARD_LL` 吞键与修饰键校准铁律**：被低级键盘钩子返回 `LRESULT(1)` 吞掉的按键不会被 Windows 写入 `gafAsyncKeyState`（`GetAsyncKeyState(swallowed_vk)` 恒为 `0`），严禁对其调用 `GetAsyncKeyState` 判断是否按住或丢抬键，单测亦严禁伪造与真实内核相反的 mock；放行修饰键的后台定时校准须保留 `RECONCILE_GRACE` 宽限、按绝对 `deadline` 等待且仅在 `wait_timeout` 真超时后推进，防止第 0ms 误杀右 Alt / 右 Ctrl 或连续打字饿死收尾。
+4. **Server 热加载与测试宿主隔离铁律**：Router 侧所有用户目录读取（主题、自定义短语、形码方案、语音模型与远程转写）必须统一经 `watched_user_dir()` / `user_dir_or_global()` / `local_data_dir_or_global()`，严禁硬编码全局 `dirs::user_dir()`；热加载涉及剪贴板进程、默认输入法注册表等慢副作用时，必须仅在配置项真实变化时通过具备自愈能力的单一后台 FIFO 队列（`SideEffectQueue`）串行执行，且在 `#[cfg(test)]` 下默认隔离不触碰宿主注册表与进程。
+
 
 ## 猛人输入法发版边界
 

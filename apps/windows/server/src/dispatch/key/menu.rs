@@ -188,12 +188,13 @@ impl Router {
 
     /// 配置文件里的自定义短语；没有配置文件（测试）或读不了时为空。
     pub(in crate::dispatch) fn configured_phrases(&self) -> Vec<qingjian_core::CustomPhrase> {
+        let user_root = self.watched_user_dir();
         self.config_path()
             .and_then(|path| Config::load(path).ok())
             .map(|config| {
-                qingjian_platform::dirs::user_dir()
+                user_root
                     .map(|dir| {
-                        qingjian_learning::merged_custom_phrases(&dir, &config.custom_phrases)
+                        qingjian_learning::merged_custom_phrases(dir, &config.custom_phrases)
                     })
                     .unwrap_or(config.custom_phrases)
             })

@@ -87,8 +87,8 @@ impl Engine {
         if !is_meaningful_voice_text(&calibrated) {
             return String::new();
         }
-        // 上一段组句的查询快照与这段话无关，别让输入日志把它记成这条的作用域
         *self.last_query.borrow_mut() = None;
+        self.clear_composition_metrics();
         self.log_commit("", &calibrated, InputSource::Voice);
         self.meter_commit(&calibrated, InputSource::Voice, false);
         self.remember_commit(LastCommit::plain(&calibrated));

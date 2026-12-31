@@ -28,7 +28,7 @@ use windows::core::{ComObject, implement};
 use qingjian_ipc::KeyCombo;
 use qingjian_ipc::protocol::{IndicatorState, InputSettings};
 
-use self::connection::{DisconnectReason, ReconnectBackoff};
+use self::connection::ReconnectBackoff;
 use self::mode::ModeSyncState;
 use super::composition::Shared;
 use super::key::KeyTap;
@@ -176,9 +176,8 @@ pub(super) fn on_document_focus_changed() {
     with_active(|service| service.handle_document_focus_changed());
 }
 
-/// 管道读写或超时失败（见 [`super::poll`]）：断开连接并进入退避窗口，防止高频重试阻塞宿主 UI 线程。
-pub(super) fn on_transport_error() {
-    with_active(|service| service.disconnect(DisconnectReason::TransientIo));
+pub(crate) fn on_transport_error(error: &crate::ClientError) {
+    with_active(|service| service.disconnect_for_error(error));
 }
 
 pub(super) fn flush_dirty_mode_if_needed() -> bool {

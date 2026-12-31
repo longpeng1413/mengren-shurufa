@@ -58,7 +58,7 @@ impl PipeStream {
                 unsafe {
                     let _ = CloseHandle(handle);
                 }
-                return Err(io::Error::from_raw_os_error(error.code().0));
+                return Err(io_error_from_windows(&error));
             }
         };
         Ok(Self {
@@ -105,7 +105,7 @@ impl PipeStream {
         }
         let wait_ms = self.remaining_wait_ms()?;
         unsafe {
-            ResetEvent(self.event).map_err(|error| io::Error::from_raw_os_error(error.code().0))?;
+            ResetEvent(self.event).map_err(|error| io_error_from_windows(&error))?;
         }
         let mut overlapped = OVERLAPPED {
             hEvent: self.event,
@@ -126,7 +126,7 @@ impl PipeStream {
                 match res {
                     Ok(()) => Ok(transferred as usize),
                     Err(err) if is_read && is_pipe_eof(&err) => Ok(0),
-                    Err(err) => Err(io::Error::from_raw_os_error(err.code().0)),
+                    Err(err) => Err(io_error_from_windows(&err)),
                 }
             }
             Err(error) if error.code() == HRESULT::from_win32(ERROR_IO_PENDING.0) => {
@@ -146,7 +146,7 @@ impl PipeStream {
                     match result {
                         Ok(()) => Ok(transferred as usize),
                         Err(err) if is_read && is_pipe_eof(&err) => Ok(0),
-                        Err(err) => Err(io::Error::from_raw_os_error(err.code().0)),
+                        Err(err) => Err(io_error_from_windows(&err)),
                     }
                 } else {
                     // 超时（WAIT_TIMEOUT）或等待异常：严格先 CancelIoEx 再阻塞 GetOverlappedResult(..., TRUE)。
@@ -167,7 +167,7 @@ impl PipeStream {
                 }
             }
             Err(error) if is_read && is_pipe_eof(&error) => Ok(0),
-            Err(error) => Err(io::Error::from_raw_os_error(error.code().0)),
+            Err(error) => Err(io_error_from_windows(&error)),
         }
     }
 }
@@ -237,6 +237,17 @@ impl Drop for PipeStream {
     }
 }
 
+/// 解包 Win32 `FACILITY_WIN32` (`0x8007xxxx`) HRESULT 为真实 Win32 错误码，保留 `ErrorKind` 与管道忙/超时判定。
+pub(crate) fn io_error_from_windows(error: &windows::core::Error) -> io::Error {
+    const FACILITY_WIN32_PREFIX: u32 = 0x8007_0000;
+    let raw = error.code().0 as u32;
+    if raw & 0xFFFF_0000 == FACILITY_WIN32_PREFIX {
+        io::Error::from_raw_os_error((raw & 0xFFFF) as i32)
+    } else {
+        io::Error::from_raw_os_error(error.code().0)
+    }
+}
+
 fn is_pipe_eof(error: &windows::core::Error) -> bool {
     let code = error.code();
     code == HRESULT::from_win32(ERROR_BROKEN_PIPE.0)
@@ -277,7 +288,7 @@ pub fn connect_with_timeout(name: &str, timeout: Duration) -> io::Result<PipeStr
                 attempts += 1;
                 let _ = unsafe { WaitNamedPipeW(&wide, BUSY_WAIT_MS) };
             }
-            Err(error) => return Err(io::Error::from_raw_os_error(error.code().0)),
+            Err(error) => return Err(io_error_from_windows(&error)),
         }
     }
 }
@@ -304,6 +315,31 @@ mod tests {
     fn busy_wait_budget_is_at_most_80ms() {
         const { assert!(BUSY_WAIT_MS <= 80) };
         const { assert!(PIPE_IO_TIMEOUT_MS == 80) };
+    }
+
+    #[test]
+    fn windows_hresult_unwraps_win32_error_codes_for_io_classification() {
+        use windows::Win32::Foundation::{
+            E_FAIL, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_SEM_TIMEOUT,
+        };
+
+        let busy = io_error_from_windows(&windows::core::Error::from(HRESULT::from_win32(
+            ERROR_PIPE_BUSY.0,
+        )));
+        assert_eq!(busy.raw_os_error(), Some(ERROR_PIPE_BUSY.0 as i32));
+
+        let sem_timeout = io_error_from_windows(&windows::core::Error::from(HRESULT::from_win32(
+            ERROR_SEM_TIMEOUT.0,
+        )));
+        assert_eq!(sem_timeout.raw_os_error(), Some(ERROR_SEM_TIMEOUT.0 as i32));
+
+        let not_found = io_error_from_windows(&windows::core::Error::from(HRESULT::from_win32(
+            ERROR_FILE_NOT_FOUND.0,
+        )));
+        assert_eq!(not_found.kind(), io::ErrorKind::NotFound);
+
+        let generic = io_error_from_windows(&windows::core::Error::from(E_FAIL));
+        assert_eq!(generic.raw_os_error(), Some(E_FAIL.0));
     }
 
     #[test]

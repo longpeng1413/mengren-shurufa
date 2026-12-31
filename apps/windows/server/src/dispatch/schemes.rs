@@ -34,7 +34,7 @@ impl Router {
 
     /// 热加载：按新配置的两条轴重新装配；方案与码表都没变时不重读码表。
     pub(super) fn reload_schemes(&mut self, config: &Config) {
-        let user_dir = qingjian_platform::dirs::user_dir();
+        let user_dir = self.user_dir_or_global();
         self.scheme_slot.apply(
             &mut self.engine,
             config,

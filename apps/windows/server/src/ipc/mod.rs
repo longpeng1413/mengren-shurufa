@@ -43,8 +43,16 @@ fn pump<S: Read + Write>(
     opened: &mut Vec<SessionId>,
 ) -> Result<(), CodecError> {
     while let Some(message) = read_message::<_, ClientMessage>(&mut *stream)? {
-        if let ClientMessage::OpenSession { session, .. } = &message {
-            opened.push(*session);
+        match &message {
+            ClientMessage::OpenSession { session, .. } => {
+                if !opened.contains(session) {
+                    opened.push(*session);
+                }
+            }
+            ClientMessage::CloseSession { session } => {
+                opened.retain(|&s| s != *session);
+            }
+            _ => {}
         }
         match dispatch(message) {
             Handled::Reply(Some(response)) => write_message(&mut *stream, &*response)?,
@@ -53,4 +61,69 @@ fn pump<S: Read + Write>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor, Read, Write};
+
+    use qingjian_platform::protocol::{ClientMessage, PROTOCOL_VERSION, SessionId, write_message};
+
+    use super::{Handled, pump};
+
+    struct ReadOnlyStream(Cursor<Vec<u8>>);
+
+    impl Read for ReadOnlyStream {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+
+    impl Write for ReadOnlyStream {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn explicit_close_session_removes_session_from_cleanup_list() {
+        let mut raw = Vec::new();
+        write_message(
+            &mut raw,
+            &ClientMessage::OpenSession {
+                session: SessionId(7),
+                app: Some("Obsidian.exe".to_owned()),
+                protocol: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        write_message(
+            &mut raw,
+            &ClientMessage::OpenSession {
+                session: SessionId(7),
+                app: Some("Obsidian.exe".to_owned()),
+                protocol: PROTOCOL_VERSION,
+            },
+        )
+        .unwrap();
+        write_message(
+            &mut raw,
+            &ClientMessage::CloseSession {
+                session: SessionId(7),
+            },
+        )
+        .unwrap();
+
+        let mut stream = ReadOnlyStream(Cursor::new(raw));
+        let mut opened = Vec::new();
+        pump(&mut stream, |_| Handled::Reply(None), &mut opened).unwrap();
+        assert!(
+            opened.is_empty(),
+            "explicit CloseSession must remove session from disconnect cleanup list"
+        );
+    }
 }

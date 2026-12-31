@@ -1,5 +1,6 @@
 //! 异步检查焦点的输入范围，避免在跨进程 TSF 文本存区申请同步编辑锁。
 
+use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 
@@ -16,22 +17,37 @@ struct PrivacySession {
 
     shared: Rc<Shared>,
 
+    completed: Cell<bool>,
+
     _module_ref: crate::com::module_ref::ModuleRefGuard,
+}
+
+impl Drop for PrivacySession {
+    fn drop(&mut self) {
+        if !self.completed.get() && !crate::com::process_exiting() {
+            self.shared.cancel_privacy_probe(&self.context);
+        }
+    }
 }
 
 impl ITfEditSession_Impl for PrivacySession_Impl {
     fn DoEditSession(&self, ec: u32) -> Result<()> {
         crate::com::ffi::ffi_guard_result(|| {
-            catch_unwind(AssertUnwindSafe(|| {
+            self.completed.set(true);
+            let result = catch_unwind(AssertUnwindSafe(|| {
                 if crate::com::service::focused_document().as_ref() == Some(&*self.context) {
                     self.shared
                         .finish_privacy_probe(&self.context, scope_is_private(&self.context, ec));
+                } else {
+                    self.shared.cancel_privacy_probe(&self.context);
                 }
-            }))
-            .map_err(|_| {
+            }));
+            if result.is_err() {
+                self.shared.cancel_privacy_probe(&self.context);
                 crate::com::log::error("Input privacy check panicked");
-                Error::from(E_FAIL)
-            })
+                return Err(Error::from(E_FAIL));
+            }
+            Ok(())
         })
     }
 }
@@ -52,6 +68,7 @@ pub(crate) fn refresh_privacy(context: &ITfContext, client_id: u32, shared: Rc<S
         _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
         context: crate::com::external::External::new(context.clone()),
         shared: Rc::clone(&shared),
+        completed: Cell::new(false),
     };
     if let Err(error) =
         super::update::request(context, client_id, session.into(), TF_ES_READ | TF_ES_ASYNC)

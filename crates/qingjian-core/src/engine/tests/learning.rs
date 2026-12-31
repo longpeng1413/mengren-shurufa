@@ -722,3 +722,61 @@ fn input_log_records_the_session_and_page_turns() {
     };
     assert_eq!(commit.pages, 2);
 }
+
+#[test]
+fn voice_commit_after_typing_does_not_inherit_stale_composition_duration() {
+    let (mut engine, entries) = logged_engine();
+    engine.set_input("kaifa");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    commit_first(&mut engine);
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert_eq!(engine.commit_voice("语音测试"), "语音测试");
+
+    engine.set_input("kaifa");
+    let _ = engine.take_raw();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    assert_eq!(engine.commit_voice("再次语音"), "再次语音");
+
+    let entries = entries.lock().unwrap();
+    let voice_commits: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            InputLogEntry::Commit(commit) if commit.source == InputSource::Voice => Some(commit),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(voice_commits.len(), 2);
+    assert_eq!(voice_commits[0].text, "语音测试");
+    assert_eq!(voice_commits[0].ms, 0);
+    assert_eq!(voice_commits[1].text, "再次语音");
+    assert_eq!(voice_commits[1].ms, 0);
+}
+
+#[test]
+fn backspace_emptying_composition_clears_stale_duration_for_symbol_commit() {
+    use crate::{Candidate, CandidateKind};
+
+    let (mut engine, entries) = logged_engine();
+    engine.push('k');
+    assert!(engine.backspace());
+    assert!(engine.composition().is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(25));
+
+    let symbol = Candidate {
+        text: "★".to_owned(),
+        kind: CandidateKind::Symbol,
+        syllables: Vec::new(),
+        reading: None,
+        translation: None,
+        aux_code: None,
+    };
+    assert_eq!(engine.commit(&symbol), "★");
+
+    let entries = entries.lock().unwrap();
+    let last = entries.last().expect("symbol commit logged");
+    let InputLogEntry::Commit(commit) = last else {
+        panic!("expected commit entry");
+    };
+    assert_eq!(commit.text, "★");
+    assert_eq!(commit.ms, 0);
+}

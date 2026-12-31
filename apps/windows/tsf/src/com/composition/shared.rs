@@ -152,23 +152,20 @@ impl Shared {
 
     pub(crate) fn begin_privacy_probe(&self, context: &ITfContext) -> bool {
         let mut probe = self.privacy_probe.borrow_mut();
-        if self.privacy(context).is_some() || probe.as_ref() == Some(context) {
-            return false;
-        }
-        *probe = Some(context.clone());
-        true
+        begin_probe_slot(self.privacy(context).is_some(), &mut probe, context)
     }
 
     pub(crate) fn cancel_privacy_probe(&self, context: &ITfContext) {
         let mut probe = self.privacy_probe.borrow_mut();
-        if probe.as_ref() == Some(context) {
-            probe.take();
-        }
+        clear_probe_slot(&mut probe, context);
     }
 
     pub(crate) fn finish_privacy_probe(&self, context: &ITfContext, private: bool) {
-        if self.privacy_probe.borrow().as_ref() == Some(context) && self.privacy(context).is_none()
-        {
+        let was_probing = {
+            let mut probe = self.privacy_probe.borrow_mut();
+            clear_probe_slot(&mut probe, context)
+        };
+        if was_probing && self.privacy(context).is_none() {
             self.note_privacy(context, private);
             if private {
                 self.end_restricted_composition();
@@ -238,12 +235,17 @@ impl Shared {
         self.review_range.take()
     }
 
-    /// 通知 Server 收起候选窗口。引擎正被别处借着或没连上时静默跳过。
     pub(crate) fn hide_candidates(&self) {
-        if let Ok(mut guard) = self.client.try_borrow_mut()
-            && let Some(client) = guard.as_mut()
-        {
-            let _ = client.hide_candidates();
+        let failed = {
+            let Ok(mut guard) = self.client.try_borrow_mut() else {
+                return;
+            };
+            guard
+                .as_mut()
+                .and_then(|client| client.hide_candidates().err())
+        };
+        if let Some(error) = failed {
+            crate::com::service::on_transport_error(&error);
         }
     }
 
@@ -256,11 +258,11 @@ impl Shared {
         self.composition.borrow().clone()
     }
 
-    pub(super) fn set_composition(&self, composition: Option<ITfComposition>) {
+    pub(crate) fn set_composition(&self, composition: Option<ITfComposition>) {
         *self.composition.borrow_mut() = composition;
     }
 
-    pub(super) fn take_composition(&self) -> Option<ITfComposition> {
+    pub(crate) fn take_composition(&self) -> Option<ITfComposition> {
         self.composition.borrow_mut().take()
     }
 
@@ -268,6 +270,8 @@ impl Shared {
     pub(crate) fn end_composing(&self) {
         self.composing.set(false);
         self.text_box.set(false);
+        self.context_reported.set(false);
+        self.anchor.set(None);
         self.set_translating(false);
         self.candidate_list.end();
         self.hide_candidates();
@@ -304,8 +308,42 @@ impl Drop for Shared {
     }
 }
 
+fn begin_probe_slot<T: PartialEq + Clone>(
+    privacy_known: bool,
+    probe: &mut Option<T>,
+    context: &T,
+) -> bool {
+    if privacy_known || probe.as_ref() == Some(context) {
+        return false;
+    }
+    *probe = Some(context.clone());
+    true
+}
+
+fn clear_probe_slot<T: PartialEq>(probe: &mut Option<T>, context: &T) -> bool {
+    if probe.as_ref() == Some(context) {
+        probe.take();
+        return true;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{begin_probe_slot, clear_probe_slot};
+
+    #[test]
+    fn privacy_probe_slot_clears_on_finish_and_cancel_for_future_probes() {
+        let mut probe: Option<u32> = None;
+        assert!(begin_probe_slot(false, &mut probe, &1));
+        assert!(!begin_probe_slot(false, &mut probe, &1));
+        assert!(!clear_probe_slot(&mut probe, &2));
+        assert_eq!(probe, Some(1));
+        assert!(clear_probe_slot(&mut probe, &1));
+        assert_eq!(probe, None);
+        assert!(begin_probe_slot(false, &mut probe, &1));
+        assert!(!begin_probe_slot(true, &mut probe, &2));
+    }
     #[test]
     fn leaving_private_keeps_first_public_update_revision() {
         let shared = super::Shared::new(Default::default());
@@ -317,5 +355,24 @@ mod tests {
         shared.record_privacy_transition(true, false);
         shared.clear_privacy();
         assert_eq!(shared.privacy_revision(), first_public_update);
+    }
+
+    #[test]
+    fn end_composing_clears_context_reported_and_anchor() {
+        use qingjian_ipc::protocol::ScreenRect;
+
+        let shared = super::Shared::new(Default::default());
+        shared.set_composing(true);
+        shared.set_context_reported(true);
+        shared.set_anchor(Some(ScreenRect {
+            left: 10,
+            top: 20,
+            right: 30,
+            bottom: 40,
+        }));
+        shared.end_composing();
+        assert!(!shared.composing());
+        assert!(!shared.context_reported());
+        assert_eq!(shared.anchor(), None);
     }
 }

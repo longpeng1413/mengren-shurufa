@@ -1,9 +1,11 @@
 //! 会话：DLL 每个应用线程一条，Server 记宿主应用；焦点在哪个会话，组句就属于谁。
 
+mod conn_id;
 mod info;
 
 use qingjian_platform::protocol::SessionId;
 
+pub use self::conn_id::ConnId;
 pub(super) use self::info::SessionInfo;
 use super::Router;
 

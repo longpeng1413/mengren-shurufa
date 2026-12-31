@@ -95,6 +95,19 @@ impl Engine {
             .any(|d| d.lookup_exact(&patterns).iter().any(|m| m.text == text))
     }
 
+    pub(in crate::engine) fn lookup_primary_exact_all(
+        &self,
+        positions: &[Vec<qingjian_dictionary::SyllablePattern<'_>>],
+    ) -> Vec<Match<'_>> {
+        let mut hits = Vec::new();
+        for dictionary in self.all_dictionaries() {
+            if !dictionary.is_secondary() {
+                hits.extend(dictionary.lookup_exact_alt(positions));
+            }
+        }
+        hits
+    }
+
     /// 只要音节数正好等于位置数的词，主词库与用户词一起查。
     pub(in crate::engine) fn lookup_exact_all(
         &self,

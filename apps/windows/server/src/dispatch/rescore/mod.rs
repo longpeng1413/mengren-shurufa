@@ -147,11 +147,16 @@ impl Router {
         if self.focused != Some(session) || self.engine.composition().is_empty() {
             return;
         }
+        let context_changed = self.surrounding_before != text;
         self.surrounding_before = text.clone();
         self.engine
             .set_rescoring_context((!text.is_empty()).then_some(text));
         if matches!(self.composed, Some(Composed::Candidates { .. })) {
-            let _ = self.engine.query();
+            if context_changed
+                && (self.engine.has_choice_model() || self.engine.has_sentence_scorer())
+            {
+                let _ = self.engine.query();
+            }
             self.schedule_rescoring();
             self.refresh_prediction();
         }

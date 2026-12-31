@@ -13,25 +13,19 @@ mod runtime;
 mod speech;
 mod transcriber;
 
-#[cfg(test)]
-pub(crate) use remote::RemoteVoiceDecoder;
-pub(crate) use remote::{RemoteVoiceSubmit, RemoteVoiceWorker};
+pub(crate) use remote::RemoteVoiceWorker;
 use runtime::{Active, CaptureStartup, PendingCommit, old_provider_changed};
 pub use runtime::{Capture, CaptureFactory, CaptureStatus, VoiceRuntime, VoiceSink};
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{Sender, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use qingjian_core::TranscriptEvent;
-use qingjian_platform::protocol::{
-    MAX_REMOTE_VOICE_HOTWORDS, MAX_REMOTE_VOICE_WAV_B64, RemoteVoiceStatusInfo, ServerMessage,
-    SessionId,
-};
-use qingjian_platform::{VoiceConfig, dirs, foreground::InputFocus};
-use qingjian_voice_offline::OfflineError;
+use qingjian_platform::protocol::SessionId;
+use qingjian_platform::{VoiceConfig, foreground::InputFocus};
 #[cfg(test)]
 use speech::meaningful;
 
@@ -153,9 +147,10 @@ impl Router {
             let reason = if self.voice.capture_factory.is_none() {
                 tr("mic").to_owned()
             } else {
+                let user_dir = self.user_dir_or_global();
                 transcriber::unavailable_reason(
                     &self.config.voice,
-                    dirs::user_dir().as_deref(),
+                    user_dir.as_deref(),
                     exe_dir().as_deref(),
                 )
             };
@@ -182,12 +177,12 @@ impl Router {
         }
     }
 
-    fn remote_voice_cast_ready(&self) -> bool {
+    pub(super) fn remote_voice_cast_ready(&self) -> bool {
         if self.voice.cast_sender.is_some() {
             return true;
         }
         cast::voice_cast_available()
-            && cast::has_paired_sync_peer(dirs::local_data_dir().as_deref())
+            && cast::has_paired_sync_peer(self.local_data_dir_or_global().as_deref())
     }
 
     fn foreground_is_remote_client(&self, matched_session: Option<SessionId>) -> bool {
@@ -206,7 +201,7 @@ impl Router {
     }
 
     fn configure_voice_with_proxy(&mut self, config: &VoiceConfig, proxy: &str) {
-        let user_dir = dirs::user_dir();
+        let user_dir = self.user_dir_or_global();
         let exe_dir = exe_dir();
         self.voice.cancel_active("配置已更新");
         self.voice.offline = config.is_offline();
@@ -221,101 +216,6 @@ impl Router {
         };
         self.voice.transcriber =
             transcriber::build(config, proxy, user_dir.as_deref(), exe_dir.as_deref());
-    }
-
-    #[cfg(test)]
-    pub(in crate::dispatch) fn set_remote_voice_decoder(&mut self, decoder: RemoteVoiceDecoder) {
-        self.remote_voice.set_decoder(decoder);
-    }
-
-    pub(in crate::dispatch) fn remote_voice_status(&self) -> ServerMessage {
-        let offline = transcriber::offline_config_for_remote(
-            &self.config.voice,
-            dirs::user_dir().as_deref(),
-            exe_dir().as_deref(),
-        );
-        let problem = offline.problem();
-        let ready = problem.is_none();
-        let loaded = ready && qingjian_voice_offline::model_loaded();
-        let model = if offline.model.installed() {
-            offline.model.kind().id().to_owned()
-        } else {
-            String::new()
-        };
-        let reason = problem.as_ref().map(remote_offline_problem);
-        ServerMessage::RemoteVoiceStatusResult(RemoteVoiceStatusInfo {
-            ready,
-            loaded,
-            model,
-            reason,
-        })
-    }
-
-    pub(in crate::dispatch) fn submit_remote_voice_transcribe(
-        &mut self,
-        wav_base64: String,
-        hotwords: Vec<String>,
-        encoding: Option<String>,
-        sample_rate: Option<u32>,
-        trace_id: Option<String>,
-        reply: Sender<Option<ServerMessage>>,
-    ) {
-        if wav_base64.len() > MAX_REMOTE_VOICE_WAV_B64 {
-            let _ = reply.send(Some(ServerMessage::RemoteVoiceResult {
-                ok: false,
-                text: String::new(),
-                error: Some("录音超过电脑端处理上限，请缩短说话时长".to_owned()),
-                queue_ms: None,
-                decode_ms: None,
-                infer_ms: None,
-                model_loaded_before: None,
-            }));
-            return;
-        }
-        let mut cleaned: Vec<String> = hotwords
-            .into_iter()
-            .map(|word| word.trim().to_owned())
-            .filter(|word| !word.is_empty())
-            .take(MAX_REMOTE_VOICE_HOTWORDS)
-            .collect();
-        if cleaned.is_empty() {
-            cleaned = self
-                .engine
-                .voice_hotwords(qingjian_core::Engine::DEFAULT_VOICE_HOTWORDS)
-                .into_iter()
-                .take(MAX_REMOTE_VOICE_HOTWORDS)
-                .collect();
-        }
-        let offline = transcriber::offline_config_for_remote(
-            &self.config.voice,
-            dirs::user_dir().as_deref(),
-            exe_dir().as_deref(),
-        );
-        if !self.remote_voice.has_custom_decoder()
-            && let Some(problem) = offline.problem()
-        {
-            let _ = reply.send(Some(ServerMessage::RemoteVoiceResult {
-                ok: false,
-                text: String::new(),
-                error: Some(remote_offline_problem(&problem)),
-                queue_ms: None,
-                decode_ms: None,
-                infer_ms: None,
-                model_loaded_before: None,
-            }));
-            return;
-        }
-        self.remote_voice.try_submit(
-            RemoteVoiceSubmit {
-                config: offline,
-                wav_base64,
-                hotwords: cleaned,
-                encoding,
-                sample_rate,
-                trace_id,
-            },
-            reply,
-        );
     }
 
     /// 注入录音源工厂。Windows 的 `main` 传 WASAPI 工厂；`None` 表示没有录音（入口提示不可用）。
@@ -788,6 +688,9 @@ impl Router {
                     done = true;
                 }
             }
+            if done {
+                break;
+            }
         }
         if done {
             if let Some(active) = self.voice.active.take() {
@@ -811,15 +714,7 @@ impl Router {
     }
 }
 
-fn remote_offline_problem(error: &OfflineError) -> String {
-    match error {
-        OfflineError::ModelMissing => tr("voice_model").to_owned(),
-        OfflineError::Library(_) => tr("voice_engine").to_owned(),
-        other => other.describe(),
-    }
-}
-
-fn exe_dir() -> Option<std::path::PathBuf> {
+pub(super) fn exe_dir() -> Option<std::path::PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_path_buf))

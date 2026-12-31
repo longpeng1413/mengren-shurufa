@@ -55,11 +55,16 @@ impl TextService_Impl {
             // 设置程序 / 浏览器由 Server 起；前台权在点菜单的这边，让出去它的窗口才能到前面
             let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
         }
-        match self.engine.borrow_mut().as_mut() {
-            Some(client) => {
-                if let Err(error) = client.indicator(command) {
-                    log(format_args!("右键菜单发给 Server 失败: {error}"));
-                }
+        let result = self
+            .engine
+            .borrow_mut()
+            .as_mut()
+            .map(|client| client.indicator(command));
+        match result {
+            Some(Ok(())) => {}
+            Some(Err(error)) => {
+                log(format_args!("右键菜单发给 Server 失败: {error}"));
+                self.disconnect_for_error(&error);
             }
             None => log("右键菜单：没连上 Server"),
         }

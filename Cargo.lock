@@ -4449,7 +4449,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-clipboard-app"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "arboard",
  "bamboo-slip",
@@ -4787,7 +4787,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-settings"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "bamboo-slip",
  "bamboo-slip-i18n",
@@ -4892,7 +4892,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-server"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "bamboo-slip-i18n",
  "base64 0.23.1",
@@ -4925,7 +4925,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-translator"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "bamboo-slip-i18n",
  "dotenvy",
@@ -4944,7 +4944,7 @@ dependencies = [
 
 [[package]]
 name = "qingjian-windows-tsf"
-version = "0.6.12"
+version = "0.6.13"
 dependencies = [
  "qingjian-core",
  "qingjian-ipc",

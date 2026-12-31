@@ -26,13 +26,16 @@ pub enum CodecError {
 
 /// 写一帧：长度前缀 + JSON，然后 flush。
 pub fn write_message<W: Write, T: Serialize>(writer: &mut W, value: &T) -> Result<(), CodecError> {
-    let body = serde_json::to_vec(value)?;
-    let len = u32::try_from(body.len()).map_err(|_| CodecError::TooLarge(body.len()))?;
+    let mut frame = Vec::with_capacity(64);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, value)?;
+    let body_len = frame.len() - 4;
+    let len = u32::try_from(body_len).map_err(|_| CodecError::TooLarge(body_len))?;
     if len > MAX_FRAME {
-        return Err(CodecError::TooLarge(body.len()));
+        return Err(CodecError::TooLarge(body_len));
     }
-    writer.write_all(&len.to_le_bytes())?;
-    writer.write_all(&body)?;
+    frame[..4].copy_from_slice(&len.to_le_bytes());
+    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }
@@ -67,4 +70,44 @@ fn read_fully_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor, Write};
+
+    use super::{read_message, write_message};
+
+    struct CountingWriter {
+        writes: usize,
+        buf: Vec<u8>,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_message_emits_length_and_payload_in_a_single_write() {
+        let mut writer = CountingWriter {
+            writes: 0,
+            buf: Vec::new(),
+        };
+        let payload = ("ping".to_owned(), 42u32);
+        write_message(&mut writer, &payload).expect("write single frame");
+        assert_eq!(writer.writes, 1, "frame must be written in one syscall");
+        let mut cursor = Cursor::new(writer.buf);
+        let decoded: Option<(String, u32)> = read_message(&mut cursor).expect("read single frame");
+        assert_eq!(decoded, Some(payload));
+        let eof: Option<(String, u32)> = read_message(&mut cursor).expect("eof");
+        assert_eq!(eof, None);
+    }
 }

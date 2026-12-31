@@ -4,8 +4,14 @@ use std::thread;
 use std::time::Instant;
 
 use base64::Engine as _;
-use qingjian_platform::protocol::ServerMessage;
-use qingjian_voice_offline::OfflineConfig;
+use qingjian_platform::protocol::{
+    MAX_REMOTE_VOICE_HOTWORDS, MAX_REMOTE_VOICE_WAV_B64, RemoteVoiceStatusInfo, ServerMessage,
+};
+use qingjian_platform::windows_text::tr;
+use qingjian_voice_offline::{OfflineConfig, OfflineError};
+
+use super::super::Router;
+use super::{exe_dir, transcriber};
 
 const QUEUE_CAPACITY: usize = 2;
 const BUSY_ERROR: &str = "电脑端语音识别正忙，请稍后重试";
@@ -192,5 +198,98 @@ fn error_result(error: String) -> ServerMessage {
         decode_ms: None,
         infer_ms: None,
         model_loaded_before: None,
+    }
+}
+
+fn remote_offline_problem(error: &OfflineError) -> String {
+    match error {
+        OfflineError::ModelMissing => tr("voice_model").to_owned(),
+        OfflineError::Library(_) => tr("voice_engine").to_owned(),
+        other => other.describe(),
+    }
+}
+
+impl Router {
+    #[cfg(test)]
+    pub(in crate::dispatch) fn set_remote_voice_decoder(&mut self, decoder: RemoteVoiceDecoder) {
+        self.remote_voice.set_decoder(decoder);
+    }
+
+    pub(in crate::dispatch) fn remote_voice_status(&self) -> ServerMessage {
+        let user_dir = self.user_dir_or_global();
+        let offline = transcriber::offline_config_for_remote(
+            &self.config.voice,
+            user_dir.as_deref(),
+            exe_dir().as_deref(),
+        );
+        let problem = offline.problem();
+        let ready = problem.is_none();
+        let loaded = ready && qingjian_voice_offline::model_loaded();
+        let model = if offline.model.installed() {
+            offline.model.kind().id().to_owned()
+        } else {
+            String::new()
+        };
+        let reason = problem.as_ref().map(remote_offline_problem);
+        ServerMessage::RemoteVoiceStatusResult(RemoteVoiceStatusInfo {
+            ready,
+            loaded,
+            model,
+            reason,
+        })
+    }
+
+    pub(in crate::dispatch) fn submit_remote_voice_transcribe(
+        &mut self,
+        wav_base64: String,
+        hotwords: Vec<String>,
+        encoding: Option<String>,
+        sample_rate: Option<u32>,
+        trace_id: Option<String>,
+        reply: Sender<Option<ServerMessage>>,
+    ) {
+        if wav_base64.len() > MAX_REMOTE_VOICE_WAV_B64 {
+            let _ = reply.send(Some(error_result(
+                "录音超过电脑端处理上限，请缩短说话时长".to_owned(),
+            )));
+            return;
+        }
+        let mut cleaned: Vec<String> = hotwords
+            .into_iter()
+            .map(|word| word.trim().to_owned())
+            .filter(|word| !word.is_empty())
+            .take(MAX_REMOTE_VOICE_HOTWORDS)
+            .collect();
+        if cleaned.is_empty() {
+            cleaned = self
+                .engine
+                .voice_hotwords(qingjian_core::Engine::DEFAULT_VOICE_HOTWORDS)
+                .into_iter()
+                .take(MAX_REMOTE_VOICE_HOTWORDS)
+                .collect();
+        }
+        let user_dir = self.user_dir_or_global();
+        let offline = transcriber::offline_config_for_remote(
+            &self.config.voice,
+            user_dir.as_deref(),
+            exe_dir().as_deref(),
+        );
+        if !self.remote_voice.has_custom_decoder()
+            && let Some(problem) = offline.problem()
+        {
+            let _ = reply.send(Some(error_result(remote_offline_problem(&problem))));
+            return;
+        }
+        self.remote_voice.try_submit(
+            RemoteVoiceSubmit {
+                config: offline,
+                wav_base64,
+                hotwords: cleaned,
+                encoding,
+                sample_rate,
+                trace_id,
+            },
+            reply,
+        );
     }
 }

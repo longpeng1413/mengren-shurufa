@@ -20,6 +20,6 @@ pub(super) enum Next {
         request: u64,
     },
 
-    /// 转发出错、已断连：放行本键。
-    Abort,
+    /// 转发出错已断连，`was_composing` 记录断连前是否处于组句态（含 `preedit = window`）。
+    Abort { was_composing: bool },
 }

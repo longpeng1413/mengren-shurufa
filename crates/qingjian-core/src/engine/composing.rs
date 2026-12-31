@@ -244,7 +244,17 @@ impl Engine {
             return true;
         }
         self.note_edit();
-        self.composition.backspace()
+        let changed = self.composition.backspace();
+        if self.composition.is_empty() && self.held.is_empty() {
+            self.clear_composition_metrics();
+        }
+        changed
+    }
+
+    pub(in crate::engine) fn clear_composition_metrics(&mut self) {
+        self.composition_started = None;
+        self.retype_snapshot = None;
+        self.page_turns = 0;
     }
 
     pub fn clear(&mut self) {
@@ -264,7 +274,11 @@ impl Engine {
 
     pub fn delete_forward(&mut self) -> bool {
         self.note_edit();
-        self.composition.delete_forward()
+        let changed = self.composition.delete_forward();
+        if self.composition.is_empty() && self.held.is_empty() {
+            self.clear_composition_metrics();
+        }
+        changed
     }
 
     /// 删掉光标前的一个音节（壳里 ⌥⌫）：全拼按最优切分的最后一个音节连同它后面的 `'`，切不动的尾巴整个删；
@@ -277,7 +291,11 @@ impl Engine {
         let plain =
             self.raw_mode() || self.expression_mode() || self.question_mode() || self.zhuyin;
         let len = unit_len_before(before, self.shuangpin.is_some(), plain);
-        self.composition.delete_before_cursor(len)
+        let changed = self.composition.delete_before_cursor(len);
+        if self.composition.is_empty() && self.held.is_empty() {
+            self.clear_composition_metrics();
+        }
+        changed
     }
 
     /// 光标向左跳过一个音节，遇 `'` 连它一起跳过。光标在开头时返回 `false`。
@@ -304,7 +322,11 @@ impl Engine {
     pub fn delete_to_start(&mut self) -> bool {
         self.note_edit();
         let cursor = self.composition.cursor();
-        self.composition.delete_before_cursor(cursor)
+        let changed = self.composition.delete_before_cursor(cursor);
+        if self.composition.is_empty() && self.held.is_empty() {
+            self.clear_composition_metrics();
+        }
+        changed
     }
 
     pub fn move_cursor_left(&mut self) -> bool {
@@ -434,6 +456,7 @@ impl Engine {
         // 补的空格要在组句清空前判（还没上屏过时靠组句开始时的应用前文），并先于这次上屏记下
         let lead = self.auto_space_before(&raw);
         self.composition.clear();
+        self.composition_started = None;
         self.traditional.forget();
         self.remember_commit(LastCommit::plain(&raw));
         self.punctuation.note_committed(&raw);

@@ -13,7 +13,6 @@ use qingjian_ipc::SwitchKeys;
 use qingjian_ipc::protocol::InputSettings;
 
 use super::TextService_Impl;
-use super::connection::DisconnectReason;
 use crate::com::key::preserved;
 use crate::com::log::log;
 use crate::com::mode::{self, ModeButton, ModeState, sink};
@@ -201,7 +200,7 @@ impl TextService_Impl {
                 log(format_args!(
                     "上报中英模式失败，保留本地待同步状态: {error}"
                 ));
-                self.disconnect(DisconnectReason::TransientIo);
+                self.disconnect_for_error(&error);
                 false
             }
             None => false,
@@ -292,7 +291,7 @@ impl TextService_Impl {
             }
             Some(Err(error)) => {
                 log(format_args!("同步中英模式失败，断开，下一键重连: {error}"));
-                self.disconnect(DisconnectReason::TransientIo);
+                self.disconnect_for_error(&error);
             }
             None => {}
         }
@@ -449,7 +448,7 @@ impl TextService_Impl {
             .map(|client| client.mode_changed(english, vietnamese));
         if let Some(Err(error)) = result {
             log(format_args!("上报中英模式失败: {error}"));
-            self.disconnect(DisconnectReason::TransientIo);
+            self.disconnect_for_error(&error);
         }
     }
 

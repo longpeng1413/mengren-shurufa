@@ -49,7 +49,7 @@ impl TextService_Impl {
                 Err(error) => {
                     log(format_args!("失焦上屏失败，断开，下一键重连: {error}"));
                     drop(guard);
-                    self.disconnect(super::connection::DisconnectReason::TransientIo);
+                    self.disconnect_for_error(&error);
                     return;
                 }
             }

@@ -45,7 +45,7 @@ impl TextService_Impl {
             Some(Ok(())) => true,
             Some(Err(error)) => {
                 log(format_args!("切换标点失败: {error}"));
-                self.disconnect(super::connection::DisconnectReason::TransientIo);
+                self.disconnect_for_error(&error);
                 false
             }
             None => false,

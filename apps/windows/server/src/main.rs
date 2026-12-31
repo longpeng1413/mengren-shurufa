@@ -293,13 +293,6 @@ fn main() -> ExitCode {
     let usage_path = user_dir().map(|dir| dir.join(qingjian_predict::API_USAGE_FILE));
     qingjian_windows_server::clipboard_process::sync(config.clipboard.enabled);
     dispatch::attach_cloud(&mut engine, &config.predict, usage_path);
-    // 开机默认输入法：Server 随登录启动，每次启动按开关对一遍（已对就不动）
-    {
-        let on = config.general.default_input_method;
-        let _ = std::thread::Builder::new()
-            .name("qingjian-default-ime".to_owned())
-            .spawn(move || qingjian_windows_server::default_ime::apply(on));
-    }
     let router_config = RouterConfig::from(&config);
     let mut router = Router::new(engine, router_config.clone());
     let vietnamese_enabled =
@@ -366,6 +359,7 @@ fn main() -> ExitCode {
             root.clone(),
             dispatch::DataDirs {
                 user_root: user.clone(),
+                local_data: qingjian_platform::dirs::local_data_dir(),
                 bundled_dicts: bundled_dicts_dir,
                 bundled_codes: bundled_codes_dir,
                 bundled_schemes: dispatch::find_bundled_schemes(&root),
@@ -374,6 +368,8 @@ fn main() -> ExitCode {
             },
         );
     }
+    #[cfg(windows)]
+    router.sync_startup_default_ime(config.general.default_input_method);
     tracing::info!(
         dict = %dict.display(),
         glossary = glossary.as_ref().map(|(_, p)| p.display().to_string()).unwrap_or_default(),
@@ -480,13 +476,11 @@ fn serve(
         qingjian_windows_server::lookup::start();
         hotkey::install(hotkey_work, &voice, translator);
     });
-    // 长按 Win 的计时线程：用户按住 Win 不动时没有别的按键事件，靠它到点推进。
     let _ = std::thread::Builder::new()
         .name("qingjian-voice-hold".to_owned())
         .spawn(move || {
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                hotkey::tick_hold();
+                hotkey::wait_and_tick_hold();
             }
         });
     match UiHandle::spawn(on_status, on_click, on_panel, start_hook) {

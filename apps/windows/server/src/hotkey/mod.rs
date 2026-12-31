@@ -2,12 +2,17 @@
 //!
 //! 低级键盘 / 鼠标钩子装在专用线程上：钩子回调必须在 LowLevelHooksTimeout（约 1 秒）内返回，
 //! 超时多次后系统会静默卸掉钩子，放在要画候选窗的 UI 线程上，机器一卡快捷键就永久失灵。
-use crate::dispatch::{TranslatorKeys, VoiceInsertResult};
+mod inject;
+
+pub use self::inject::insert_voice;
+#[cfg(test)]
+use self::inject::{VOICE_SEND_CHUNK, deliver_chunks_with, encode_unicode_inputs};
+
+use crate::dispatch::TranslatorKeys;
 use crate::ipc::Work;
-use qingjian_platform::foreground::InputFocus;
 use qingjian_platform::{KeyCombo, VoiceConfig, VoiceHotkey, global_hotkey};
 use std::sync::{
-    Mutex, OnceLock,
+    Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::Sender,
 };
@@ -18,9 +23,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, MapVirtualKeyW,
-    SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LWIN, VK_MENU, VK_RCONTROL as RIGHT_CTRL,
-    VK_RWIN, VK_SHIFT,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
+    VIRTUAL_KEY, VK_LCONTROL, VK_MENU, VK_RCONTROL as RIGHT_CTRL,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, HC_ACTION, KBDLLHOOKSTRUCT, LLKHF_INJECTED, MSG,
@@ -31,7 +35,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 pub static LISTENING: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+static STATE_WAKE: Condvar = Condvar::new();
 type Combo = (u32, u32);
+struct SwallowedKey {
+    vk: u32,
+    mods: u32,
+    last_seen: Instant,
+    is_voice: bool,
+}
+
+struct KeyInput {
+    vk: u32,
+    down: bool,
+    injected: bool,
+    now: Instant,
+    actual_modifiers: u8,
+    listening: bool,
+}
+
 struct State {
     work: Sender<Work>,
     voice: VoiceHotkey,
@@ -39,9 +60,10 @@ struct State {
     speak: Option<Combo>,
     translate: Option<Combo>,
     modifiers: u8,
+    modifier_pressed_at: [Option<Instant>; 8],
     pending: Option<(u32, Instant)>,
     held_voice: Option<u32>,
-    swallowed: Vec<u32>,
+    swallowed: Vec<SwallowedKey>,
     /// 吞掉了带 Win / Alt 的组合主键：钩子返回后补发遮罩键，免得松开 Win 弹开始菜单、松开 Alt 激活菜单栏。
     mask: bool,
     /// 双击右 Ctrl 打开翻译窗口。
@@ -58,6 +80,12 @@ const VK_RCONTROL: u32 = 0xA3;
 const VK_RSHIFT: u32 = 0xA1;
 const TAP_MAX: Duration = Duration::from_millis(300);
 const DOUBLE_GAP: Duration = Duration::from_millis(400);
+/// `WH_KEYBOARD_LL` 早于 `GetAsyncKeyState` 更新：后台校准跳过刚按下不久的放行修饰键，避免误杀长按语音。
+const RECONCILE_GRACE: Duration = Duration::from_millis(40);
+/// 超过首次连发延迟上限（约 1000ms）的同键按下按丢 `WM_KEYUP` 后的新按键处理。
+const SWALLOWED_REPEAT_TIMEOUT: Duration = Duration::from_millis(1500);
+const SWALLOWED_STALE_TIMEOUT: Duration = Duration::from_millis(2000);
+const MOD_RELEASE_KEYUP_GRACE: Duration = Duration::from_millis(200);
 const fn physical_bit(vk: u32) -> u8 {
     match vk {
         0xA4 | 0xA5 => 1 << (vk - 0xA4),
@@ -65,6 +93,14 @@ const fn physical_bit(vk: u32) -> u8 {
         0xA0 | 0xA1 => 16 << (vk - 0xA0),
         0x5B | 0x5C => 64 << (vk - 0x5B),
         _ => 0,
+    }
+}
+const fn physical_index(vk: u32) -> Option<usize> {
+    let bit = physical_bit(vk);
+    if bit == 0 {
+        None
+    } else {
+        Some(bit.trailing_zeros() as usize)
     }
 }
 fn query_vk_down(vk: u32) -> bool {
@@ -102,12 +138,50 @@ impl State {
         self.tap_press = None;
         self.last_tap = None;
     }
-    fn reconcile_modifiers(&mut self, actual: u8, active_vk: Option<u32>) {
-        // WH_KEYBOARD_LL 早于 GetAsyncKeyState 更新，保留当前键位
-        let keep = actual | active_vk.map_or(0, physical_bit);
+    fn current_mods(&self) -> u32 {
+        (0..4).fold(0, |mask, i| {
+            mask | (u32::from(self.modifiers & (3 << (2 * i)) != 0) << i)
+        })
+    }
+    fn push_swallowed(&mut self, vk: u32, mods: u32, now: Instant, is_voice: bool) {
+        self.swallowed.push(SwallowedKey {
+            vk,
+            mods,
+            last_seen: now,
+            is_voice,
+        });
+    }
+    fn remove_swallowed(&mut self, index: usize) {
+        self.swallowed.swap_remove(index);
+    }
+    fn clear_swallowed(&mut self) {
+        self.swallowed.clear();
+    }
+    fn reconcile_modifiers(&mut self, actual: u8, active_vk: Option<u32>, now: Instant) {
+        let recent = if active_vk.is_none() {
+            self.modifier_pressed_at
+                .iter()
+                .enumerate()
+                .fold(0u8, |mask, (idx, pressed)| {
+                    if pressed.is_some_and(|at| now.saturating_duration_since(at) < RECONCILE_GRACE)
+                    {
+                        mask | (1u8 << idx)
+                    } else {
+                        mask
+                    }
+                })
+        } else {
+            0
+        };
+        let keep = actual | active_vk.map_or(0, physical_bit) | recent;
         let dropped = self.modifiers & !keep;
         self.modifiers &= keep;
         if dropped != 0 {
+            for (idx, slot) in self.modifier_pressed_at.iter_mut().enumerate() {
+                if dropped & (1u8 << idx) != 0 {
+                    *slot = None;
+                }
+            }
             if self
                 .pending
                 .is_some_and(|(key, _)| physical_bit(key) & dropped != 0)
@@ -127,35 +201,80 @@ impl State {
             }
         }
     }
+    /// `WH_KEYBOARD_LL` 吞掉的键不会写入 `GetAsyncKeyState`，改按放行修饰键、`listening` 与超时回收孤儿条目。
+    fn reconcile_swallowed(&mut self, now: Instant, listening: bool) {
+        let current_mods = self.current_mods();
+        let mut i = 0;
+        while i < self.swallowed.len() {
+            let entry = &self.swallowed[i];
+            let age = now.saturating_duration_since(entry.last_seen);
+            let mods_released = entry.mods != 0 && (current_mods & entry.mods) != entry.mods;
+            let stale = if entry.is_voice {
+                (!listening || mods_released) && age >= SWALLOWED_STALE_TIMEOUT
+            } else if mods_released {
+                age >= MOD_RELEASE_KEYUP_GRACE
+            } else {
+                age >= SWALLOWED_STALE_TIMEOUT
+            };
+            if stale {
+                let vk = entry.vk;
+                self.remove_swallowed(i);
+                self.release(vk);
+            } else {
+                i += 1;
+            }
+        }
+    }
     #[cfg(test)]
     fn key(&mut self, vk: u32, down: bool, injected: bool, now: Instant) -> bool {
-        let actual = self.modifiers;
-        let vk_was_down = self.swallowed.contains(&vk);
-        self.key_with_actual(vk, down, injected, now, actual, vk_was_down)
+        let actual_modifiers = self.modifiers;
+        let listening = LISTENING.load(Ordering::Acquire);
+        self.key_with_actual(KeyInput {
+            vk,
+            down,
+            injected,
+            now,
+            actual_modifiers,
+            listening,
+        })
     }
-    fn key_with_actual(
-        &mut self,
-        vk: u32,
-        down: bool,
-        injected: bool,
-        now: Instant,
-        actual_modifiers: u8,
-        vk_was_down: bool,
-    ) -> bool {
-        if injected {
+    fn key_with_actual(&mut self, input: KeyInput) -> bool {
+        if input.injected {
             return false;
         }
-        self.reconcile_modifiers(actual_modifiers, Some(vk));
-        if let Some(index) = self.swallowed.iter().position(|k| *k == vk) {
+        let KeyInput {
+            vk,
+            down,
+            now,
+            actual_modifiers,
+            listening,
+            ..
+        } = input;
+        self.reconcile_modifiers(actual_modifiers, Some(vk), now);
+        let current_mods = self.current_mods();
+        if let Some(index) = self.swallowed.iter().position(|entry| entry.vk == vk) {
             if !down {
-                self.swallowed.swap_remove(index);
+                self.remove_swallowed(index);
                 self.release(vk);
                 return true;
             }
-            if vk_was_down {
+            let entry = &mut self.swallowed[index];
+            let age = now.saturating_duration_since(entry.last_seen);
+            let voice_mods_released = entry.mods != 0 && (current_mods & entry.mods) != entry.mods;
+            let still_held_repeat = if entry.is_voice {
+                if voice_mods_released {
+                    age <= SWALLOWED_REPEAT_TIMEOUT
+                } else {
+                    listening || age <= SWALLOWED_REPEAT_TIMEOUT
+                }
+            } else {
+                (entry.mods == 0 || current_mods == entry.mods) && age <= SWALLOWED_REPEAT_TIMEOUT
+            };
+            if still_held_repeat {
+                entry.last_seen = now;
                 return true;
             }
-            self.swallowed.swap_remove(index);
+            self.remove_swallowed(index);
             self.release(vk);
         }
         let physical = physical_bit(vk);
@@ -182,19 +301,25 @@ impl State {
                 {
                     self.pending = None;
                 }
-                if self.modifiers & physical == 0
-                    && matches!(
+                if self.modifiers & physical == 0 {
+                    if let Some(idx) = physical_index(vk) {
+                        self.modifier_pressed_at[idx] = Some(now);
+                    }
+                    if matches!(
                         (self.voice, vk),
                         (VoiceHotkey::RightAlt, 0xA5)
                             | (VoiceHotkey::RightCtrl, 0xA3)
                             | (VoiceHotkey::Win, 0x5B | 0x5C)
-                    )
-                {
-                    self.pending = Some((vk, now));
+                    ) {
+                        self.pending = Some((vk, now));
+                    }
                 }
                 self.modifiers |= physical;
             } else {
                 self.modifiers &= !physical;
+                if let Some(idx) = physical_index(vk) {
+                    self.modifier_pressed_at[idx] = None;
+                }
                 if self.pending.is_some_and(|(key, _)| key == vk) {
                     self.pending = None;
                 }
@@ -211,25 +336,22 @@ impl State {
         if self.held_voice.is_some_and(|held| held != vk) {
             self.cancel_hold();
         }
-        let mods = (0..4).fold(0, |mask, i| {
-            mask | (u32::from(self.modifiers & (3 << (2 * i)) != 0) << i)
-        });
+        let mods = self.current_mods();
         let pressed = Some((mods, vk));
-        let work = if vk == 0x1B && (LISTENING.load(Ordering::Acquire) || self.held_voice.is_some())
-        {
+        let (work, is_voice) = if vk == 0x1B && (listening || self.held_voice.is_some()) {
             self.held_voice = None;
-            Work::VoiceCancel
+            (Work::VoiceCancel, false)
         } else if self.translate == pressed {
             self.mask = mods & (MOD_ALT | MOD_WIN) != 0;
-            Work::OpenTranslator
+            (Work::OpenTranslator, false)
         } else if self.voice == VoiceHotkey::Shortcut && self.speak == pressed {
             self.mask = mods & (MOD_ALT | MOD_WIN) != 0;
             self.held_voice = Some(vk);
-            Work::VoiceKey { down: true }
+            (Work::VoiceKey { down: true }, true)
         } else {
             return false;
         };
-        self.swallowed.push(vk);
+        self.push_swallowed(vk, mods, now, is_voice);
         let _ = self.work.send(work);
         true
     }
@@ -277,9 +399,58 @@ impl State {
             let _ = self.work.send(Work::VoiceCancel);
         }
     }
+    #[cfg(test)]
     fn tick_with_actual(&mut self, now: Instant, actual_modifiers: u8) -> bool {
-        self.reconcile_modifiers(actual_modifiers, None);
+        self.tick_with_actual_listening(now, actual_modifiers, LISTENING.load(Ordering::Acquire))
+    }
+    fn tick_with_actual_listening(
+        &mut self,
+        now: Instant,
+        actual_modifiers: u8,
+        listening: bool,
+    ) -> bool {
+        self.reconcile_modifiers(actual_modifiers, None, now);
+        self.reconcile_swallowed(now, listening);
         self.tick(now)
+    }
+    #[cfg(test)]
+    fn next_hold_wait(&self, now: Instant) -> Option<Duration> {
+        self.next_hold_wait_with_listening(now, LISTENING.load(Ordering::Acquire))
+    }
+    fn next_hold_wait_with_listening(&self, now: Instant, listening: bool) -> Option<Duration> {
+        let mut soonest: Option<Duration> = None;
+        let mut consider = |wait: Duration| {
+            soonest = Some(soonest.map_or(wait, |cur| cur.min(wait)));
+        };
+        if let Some((_, start)) = self.pending {
+            let remaining = self
+                .hold
+                .saturating_sub(now.saturating_duration_since(start));
+            consider(remaining.min(Duration::from_millis(25)));
+        }
+        if self.modifiers != 0 || self.held_voice.is_some() {
+            consider(Duration::from_millis(50));
+        }
+        if !self.swallowed.is_empty() {
+            let current_mods = self.current_mods();
+            for entry in &self.swallowed {
+                let age = now.saturating_duration_since(entry.last_seen);
+                let mods_released = entry.mods != 0 && (current_mods & entry.mods) != entry.mods;
+                let wait = if entry.is_voice {
+                    if !listening || mods_released {
+                        SWALLOWED_STALE_TIMEOUT.saturating_sub(age)
+                    } else {
+                        Duration::from_millis(50)
+                    }
+                } else if mods_released {
+                    MOD_RELEASE_KEYUP_GRACE.saturating_sub(age)
+                } else {
+                    SWALLOWED_STALE_TIMEOUT.saturating_sub(age)
+                };
+                consider(wait);
+            }
+        }
+        soonest
     }
     fn tick(&mut self, now: Instant) -> bool {
         if let Some((vk, start)) = self.pending
@@ -306,6 +477,7 @@ pub fn install(work: Sender<Work>, voice: &VoiceConfig, translator: TranslatorKe
         speak: None,
         translate: None,
         modifiers: 0,
+        modifier_pressed_at: [None; 8],
         pending: None,
         held_voice: None,
         swallowed: Vec::new(),
@@ -329,6 +501,7 @@ pub fn install(work: Sender<Work>, voice: &VoiceConfig, translator: TranslatorKe
     *STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
+    STATE_WAKE.notify_one();
     let spawned = std::thread::Builder::new()
         .name("qingjian-hotkey".to_owned())
         .spawn(|| unsafe {
@@ -359,9 +532,10 @@ pub fn reconfigure(voice: &VoiceConfig, translator: TranslatorKeys) {
         .as_mut()
     {
         state.configure(voice, translator);
-        state.swallowed.clear();
-        state.reconcile_modifiers(query_actual_modifiers(), None);
+        state.clear_swallowed();
+        state.reconcile_modifiers(query_actual_modifiers(), None, Instant::now());
     }
+    STATE_WAKE.notify_one();
 }
 unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     qingjian_platform::ffi::guard_with(
@@ -378,26 +552,37 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 } else if up {
                     crate::lookup::on_key_up(k.vkCode);
                 }
-                let (actual_modifiers, vk_was_down) = if injected {
-                    (0, false)
+                let actual_modifiers = if injected {
+                    0
                 } else {
-                    (query_actual_modifiers(), query_vk_down(k.vkCode))
+                    query_actual_modifiers()
                 };
-                let (swallow, mask) = STATE
+                let listening = LISTENING.load(Ordering::Acquire);
+                let (swallow, mask, wake_hold) = STATE
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_mut()
-                    .map_or((false, false), |s| {
-                        let swallow = s.key_with_actual(
-                            k.vkCode,
+                    .map_or((false, false, false), |s| {
+                        let now = Instant::now();
+                        let before = s.next_hold_wait_with_listening(now, listening);
+                        let swallow = s.key_with_actual(KeyInput {
+                            vk: k.vkCode,
                             down,
                             injected,
-                            Instant::now(),
+                            now,
                             actual_modifiers,
-                            vk_was_down,
-                        );
-                        (swallow, std::mem::take(&mut s.mask))
+                            listening,
+                        });
+                        let after = s.next_hold_wait_with_listening(now, listening);
+                        (
+                            swallow,
+                            std::mem::take(&mut s.mask),
+                            should_wake_hold(before, after),
+                        )
                     });
+                if wake_hold {
+                    STATE_WAKE.notify_one();
+                }
                 // 锁放开后再注入：注入的键会再进一次本钩子
                 if mask {
                     send_mask();
@@ -441,14 +626,66 @@ unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
 }
 pub fn tick_hold() {
     let actual = query_actual_modifiers();
+    let listening = LISTENING.load(Ordering::Acquire);
     let fired = STATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .as_mut()
-        .is_some_and(|s| s.tick_with_actual(Instant::now(), actual));
+        .is_some_and(|s| s.tick_with_actual_listening(Instant::now(), actual, listening));
     if fired {
         send_mask();
     }
+}
+
+fn should_wake_hold(before: Option<Duration>, after: Option<Duration>) -> bool {
+    match (before, after) {
+        (None, Some(_)) => true,
+        (Some(prev), Some(next)) => next < prev,
+        _ => false,
+    }
+}
+
+fn wait_until_hold_due(state: &Mutex<Option<State>>, wake: &Condvar, listening: impl Fn() -> bool) {
+    let mut guard = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let now = Instant::now();
+        let next = guard
+            .as_ref()
+            .and_then(|s| s.next_hold_wait_with_listening(now, listening()));
+        match next {
+            None => {
+                deadline = None;
+                guard = wake
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            Some(wait) => {
+                let target = deadline.map_or(now + wait, |old| old.min(now + wait));
+                deadline = Some(target);
+                let Some(remaining) = target.checked_duration_since(now) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next_guard, wait_result) = wake
+                    .wait_timeout(guard, remaining)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next_guard;
+                if wait_result.timed_out() || Instant::now() >= target {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub fn wait_and_tick_hold() {
+    wait_until_hold_due(&STATE, &STATE_WAKE, || LISTENING.load(Ordering::Acquire));
+    tick_hold();
 }
 
 /// 补发未分配键 0xE8（Alt 按住时补发对侧 Ctrl），防止松开 Win/Alt 触发开始菜单或 WinUI 访问键。
@@ -488,157 +725,5 @@ fn tap(key: VIRTUAL_KEY) -> [INPUT; 2] {
     [input(extended), input(extended | KEYEVENTF_KEYUP)]
 }
 
-const VOICE_SEND_CHUNK: usize = 64;
-const VOICE_CHUNK_GAP: Duration = Duration::from_millis(1);
-
-fn encode_unicode_inputs(text: &str) -> Vec<INPUT> {
-    text.encode_utf16()
-        .flat_map(|unit| {
-            [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wScan: unit,
-                        dwFlags: flags,
-                        ..Default::default()
-                    },
-                },
-            })
-        })
-        .collect()
-}
-
-fn voice_sender() -> &'static Sender<(InputFocus, Vec<INPUT>)> {
-    static SENDER: OnceLock<Sender<(InputFocus, Vec<INPUT>)>> = OnceLock::new();
-    SENDER.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<(InputFocus, Vec<INPUT>)>();
-        if let Err(error) = std::thread::Builder::new()
-            .name("qingjian-voice-send".to_owned())
-            .spawn(move || {
-                for (target, keys) in rx {
-                    send_chunked(target, &keys);
-                }
-            })
-        {
-            tracing::warn!(%error, "cannot spawn voice send worker");
-        }
-        tx
-    })
-}
-
-fn send_chunked(target: InputFocus, keys: &[INPUT]) {
-    deliver_chunks_with(
-        keys,
-        || InputFocus::current() == Some(target),
-        |chunk| {
-            let written = unsafe { SendInput(chunk, size_of::<INPUT>() as i32) };
-            if written as usize != chunk.len() {
-                tracing::warn!(
-                    written,
-                    expected = chunk.len(),
-                    "Unicode input chunk delivery failed"
-                );
-                return false;
-            }
-            true
-        },
-        || std::thread::sleep(VOICE_CHUNK_GAP),
-    );
-}
-
-fn deliver_chunks_with(
-    keys: &[INPUT],
-    mut focus_matches: impl FnMut() -> bool,
-    mut send_batch: impl FnMut(&[INPUT]) -> bool,
-    mut pause: impl FnMut(),
-) -> bool {
-    let mut chunks = keys.chunks(VOICE_SEND_CHUNK).peekable();
-    while let Some(chunk) = chunks.next() {
-        if !focus_matches() {
-            return false;
-        }
-        if !send_batch(chunk) {
-            return false;
-        }
-        if chunks.peek().is_some() {
-            pause();
-        }
-    }
-    true
-}
-
-pub fn insert_voice(target: InputFocus, text: &str) -> VoiceInsertResult {
-    if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
-        .iter()
-        .any(|key| unsafe { GetAsyncKeyState(key.0.into()) } < 0)
-    {
-        return VoiceInsertResult::Busy;
-    }
-    let keys = encode_unicode_inputs(text);
-    if InputFocus::current() != Some(target) {
-        return VoiceInsertResult::Failed;
-    }
-    if keys.len() <= VOICE_SEND_CHUNK {
-        let written = unsafe { SendInput(&keys, size_of::<INPUT>() as i32) };
-        if written as usize == keys.len() {
-            VoiceInsertResult::Sent
-        } else {
-            tracing::warn!(
-                written,
-                expected = keys.len(),
-                "Unicode input delivery failed"
-            );
-            VoiceInsertResult::Failed
-        }
-    } else if voice_sender().send((target, keys)).is_ok() {
-        VoiceInsertResult::Sent
-    } else {
-        VoiceInsertResult::Failed
-    }
-}
-
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod chunk_tests {
-    use super::{VOICE_SEND_CHUNK, deliver_chunks_with, encode_unicode_inputs};
-
-    #[test]
-    fn long_text_splits_into_64_event_chunks_and_aborts_on_focus_loss() {
-        let keys = encode_unicode_inputs(&"中".repeat(70));
-        assert_eq!(keys.len(), 140);
-
-        let mut sizes = Vec::new();
-        let mut pauses = 0usize;
-        let ok = deliver_chunks_with(
-            &keys,
-            || true,
-            |chunk| {
-                sizes.push(chunk.len());
-                true
-            },
-            || pauses += 1,
-        );
-        assert!(ok);
-        assert_eq!(sizes, vec![VOICE_SEND_CHUNK, VOICE_SEND_CHUNK, 12]);
-        assert_eq!(pauses, 2);
-
-        let mut checks = 0usize;
-        let mut sent_before_abort = 0usize;
-        let aborted = deliver_chunks_with(
-            &keys,
-            || {
-                checks += 1;
-                checks <= 2
-            },
-            |_| {
-                sent_before_abort += 1;
-                true
-            },
-            || {},
-        );
-        assert!(!aborted);
-        assert_eq!(sent_before_abort, 2);
-    }
-}

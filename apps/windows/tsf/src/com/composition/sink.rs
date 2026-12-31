@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::rc::Rc;
 
 use windows::Win32::UI::TextServices::{
@@ -35,6 +36,36 @@ impl ITfCompositionSink_Impl for CompositionSink_Impl {
         crate::com::ffi::ffi_guard_result(|| {
             log("组句被应用终止，清本地状态");
             self.shared.terminated();
+            Ok(())
+        })
+    }
+}
+
+/// 瞬态组句提交专用的轻量接收器：只记录宿主是否提前终止，不触发 [`Shared::terminated`]。
+#[implement(ITfCompositionSink)]
+pub(super) struct TransientCompositionSink {
+    terminated: Rc<Cell<bool>>,
+
+    _module_ref: crate::com::module_ref::ModuleRefGuard,
+}
+
+impl TransientCompositionSink {
+    pub(super) fn new(terminated: Rc<Cell<bool>>) -> Self {
+        Self {
+            terminated,
+            _module_ref: crate::com::module_ref::ModuleRefGuard::new(),
+        }
+    }
+}
+
+impl ITfCompositionSink_Impl for TransientCompositionSink_Impl {
+    fn OnCompositionTerminated(
+        &self,
+        _ecwrite: u32,
+        _composition: Ref<ITfComposition>,
+    ) -> Result<()> {
+        crate::com::ffi::ffi_guard_result(|| {
+            self.terminated.set(true);
             Ok(())
         })
     }

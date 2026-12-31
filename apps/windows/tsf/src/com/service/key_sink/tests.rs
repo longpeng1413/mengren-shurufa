@@ -170,7 +170,9 @@ fn passthrough_digits_go_to_the_app_not_ime_insert() {
         commit: None,
         preedit: String::new(),
     }));
-    assert!(digit_passthrough_native(&Next::Abort));
+    assert!(digit_passthrough_native(&Next::Abort {
+        was_composing: false,
+    }));
     // `-` `=` 等非数字仍由壳插入；有前缀 / 已 Consumed 时不能 Test 放行
     assert!(!passthrough_digit_to_app('-', None));
     assert!(!passthrough_digit_to_app('3', Some("hello")));
@@ -213,4 +215,116 @@ fn edit_signal_kind_maps_backspace_and_delete_only() {
         Some(EditSignalKind::Delete)
     );
     assert_eq!(edit_signal_kind(0x41), None);
+}
+
+#[test]
+fn abort_fallback_inserts_punctuation_and_english_but_never_chinese_pinyin_or_digits() {
+    let chinese_letter = key(0x59, false, false);
+    assert_eq!(
+        super::abort_fallback_char(&chinese_letter, Some('y'), true),
+        None
+    );
+
+    let english_letter = key(0x59, false, true);
+    assert_eq!(
+        super::abort_fallback_char(&english_letter, Some('y'), true),
+        Some('y')
+    );
+
+    let caps_letter = key(0x59, true, false);
+    assert_eq!(
+        super::abort_fallback_char(&caps_letter, Some('Y'), true),
+        Some('Y')
+    );
+
+    let punct = key(0xBD, false, false);
+    assert_eq!(
+        super::abort_fallback_char(&punct, Some('-'), true),
+        Some('-')
+    );
+
+    let digit = key(0x32, false, false);
+    assert_eq!(super::abort_fallback_char(&digit, Some('2'), true), None);
+
+    assert_eq!(super::abort_fallback_char(&punct, Some('-'), false), None);
+}
+
+#[test]
+fn abort_action_consumes_when_composing_even_without_inline_composition() {
+    use super::{AbortAction, abort_action};
+
+    let enter = key(0x0D, false, false);
+    assert_eq!(
+        abort_action(true, true, &enter, None, true),
+        AbortAction::ClearAndConsume { clear_inline: true },
+        "inline composition abort must clear preedit and consume Enter instead of submitting chat"
+    );
+
+    let minus = key(0xBD, false, false);
+    assert_eq!(
+        abort_action(true, false, &minus, Some('-'), true),
+        AbortAction::ClearAndConsume {
+            clear_inline: false,
+        }
+    );
+
+    assert_eq!(
+        abort_action(false, false, &minus, Some('-'), true),
+        AbortAction::InsertFallback('-')
+    );
+    let chinese_y = key(0x59, false, false);
+    assert_eq!(
+        abort_action(false, false, &chinese_y, Some('y'), true),
+        AbortAction::PassThrough
+    );
+}
+
+#[test]
+fn test_key_down_passthrough_during_disconnected_backoff_prevents_chromium_dead_keyboard() {
+    use super::{KeyDownTestState, test_key_down_eat};
+
+    let chinese_a = key(0x41, false, false);
+    let punct_minus = key(0xBD, false, false);
+    let base = KeyDownTestState {
+        wants_eat: true,
+        connected: false,
+        can_attempt_reconnect: false,
+        composing: false,
+        translating: false,
+        grace_active: false,
+    };
+
+    assert!(!test_key_down_eat(base, &chinese_a));
+    assert!(!test_key_down_eat(base, &punct_minus));
+
+    let in_grace = KeyDownTestState {
+        grace_active: true,
+        ..base
+    };
+    assert!(test_key_down_eat(in_grace, &chinese_a));
+    assert!(!test_key_down_eat(in_grace, &punct_minus));
+
+    assert!(test_key_down_eat(
+        KeyDownTestState {
+            can_attempt_reconnect: true,
+            ..base
+        },
+        &chinese_a
+    ));
+    assert!(test_key_down_eat(
+        KeyDownTestState {
+            connected: true,
+            ..base
+        },
+        &chinese_a
+    ));
+    assert!(!test_key_down_eat(
+        KeyDownTestState {
+            wants_eat: false,
+            connected: true,
+            can_attempt_reconnect: true,
+            ..base
+        },
+        &chinese_a
+    ));
 }

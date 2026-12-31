@@ -2,13 +2,13 @@
 //! 便宜的设置无条件重设；云联想 / 释义表按配置变化重建，附加词库也检查文件增删与更新。热加载状态在 [`ConfigReload`]。
 
 mod state;
+mod watch;
 
 #[cfg(test)]
 mod tests;
 
-use qingjian_render::ThemeLibrary;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use qingjian_core::{Engine, Language, NoGlossFiller, NoPredictor, NoTranslator};
 use qingjian_platform::Config;
@@ -16,6 +16,7 @@ use qingjian_predict::{API_USAGE_FILE, CloudGlossFiller, CloudPredictor, Predict
 
 pub(super) use self::state::ConfigReload;
 pub use self::state::DataDirs;
+use self::watch::{BackgroundWatch, ReloadStamps, SideEffect, SideEffectQueue, mtime};
 
 /// 看配置文件 mtime 的最短间隔；工人循环空闲时按它等，重排的短节拍来得更勤时按这个节流。
 pub(super) const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -24,12 +25,6 @@ pub(super) const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const UPDATE_STATE_FILE: &str = "update.json";
 use super::{Router, RouterConfig};
 use crate::assembly;
-
-fn mtime(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-}
 
 /// 按 `[predict]` 接云联想与释义兜底；关着或缺密钥就退回本地实现。启动与热加载共用。
 pub fn attach_cloud(engine: &mut Engine, predict: &PredictConfig, usage_path: Option<PathBuf>) {
@@ -136,6 +131,41 @@ impl Router {
             .map(|reload| reload.config_path.as_path())
     }
 
+    pub(super) fn watched_user_dir(&self) -> Option<&Path> {
+        self.reload
+            .as_ref()
+            .and_then(|reload| reload.dirs.user_root.as_deref())
+    }
+
+    pub(super) fn user_dir_or_global(&self) -> Option<PathBuf> {
+        match &self.reload {
+            Some(reload) => reload.user_root().map(Path::to_path_buf),
+            None => qingjian_platform::dirs::user_dir(),
+        }
+    }
+
+    pub(super) fn local_data_dir_or_global(&self) -> Option<PathBuf> {
+        match &self.reload {
+            Some(reload) => reload.dirs.local_data.clone(),
+            None => qingjian_platform::dirs::local_data_dir(),
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn sync_startup_default_ime(&mut self, enabled: bool) {
+        if let Some(reload) = &mut self.reload {
+            reload.applied_default_input_method = enabled;
+            reload.side_effects.enqueue(SideEffect::DefaultIme(enabled));
+        } else {
+            #[cfg(all(windows, not(test)))]
+            {
+                let _ = std::thread::Builder::new()
+                    .name("qingjian-default-ime".to_owned())
+                    .spawn(move || crate::default_ime::apply(enabled));
+            }
+        }
+    }
+
     /// 开启热加载：记下路径与当前已应用的 predict / dictionaries / aux_code / 学习语言，
     /// 以及启动用的那批数据目录。目录必须与启动同款语义（`dicts/` / `codes/`），
     /// 热加载才找得到文件。
@@ -169,6 +199,11 @@ impl Router {
             .user_root
             .as_deref()
             .and_then(|dir| mtime(&qingjian_learning::voice_learned_path(dir)));
+        self.config.themes_stamp = dirs
+            .user_root
+            .as_deref()
+            .map(|dir| qingjian_render::ThemeLibrary::stamp(&dir.join("themes")))
+            .unwrap_or(0);
         let updates = dirs.user_root.as_deref().map(|dir| {
             qingjian_update::Checker::new(dir.join(UPDATE_STATE_FILE), env!("CARGO_PKG_VERSION"))
         });
@@ -183,107 +218,198 @@ impl Router {
             phrase_mtimes,
             voice_lexicon_mtime,
             voice_learned_mtime,
+            deferred_voice_learned: false,
             applied_predict: config.predict.clone(),
             applied_dictionaries: config.dictionaries.clone(),
             applied_aux_code: config.aux_code.clone(),
+            applied_clipboard_enabled: config.clipboard.enabled,
+            applied_default_input_method: config.general.default_input_method,
             dictionary_files,
             applied_language: assembly::learning_language(config),
             update: config.update.clone(),
             updates,
+            background_watch: None,
+            side_effects: SideEffectQueue::new(),
         });
     }
 
-    /// 空闲时调；一秒内只真正看一次。配置文件或用户 `codes/` 下的文件变了就重装；
-    /// 解析失败保持原配置，mtime 照记（不每秒重试同一个坏文件）。
-    pub fn poll_config_reload(&mut self) {
+    pub fn enable_background_config_watch(&mut self, wake: Box<dyn Fn() + Send>) {
+        self.enable_background_config_watch_with_interval(CONFIG_POLL_INTERVAL, wake);
+    }
+
+    pub(crate) fn enable_background_config_watch_with_interval(
+        &mut self,
+        interval: Duration,
+        wake: Box<dyn Fn() + Send>,
+    ) {
+        let current_themes_stamp = self.config.themes_stamp;
         let Some(reload) = &mut self.reload else {
             return;
         };
-        if reload.last_check.elapsed() < CONFIG_POLL_INTERVAL {
-            return;
-        }
-        reload.last_check = Instant::now();
-        if let Some(updates) = &reload.updates {
+        let themes_dir = reload
+            .dirs
+            .user_root
+            .as_deref()
+            .map(|dir| dir.join("themes"));
+        let initial = ReloadStamps {
+            dictionary_files: reload.dictionary_files.clone(),
+            themes_stamp: themes_dir.as_ref().map(|_| current_themes_stamp),
+            voice_lexicon_mtime: reload.voice_lexicon_mtime,
+            voice_learned_mtime: reload.voice_learned_mtime,
+            config_mtime: reload.last_mtime,
+            phrase_mtimes: reload.phrase_mtimes,
+            code_files: reload.code_files.clone(),
+            code_word_files: reload.code_word_files.clone(),
+        };
+        reload.background_watch = BackgroundWatch::spawn(
+            reload.config_path.clone(),
+            reload.dirs.clone(),
+            themes_dir,
+            initial,
+            interval,
+            wake,
+        );
+    }
+
+    pub fn poll_config_reload(&mut self) {
+        let (stamps, should_poll_updates) = {
+            let Some(reload) = &mut self.reload else {
+                return;
+            };
+            if let Some(watch) = &reload.background_watch {
+                let due = reload.last_check.elapsed() >= CONFIG_POLL_INTERVAL;
+                if due {
+                    reload.last_check = Instant::now();
+                }
+                (watch.take_latest(), due)
+            } else {
+                if reload.last_check.elapsed() < CONFIG_POLL_INTERVAL {
+                    return;
+                }
+                reload.last_check = Instant::now();
+                let themes_dir = reload
+                    .dirs
+                    .user_root
+                    .as_deref()
+                    .map(|dir| dir.join("themes"));
+                let scanned =
+                    ReloadStamps::scan(&reload.config_path, &reload.dirs, themes_dir.as_deref());
+                (Some(scanned), true)
+            }
+        };
+        if should_poll_updates
+            && let Some(reload) = &self.reload
+            && let Some(updates) = &reload.updates
+        {
             updates.poll(&reload.update);
         }
+        if let Some(stamps) = stamps {
+            self.apply_reload_stamps(stamps);
+            return;
+        }
+        if should_poll_updates {
+            self.retry_deferred_voice_learned();
+        }
+    }
+
+    fn retry_deferred_voice_learned(&mut self) {
+        let learned_path = self.reload.as_ref().and_then(|reload| {
+            reload
+                .deferred_voice_learned
+                .then_some(reload.dirs.user_root.as_deref())
+                .flatten()
+                .map(qingjian_learning::voice_learned_path)
+        });
+        let Some(path) = learned_path else {
+            return;
+        };
+        if qingjian_learning::is_path_pending(&path) {
+            return;
+        }
+        let observed = mtime(&path);
+        self.reconcile_voice_learned(observed);
+    }
+
+    fn reconcile_voice_learned(&mut self, observed: Option<std::time::SystemTime>) {
+        let Some(reload) = &mut self.reload else {
+            return;
+        };
+        let Some(dir) = reload.dirs.user_root.as_deref() else {
+            reload.deferred_voice_learned = false;
+            return;
+        };
+        if observed == reload.voice_learned_mtime && !reload.deferred_voice_learned {
+            return;
+        }
+        let learned_path = qingjian_learning::voice_learned_path(dir);
+        if qingjian_learning::is_path_pending(&learned_path) {
+            reload.deferred_voice_learned = true;
+            return;
+        }
+        reload.deferred_voice_learned = false;
+        if observed == reload.voice_learned_mtime {
+            return;
+        }
+        if observed.is_some() && observed == qingjian_learning::last_written_mtime(&learned_path) {
+            reload.voice_learned_mtime = observed;
+        } else {
+            reload.voice_learned_mtime = observed;
+            self.engine.set_voice_learner(Box::new(
+                qingjian_learning::VoiceCorrectionStore::open_without_flush(dir),
+            ));
+            tracing::info!("语音自学习表已热加载");
+        }
+    }
+
+    fn apply_reload_stamps(&mut self, stamps: ReloadStamps) {
+        let Some(reload) = &mut self.reload else {
+            return;
+        };
         // 用户 `dicts/` 目录文件增删或更新：与配置改动无关，下一拍就生效
-        let files = reload.dirs.dict_snapshot();
-        if files != reload.dictionary_files {
+        if stamps.dictionary_files != reload.dictionary_files {
             // 配置损坏也继续使用上次有效的词库开关；文件变化不触发配置重试。
             self.engine
                 .set_extra_dictionaries(reload.load_dictionaries());
-            reload.dictionary_files = files;
+            reload.dictionary_files = stamps.dictionary_files;
         }
         // 用户主题文件改了：戳变了设置就不等，UI 线程重读主题当场换上（边改主题边看效果）
-        if let Some(dir) = qingjian_platform::dirs::themes_dir() {
-            let stamp = ThemeLibrary::stamp(&dir);
-            if stamp != self.config.themes_stamp {
-                self.config.themes_stamp = stamp;
-                self.candidates.configure(self.config.render_settings());
-            }
+        if let Some(stamp) = stamps.themes_stamp
+            && stamp != self.config.themes_stamp
+        {
+            self.config.themes_stamp = stamp;
+            self.candidates.configure(self.config.render_settings());
         }
         let Some(reload) = &mut self.reload else {
             return;
         };
-        if let Some(dir) = reload.dirs.user_root.as_deref() {
-            let lexicon_mtime = mtime(&qingjian_learning::voice_lexicon_path(dir));
-            if lexicon_mtime != reload.voice_lexicon_mtime {
-                reload.voice_lexicon_mtime = lexicon_mtime;
-                self.engine
-                    .set_voice_lexicon(qingjian_learning::load_voice_lexicon(dir));
-                tracing::info!("语音专属词库已热加载");
-            }
-            let learned_path = qingjian_learning::voice_learned_path(dir);
-            let learned_mtime = mtime(&learned_path);
-            if learned_mtime != reload.voice_learned_mtime
-                && !qingjian_learning::is_path_pending(&learned_path)
-            {
-                if learned_mtime.is_some()
-                    && learned_mtime == qingjian_learning::last_written_mtime(&learned_path)
-                {
-                    reload.voice_learned_mtime = learned_mtime;
-                } else {
-                    reload.voice_learned_mtime = learned_mtime;
-                    self.engine.set_voice_learner(Box::new(
-                        qingjian_learning::VoiceCorrectionStore::open_without_flush(dir),
-                    ));
-                    tracing::info!("语音自学习表已热加载");
-                }
-            }
+        if let Some(dir) = reload.dirs.user_root.as_deref()
+            && stamps.voice_lexicon_mtime != reload.voice_lexicon_mtime
+        {
+            reload.voice_lexicon_mtime = stamps.voice_lexicon_mtime;
+            self.engine
+                .set_voice_lexicon(qingjian_learning::load_voice_lexicon(dir));
+            tracing::info!("语音专属词库已热加载");
         }
+        self.reconcile_voice_learned(stamps.voice_learned_mtime);
         let Some(reload) = &mut self.reload else {
             return;
         };
         let config_changed = {
-            let current = mtime(&reload.config_path);
-            let phrases = reload
-                .dirs
-                .user_root
-                .as_deref()
-                .map(|dir| {
-                    [
-                        mtime(&dir.join("phrase-sync.json")),
-                        mtime(&dir.join("phrase-sync-hidden.json")),
-                        mtime(&dir.join("phrase-sync-v2.json")),
-                    ]
-                })
-                .unwrap_or_default();
-            let changed = current != reload.last_mtime || phrases != reload.phrase_mtimes;
-            reload.phrase_mtimes = phrases;
-            reload.last_mtime = current;
+            let changed = stamps.config_mtime != reload.last_mtime
+                || stamps.phrase_mtimes != reload.phrase_mtimes;
+            reload.phrase_mtimes = stamps.phrase_mtimes;
+            reload.last_mtime = stamps.config_mtime;
             changed
         };
         // 用户 `codes/` 或 `schemes/` 下的文件增删或更新（设置页刚导入 / 移除一张码表、改了辅码方案）：不必等配置改动，下一拍就生效
         let codes_changed = {
-            let current = reload.dirs.code_snapshot();
-            let changed = current != reload.code_files;
-            reload.code_files = current;
+            let changed = stamps.code_files != reload.code_files;
+            reload.code_files = stamps.code_files;
             changed
         };
         let words_changed = {
-            let current = reload.dirs.code_word_snapshot();
-            let changed = current != reload.code_word_files;
-            reload.code_word_files = current;
+            let changed = stamps.code_word_files != reload.code_word_files;
+            reload.code_word_files = stamps.code_word_files;
             changed
         };
         let path = reload.config_path.clone();
@@ -307,14 +433,32 @@ impl Router {
 
     /// 应用新配置。学习语言变了换释义表（词汇等级表启动时已全装，不用换）。
     fn apply_config(&mut self, config: &Config) {
-        crate::clipboard_process::sync(config.clipboard.enabled);
+        if let Some(reload) = &mut self.reload {
+            let clipboard_enabled = config.clipboard.enabled;
+            if clipboard_enabled != reload.applied_clipboard_enabled {
+                reload.applied_clipboard_enabled = clipboard_enabled;
+                reload
+                    .side_effects
+                    .enqueue(SideEffect::ClipboardSync(clipboard_enabled));
+            }
+            #[cfg(any(windows, test))]
+            {
+                let default_ime = config.general.default_input_method;
+                if default_ime != reload.applied_default_input_method {
+                    reload.applied_default_input_method = default_ime;
+                    reload
+                        .side_effects
+                        .enqueue(SideEffect::DefaultIme(default_ime));
+                }
+            }
+        }
         self.engine.set_fuzzy(config.fuzzy);
         // Windows 端此前漏装 custom_phrases（macOS 端 apply_config 有）；失败只记日志，保持原短语
-        if let Err(error) = self.engine.set_custom_phrases(
-            qingjian_platform::dirs::user_dir()
-                .map(|dir| qingjian_learning::merged_custom_phrases(&dir, &config.custom_phrases))
-                .unwrap_or_else(|| config.custom_phrases.clone()),
-        ) {
+        let custom_phrases = self
+            .watched_user_dir()
+            .map(|dir| qingjian_learning::merged_custom_phrases(dir, &config.custom_phrases))
+            .unwrap_or_else(|| config.custom_phrases.clone());
+        if let Err(error) = self.engine.set_custom_phrases(custom_phrases) {
             tracing::warn!(%error, "自定义短语配置未应用，保持原短语");
         }
         // 拼音侧与形码侧一起装配（双拼 / 注音 / 混输都在里面）
@@ -369,8 +513,6 @@ impl Router {
         self.reload_mode(&next);
         let themes_stamp = self.config.themes_stamp;
         self.reload_voice(&next);
-        #[cfg(windows)]
-        crate::default_ime::apply(config.general.default_input_method);
         self.config = next;
         self.config.themes_stamp = themes_stamp;
         // 两个展开开关都不生效了（排布切走 / 开关关掉）：展开着的矩阵收回去，等下一帧照单行画

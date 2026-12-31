@@ -7,11 +7,14 @@
 use std::fs::File;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::Instant;
 
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree,
+};
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -21,16 +24,29 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
+use windows::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows::core::{HRESULT, HSTRING};
 
 use qingjian_platform::protocol::{ClientMessage, ServerMessage};
 
 use super::{Handled, Work};
-use crate::dispatch::Router;
+use crate::dispatch::{ConnId, Router};
 
 pub use qingjian_platform::protocol::DEFAULT_PIPE_NAME;
 
 const BUFFER_SIZE: u32 = 64 * 1024;
+static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_conn_id() -> ConnId {
+    loop {
+        let raw = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(id) = ConnId::new(raw) {
+            return id;
+        }
+    }
+}
 
 /// 管道的 SDDL：放行 Everyone / ALL APPLICATION PACKAGES / ALL RESTRICTED APPLICATION PACKAGES，
 /// 完整性标 Low。任务栏搜索、设置这类 AppContainer 进程在默认 DACL 下连不上。
@@ -47,7 +63,8 @@ pub fn serve_pipe(
     receiver: Receiver<Work>,
 ) -> io::Result<()> {
     let pipe = HSTRING::from(name);
-    let first = match create_instance(&pipe, pipe_security_descriptor(), true) {
+    let descriptor = pipe_security_descriptor();
+    let first = match create_instance(&pipe, descriptor.as_raw(), true) {
         Ok(first) => first,
         Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) => {
             return Err(io::Error::other(
@@ -56,11 +73,16 @@ pub fn serve_pipe(
         }
         Err(error) => return Err(error),
     };
+    let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     let waker = sender.clone();
     router.set_rescoring_wake(std::sync::Arc::new(move || {
         let _ = waker.send(Work::Wake);
     }));
-    thread::spawn(move || accept_loop(&pipe, first, sender));
+    let reload_waker = sender.clone();
+    router.enable_background_config_watch(Box::new(move || {
+        let _ = reload_waker.send(Work::Wake);
+    }));
+    thread::spawn(move || accept_loop(&pipe, first, descriptor, sender));
     tracing::info!(pipe = name, "命名管道监听中");
     // 按 Router 的节拍来 tick：在等本地整句模型就几十毫秒一次，否则一秒看一次配置文件。
     // 到点时间是绝对的，不随消息重新计时——前台进程里的 DLL 隔几百毫秒就问一次切模式（SyncMode），
@@ -74,8 +96,12 @@ pub fn serve_pipe(
             continue;
         }
         match receiver.recv_timeout(due - now) {
-            Ok(Work::Client(message, reply)) => {
-                router.handle_with_reply(message, reply);
+            Ok(Work::Client {
+                conn_id,
+                message,
+                reply,
+            }) => {
+                router.handle_with_reply_conn(Some(conn_id), message, reply);
             }
             Ok(Work::Status(event)) => router.handle_status_event(event),
             Ok(Work::Click(mouse)) => router.handle_candidate_mouse(mouse),
@@ -106,8 +132,12 @@ pub fn serve_pipe(
 }
 
 /// 先在建好的第一个实例上等客户端，之后每建一个实例、等一个客户端连上，就起一条线程服务它。建实例出错才停。
-fn accept_loop(name: &HSTRING, first: File, sender: Sender<Work>) {
-    let descriptor = pipe_security_descriptor();
+fn accept_loop(
+    name: &HSTRING,
+    first: File,
+    descriptor: PipeSecurityDescriptor,
+    sender: Sender<Work>,
+) {
     let mut instance = Ok(first);
     loop {
         let stream = match instance.and_then(wait_client) {
@@ -118,13 +148,34 @@ fn accept_loop(name: &HSTRING, first: File, sender: Sender<Work>) {
             }
         };
         let sender = sender.clone();
-        thread::spawn(move || serve_connection(stream, sender));
-        instance = create_instance(name, descriptor, false);
+        let conn_id = next_conn_id();
+        thread::spawn(move || serve_connection(conn_id, stream, sender));
+        instance = create_instance(name, descriptor.as_raw(), false);
     }
 }
 
-/// 转换失败返回 null，退回默认 DACL。描述符建一次、随进程存活。
-fn pipe_security_descriptor() -> PSECURITY_DESCRIPTOR {
+struct PipeSecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+// SAFETY: 自描述安全描述符构造后只读，移交接受线程并在 Drop 时释放。
+unsafe impl Send for PipeSecurityDescriptor {}
+
+impl PipeSecurityDescriptor {
+    fn as_raw(&self) -> PSECURITY_DESCRIPTOR {
+        self.0
+    }
+}
+
+impl Drop for PipeSecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+            self.0 = PSECURITY_DESCRIPTOR::default();
+        }
+    }
+}
+
+/// 转换失败返回空描述符，退回默认 DACL。
+fn pipe_security_descriptor() -> PipeSecurityDescriptor {
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     let converted = unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -136,9 +187,9 @@ fn pipe_security_descriptor() -> PSECURITY_DESCRIPTOR {
     };
     if let Err(error) = converted {
         tracing::warn!(%error, "构建管道安全描述符失败，退回默认 DACL（UWP 应用可能连不上）");
-        return PSECURITY_DESCRIPTOR::default();
+        return PipeSecurityDescriptor(PSECURITY_DESCRIPTOR::default());
     }
-    descriptor
+    PipeSecurityDescriptor(descriptor)
 }
 
 /// 建一个实例。句柄交给 `File` 管：对端关闭时 std 把 `ERROR_BROKEN_PIPE` 当 EOF。
@@ -191,14 +242,18 @@ fn wait_client(stream: File) -> io::Result<File> {
 ///
 /// 断开后把本连接上开过的会话照单 `CloseSession`：DLL 来不及发（应用被关 / 崩了），
 /// 会话留在 Router 里会让聚焦会话的组句与候选窗口一直挂着，直到别的应用来一个键把它挤掉。
-fn serve_connection(mut stream: File, sender: Sender<Work>) {
+fn serve_connection(conn_id: ConnId, mut stream: File, sender: Sender<Work>) {
     let (reply_sender, reply_receiver) = mpsc::channel::<Option<ServerMessage>>();
     let mut opened = Vec::new();
     let outcome = super::pump(
         &mut stream,
         |message| {
             if sender
-                .send(Work::Client(message, reply_sender.clone()))
+                .send(Work::Client {
+                    conn_id,
+                    message,
+                    reply: reply_sender.clone(),
+                })
                 .is_err()
             {
                 return Handled::Stop;
@@ -211,15 +266,16 @@ fn serve_connection(mut stream: File, sender: Sender<Work>) {
         &mut opened,
     );
     if let Err(error) = outcome {
-        tracing::warn!(%error, "客户端会话读出错");
+        tracing::warn!(%error, conn_id = conn_id.get(), "客户端会话读出错");
     }
     for session in opened {
         // 工人线程已经不在了就没人收，丢掉即可
-        let _ = sender.send(Work::Client(
-            ClientMessage::CloseSession { session },
-            reply_sender.clone(),
-        ));
+        let _ = sender.send(Work::Client {
+            conn_id,
+            message: ClientMessage::CloseSession { session },
+            reply: reply_sender.clone(),
+        });
     }
     let _ = unsafe { DisconnectNamedPipe(HANDLE(stream.as_raw_handle())) };
-    tracing::debug!("客户端断开");
+    tracing::debug!(conn_id = conn_id.get(), "客户端断开");
 }

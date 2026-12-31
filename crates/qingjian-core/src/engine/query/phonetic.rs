@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use qingjian_dictionary::Match;
+use qingjian_dictionary::{Match, SyllablePattern};
 
 use crate::engine::query::chinese_candidate;
 use crate::engine::{
@@ -230,8 +230,8 @@ impl Engine {
             let expanded = self.fuzzy.expand(&patterns);
             let positions = expanded.positions();
             let abbreviated = abbreviated_count(&patterns);
-            // 没有替代写法时每条命中都是敲的原音节，`penalty` 直接给 0（单字母简拼能命中几万条）
-            let hits = self.lookup_all(&positions);
+            let single_prefix = segmentations.len() == 1 && count == 1 && !patterns[0].complete;
+            let hits = self.lookup_single_prefix_or_all(&positions, single_prefix);
             let whole_split = clean && segmentation.syllables.iter().any(|x| !x.complete);
             // 末音节读成它的模糊音写法（`zi` 开 z-zh 读成 zhi）也算打完的末音节：否则模糊音命中的常用字
             // 全排在原样读音的几百个生僻字之后，预选还会把它们砍掉（`li` 开 n-l 的 你 进不了前 500）
@@ -494,5 +494,77 @@ impl Engine {
                 rank,
             },
         })
+    }
+
+    fn lookup_single_prefix_or_all(
+        &self,
+        positions: &[Vec<SyllablePattern<'_>>],
+        single_prefix: bool,
+    ) -> Vec<Match<'_>> {
+        if single_prefix && self.aux_filter().is_none() {
+            let exact_primary = self.lookup_primary_exact_all(positions);
+            if has_enough_unique_texts(&exact_primary, MAX_CANDIDATES) {
+                return exact_primary;
+            }
+        }
+        self.lookup_all(positions)
+    }
+}
+
+fn has_enough_unique_texts(hits: &[Match<'_>], target: usize) -> bool {
+    if hits.len() < target {
+        return false;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(target);
+    for hit in hits {
+        seen.insert(hit.text);
+        if seen.len() >= target {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod single_letter_tests {
+    use qingjian_dictionary::Dictionary;
+
+    use super::*;
+
+    #[test]
+    fn single_letter_fast_path_preserves_exact_top_candidates_and_falls_back_when_sparse() {
+        let mut tsv = String::new();
+        for idx in 0..(MAX_CANDIDATES + 20) {
+            let ch = char::from_u32(0x4E00 + idx as u32).unwrap();
+            tsv.push_str(&format!("{ch}\tyi\t{}\n", 10_000 - idx));
+        }
+        tsv.push_str("应该非常高词频多音节词\tying gai\t9999999\n");
+        tsv.push_str("稀有首字\tqu\t50\n");
+        tsv.push_str("稀有词组\tqu che\t800\n");
+
+        let dict = Dictionary::parse(&tsv).expect("fixture");
+        let mut engine = Engine::new(dict);
+
+        engine.set_input("y");
+        let dense = engine.query().expect("dense single-letter query");
+        assert_eq!(dense.candidates.items.len(), MAX_CANDIDATES);
+        assert!(
+            dense
+                .candidates
+                .items
+                .iter()
+                .all(|c| c.text != "应该非常高词频多音节词")
+        );
+
+        engine.set_input("q");
+        let sparse = engine.query().expect("sparse single-letter query");
+        let texts: Vec<&str> = sparse
+            .candidates
+            .items
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(texts.contains(&"稀有首字"));
+        assert!(texts.contains(&"稀有词组"));
     }
 }

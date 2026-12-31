@@ -50,6 +50,7 @@ pub use self::reload::{DataDirs, attach_cloud};
 pub use self::rescore::{ModelDirs, RescoreClock, VISUAL_FREEZE_WINDOW, find_model};
 use self::rescore::{ModelLoader, RescoreState};
 pub use self::schemes::find_bundled_schemes;
+pub use self::session::ConnId;
 use self::session::SessionInfo;
 pub use self::status::{NoopStatusSink, StatusEvent, StatusSink, StatusView};
 pub use self::translate::SelectionProbe;
@@ -331,11 +332,28 @@ impl Router {
 
     /// 处理一条消息；`None` 表示不用回话。到点顺带把学习数据落盘。
     pub fn handle(&mut self, message: ClientMessage) -> Option<ServerMessage> {
-        self.traced(message)
+        self.handle_conn(None, message)
+    }
+
+    pub fn handle_conn(
+        &mut self,
+        conn_id: Option<ConnId>,
+        message: ClientMessage,
+    ) -> Option<ServerMessage> {
+        self.traced_conn(conn_id, message)
     }
 
     pub fn handle_with_reply(
         &mut self,
+        message: ClientMessage,
+        reply: Sender<Option<ServerMessage>>,
+    ) {
+        self.handle_with_reply_conn(None, message, reply);
+    }
+
+    pub fn handle_with_reply_conn(
+        &mut self,
+        conn_id: Option<ConnId>,
         message: ClientMessage,
         reply: Sender<Option<ServerMessage>>,
     ) {
@@ -360,7 +378,7 @@ impl Router {
                 );
             }
             other => {
-                let _ = reply.send(self.handle(other));
+                let _ = reply.send(self.handle_conn(conn_id, other));
             }
         }
     }

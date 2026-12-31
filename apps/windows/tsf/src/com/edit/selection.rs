@@ -77,6 +77,7 @@ impl ITfEditSession_Impl for SelectionSession_Impl {
             let has_text = !text.trim().is_empty();
             let mut review_started = false;
             // 发成功再置本地评审态，免得卡在无窗口的评审里。
+            let mut transport_error = None;
             if let Ok(mut guard) = self.engine.try_borrow_mut()
                 && let Some(client) = guard.as_mut()
             {
@@ -89,8 +90,12 @@ impl ITfEditSession_Impl for SelectionSession_Impl {
                         review_started = true;
                     }
                     Ok(_) => {}
-                    Err(error) => log(format_args!("回选区给 Server 失败: {error}")),
+                    Err(error) => transport_error = Some(error),
                 }
+            }
+            if let Some(error) = transport_error {
+                log(format_args!("回选区给 Server 失败: {error}"));
+                crate::com::service::on_transport_error(&error);
             }
             if review_started {
                 crate::com::service::on_timer_demand_changed();
@@ -122,11 +127,19 @@ pub(crate) fn request_selection(
 
 /// 编辑会话都没要到（网页正文这类非可编辑内容会拒绝）：直接告诉 Server 读不了，免得它干等到超时。
 pub(crate) fn report_unreadable(engine: &SharedClient, request: u64) {
-    if let Ok(mut guard) = engine.try_borrow_mut()
-        && let Some(client) = guard.as_mut()
-        && let Err(error) = client.selection(request, String::new(), mouse_screen_rect(), true)
-    {
+    let failed = {
+        let Ok(mut guard) = engine.try_borrow_mut() else {
+            return;
+        };
+        guard.as_mut().and_then(|client| {
+            client
+                .selection(request, String::new(), mouse_screen_rect(), true)
+                .err()
+        })
+    };
+    if let Some(error) = failed {
         log(format_args!("回读不了的选区给 Server 失败: {error}"));
+        crate::com::service::on_transport_error(&error);
     }
 }
 

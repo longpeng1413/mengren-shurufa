@@ -14,7 +14,6 @@ use windows::core::{BOOL, GUID, Ref, Result};
 use qingjian_ipc::protocol::{EditSignalKind, KeyEvent, KeyOutcome};
 
 use super::TextService_Impl;
-use super::connection::DisconnectReason;
 use super::next::Next;
 use crate::client::KeyReply;
 use crate::com::composition::preedit_string;
@@ -50,7 +49,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 && !self.shared.translating()
                 && !event.modifiers.has_command_key()
                 && let Some(kind) = edit_signal_kind(vk)
-                && self.ensure_connected()
+                && self.engine.borrow().is_some()
             {
                 let supports_v10 = self
                     .input_settings
@@ -64,7 +63,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                         .map(|client| client.edit_signal(kind));
                     if let Some(Err(error)) = result {
                         crate::com::log::warn(format_args!("Could not send edit signal: {error}"));
-                        self.disconnect(DisconnectReason::TransientIo);
+                        self.disconnect_for_error(&error);
                     }
                 } else if kind == EditSignalKind::Backspace {
                     let _ = self.query_key(&pic, event);
@@ -74,7 +73,7 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
                 self.refresh_poll_timer();
                 return Ok(eat.into());
             }
-            let eat = self.would_eat(&event);
+            let eat = self.would_eat_for_test(&event);
             self.refresh_poll_timer();
             Ok(eat.into())
         })
@@ -267,6 +266,40 @@ impl TextService_Impl {
             }))
     }
 
+    /// 断连退避窗口内与 [`eats_without_server`] 对齐，避免 Chromium/Electron 因 Test/Down 不一致出现死键盘。
+    fn would_eat_for_test(&self, event: &KeyEvent) -> bool {
+        let wants_eat = self.would_eat(event);
+        if !wants_eat {
+            return false;
+        }
+        let now = Instant::now();
+        test_key_down_eat(
+            KeyDownTestState {
+                wants_eat,
+                connected: self.engine.borrow().is_some(),
+                can_attempt_reconnect: self.reconnect_backoff.get().can_attempt(now),
+                composing: self.shared.composing(),
+                translating: self.shared.translating(),
+                grace_active: self.launch_grace_active(now),
+            },
+            event,
+        )
+    }
+
+    fn launch_grace_active(&self, now: Instant) -> bool {
+        match self.launch_grace_until.get() {
+            Some(until) if now < until => true,
+            Some(_) => {
+                if !self.launch_grace_logged.get() {
+                    self.launch_grace_logged.set(true);
+                    crate::com::log::warn("Server startup grace period expired");
+                }
+                false
+            }
+            None => false,
+        }
+    }
+
     /// 没在组句的数字：在 Test 里先问 Server。
     ///
     /// - Passthrough（且无待上屏 / 组句）：返回 `Some(false)`——不吃，键原生进应用（绿联
@@ -313,19 +346,17 @@ impl TextService_Impl {
         // 别让拼音字母漏进应用；宽限一过（Server 迟迟不来）就全放行——死键盘比漏字母难看，
         // 而且一律吃掉会表现为「按了没反应」（连不上时按 `-`、数字都没反应）。
         if !self.ensure_connected() {
-            let grace = match self.launch_grace_until.get() {
-                Some(until) if Instant::now() < until => true,
-                Some(_) => {
-                    if !self.launch_grace_logged.get() {
-                        self.launch_grace_logged.set(true);
-                        crate::com::log::warn("Server startup grace period expired");
-                    }
-                    false
-                }
-                None => false,
-            };
-            let eat = eats_without_server(&event, grace);
-            return eat;
+            let grace = self.launch_grace_active(Instant::now());
+            if eats_without_server(&event, grace) {
+                return true;
+            }
+            let ch = event.character.filter(|c| !c.is_control());
+            let insertable = !event.modifiers.has_command_key();
+            if let Some(c) = abort_fallback_char(&event, ch, insertable) {
+                self.update_document(pic, Some(c.to_string()), String::new());
+                return true;
+            }
+            return false;
         }
         let Some(next) = self.query_key(&pic, event) else {
             return false;
@@ -335,6 +366,7 @@ impl TextService_Impl {
 
     /// 向 Server 问一次按键，在引擎借用里做完；调用方再按 [`Next`] 更新文档。
     fn query_key(&self, pic: &Ref<ITfContext>, event: KeyEvent) -> Option<Next> {
+        let was_composing = self.shared.composing() || self.shared.has_composition();
         let context = pic.ok().ok();
         let cached = context.and_then(|context| {
             self.shared.set_last_context(Some(context.clone()));
@@ -381,8 +413,8 @@ impl TextService_Impl {
             }
             Err(error) => {
                 crate::com::log::warn(format_args!("Could not forward key event: {error}"));
-                self.disconnect(DisconnectReason::TransientIo);
-                Next::Abort
+                self.disconnect_for_error(&error);
+                Next::Abort { was_composing }
             }
         })
     }
@@ -434,9 +466,74 @@ impl TextService_Impl {
                 self.read_selection(pic, request);
                 true
             }
-            (Next::Abort, _) => false,
+            (Next::Abort { was_composing }, ch) => {
+                match abort_action(
+                    was_composing,
+                    self.shared.has_composition(),
+                    event,
+                    ch,
+                    insertable,
+                ) {
+                    AbortAction::ClearAndConsume { clear_inline } => {
+                        if clear_inline {
+                            self.update_document(pic, None, String::new());
+                        }
+                        true
+                    }
+                    AbortAction::InsertFallback(c) => {
+                        self.update_document(pic, Some(c.to_string()), String::new());
+                        true
+                    }
+                    AbortAction::PassThrough => false,
+                }
+            }
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbortAction {
+    ClearAndConsume { clear_inline: bool },
+    InsertFallback(char),
+    PassThrough,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct KeyDownTestState {
+    wants_eat: bool,
+    connected: bool,
+    can_attempt_reconnect: bool,
+    composing: bool,
+    translating: bool,
+    grace_active: bool,
+}
+
+fn abort_action(
+    was_composing: bool,
+    has_composition: bool,
+    event: &KeyEvent,
+    ch: Option<char>,
+    insertable: bool,
+) -> AbortAction {
+    if was_composing || has_composition {
+        AbortAction::ClearAndConsume {
+            clear_inline: has_composition,
+        }
+    } else if let Some(c) = abort_fallback_char(event, ch, insertable) {
+        AbortAction::InsertFallback(c)
+    } else {
+        AbortAction::PassThrough
+    }
+}
+
+fn test_key_down_eat(state: KeyDownTestState, event: &KeyEvent) -> bool {
+    if !state.wants_eat {
+        return false;
+    }
+    if !state.connected && !state.can_attempt_reconnect && !state.composing && !state.translating {
+        return eats_without_server(event, state.grace_active);
+    }
+    true
 }
 
 /// Server 回的数字结果能否在 Test 阶段直接放行（不吃、不 InsertText）。
@@ -448,7 +545,13 @@ fn digit_passthrough_native(next: &Next) -> bool {
             commit,
             preedit,
         } if preedit.is_empty() && commit.as_ref().is_none_or(|text| text.is_empty())
-    ) || matches!(next, Next::Abort)
+    ) || matches!(next, Next::Abort { .. })
+}
+
+fn abort_fallback_char(event: &KeyEvent, ch: Option<char>, insertable: bool) -> Option<char> {
+    let c = ch?;
+    (insertable && !passthrough_digit_to_app(c, None) && !eats_without_server(event, true))
+        .then_some(c)
 }
 
 /// Server 回 Passthrough 的 ASCII 数字：无待上屏前缀时真正交还应用，不走 `InsertTextAtSelection`。

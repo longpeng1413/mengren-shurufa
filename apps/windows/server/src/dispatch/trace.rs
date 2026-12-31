@@ -3,13 +3,17 @@
 use qingjian_platform::logs::CompositionTrace;
 use qingjian_platform::protocol::{ClientMessage, ServerMessage};
 
-use super::Router;
+use super::{ConnId, Router};
 
 impl Router {
-    pub(super) fn traced(&mut self, message: ClientMessage) -> Option<ServerMessage> {
+    pub(super) fn traced_conn(
+        &mut self,
+        conn_id: Option<ConnId>,
+        message: ClientMessage,
+    ) -> Option<ServerMessage> {
         let label = CompositionTrace::message_label(&message);
         let before = !self.engine.composition().is_empty();
-        let reply = self.dispatch(message);
+        let reply = self.dispatch_conn(conn_id, message);
         let after = !self.engine.composition().is_empty();
         let app = self.focused_app().map(str::to_owned);
         CompositionTrace::observe(
